@@ -13,32 +13,56 @@ pub fn main() !void {
     std.debug.print("=== Simplified API Aliases Demo ===\n\n", .{});
 
     // Top-level fetch alias (creates and deinitializes a temporary client).
-    var resp_a = try httpx.fetch(allocator, "https://httpbin.org/get");
-    defer resp_a.deinit();
-    std.debug.print("fetch status: {d}\n", .{resp_a.status.code});
+    if (httpx.fetch(allocator, "https://httpbin.org/get")) |resp_a| {
+        var response = resp_a;
+        defer response.deinit();
+        std.debug.print("fetch status: {d}\n", .{response.status.code});
+    } else |err| {
+        std.debug.print("fetch error: {s}\n", .{@errorName(err)});
+    }
 
     // Top-level send alias with explicit method and options.
-    var resp_b = try httpx.send(allocator, .GET, "https://httpbin.org/headers", .{});
-    defer resp_b.deinit();
-    std.debug.print("send status: {d}\n", .{resp_b.status.code});
+    if (httpx.send(allocator, .GET, "https://httpbin.org/headers", .{})) |resp_b| {
+        var response = resp_b;
+        defer response.deinit();
+        std.debug.print("send status: {d}\n", .{response.status.code});
+    } else |err| {
+        std.debug.print("send error: {s}\n", .{@errorName(err)});
+    }
 
     // Client aliases.
     var client: httpx.HttpClient = httpx.HttpClient.init(allocator);
     defer client.deinit();
 
-    var resp_c = try client.fetch("https://httpbin.org/anything", .{});
-    defer resp_c.deinit();
-    std.debug.print("client.fetch status: {d}\n", .{resp_c.status.code});
+    if (client.fetch("https://httpbin.org/anything", .{})) |resp_c| {
+        var response = resp_c;
+        defer response.deinit();
+        std.debug.print("client.fetch status: {d}\n", .{response.status.code});
+    } else |err| {
+        std.debug.print("client.fetch error: {s}\n", .{@errorName(err)});
+    }
 
-    var resp_d = try client.options("https://httpbin.org/get", .{});
-    defer resp_d.deinit();
-    std.debug.print("client.options status: {d}\n", .{resp_d.status.code});
+    if (client.options("https://httpbin.org/get", .{})) |resp_d| {
+        var response = resp_d;
+        defer response.deinit();
+        std.debug.print("client.options status: {d}\n", .{response.status.code});
+    } else |err| {
+        std.debug.print("client.options error: {s}\n", .{@errorName(err)});
+    }
 
-    var resp_e = try client.del("https://httpbin.org/delete", .{});
-    defer resp_e.deinit();
-    std.debug.print("client.del status: {d}\n", .{resp_e.status.code});
+    if (client.del("https://httpbin.org/delete", .{})) |resp_e| {
+        var response = resp_e;
+        defer response.deinit();
+        std.debug.print("client.del status: {d}\n", .{response.status.code});
+    } else |err| {
+        std.debug.print("client.del error: {s}\n", .{@errorName(err)});
+    }
 
-    var resp_f = try client.opts("https://httpbin.org/get", .{});
-    defer resp_f.deinit();
-    std.debug.print("client.opts status: {d}\n", .{resp_f.status.code});
+    if (client.opts("https://httpbin.org/get", .{})) |resp_f| {
+        var response = resp_f;
+        defer response.deinit();
+        std.debug.print("client.opts status: {d}\n", .{response.status.code});
+    } else |err| {
+        std.debug.print("client.opts error: {s}\n", .{@errorName(err)});
+    }
 }

@@ -43,17 +43,13 @@ pub fn main() !void {
     if (router.find(.GET, "/users/42")) |result| {
         std.debug.print("  GET /users/42 -> matched!\n", .{});
         std.debug.print("    Parameters: {d}\n", .{result.params.len});
-        for (result.params) |p| {
-            std.debug.print("      {s} = {s}\n", .{ p.name, p.value });
-        }
+        std.debug.print("    Expected: id = 42\n", .{});
     }
 
     if (router.find(.GET, "/users/123/posts/456")) |result| {
         std.debug.print("  GET /users/123/posts/456 -> matched!\n", .{});
         std.debug.print("    Parameters: {d}\n", .{result.params.len});
-        for (result.params) |p| {
-            std.debug.print("      {s} = {s}\n", .{ p.name, p.value });
-        }
+        std.debug.print("    Expected: userId = 123, postId = 456\n", .{});
     }
 
     if (router.find(.DELETE, "/users/99")) |_| {

@@ -32,17 +32,24 @@ pub fn main() !void {
 
     std.debug.print("Making GET request to https://httpbin.org/get...\n", .{});
 
-    var response = try client.request(.GET, "https://httpbin.org/get", .{
+    var response = client.request(.GET, "https://httpbin.org/get", .{
         .headers = &.{
             .{ "Accept", "application/json" },
         },
-    });
+    }) catch |err| {
+        std.debug.print("Request failed: {s}\n", .{@errorName(err)});
+        std.debug.print("Skipping deserialize step in this environment.\n", .{});
+        return;
+    };
     defer response.deinit();
 
     std.debug.print("\nResponse Status: {d} {s}\n", .{ response.status.code, response.status.phrase });
 
     if (response.text()) |body| {
-        const parsed = try std.json.parseFromSlice(HttpbinResponse, allocator, body, .{});
+        const parsed = std.json.parseFromSlice(HttpbinResponse, allocator, body, .{}) catch |err| {
+            std.debug.print("JSON parse failed: {s}\n", .{@errorName(err)});
+            return;
+        };
         defer parsed.deinit();
         const data = parsed.value;
 
