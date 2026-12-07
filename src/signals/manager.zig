@@ -175,7 +175,10 @@ fn remove(slot: *Slot) void {
 
     // A notification may already have snapshotted this slot before `active`
     // was cleared. Wait for it to finish before the caller frees the context.
-    while (slot.inFlight.load(.acquire) != 0) std.atomic.spinLoopHint();
+    while (slot.inFlight.load(.acquire) != 0) {
+        std.atomic.spinLoopHint();
+        std.Thread.yield() catch {};
+    }
     slot.context = null;
     slot.mask = .{};
 }

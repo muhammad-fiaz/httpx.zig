@@ -49,9 +49,12 @@ pub fn main() !void {
     defer response.deinit();
 
     // `Response.reader()` returns a `std.Io.Reader` over the buffered body
-    // (Zig 0.16 `std.Io.Reader.fixed`). A short read is the natural
-    // end-of-stream signal: `readSliceShort` returns the number of bytes
-    // actually read, and a zero return means the stream is exhausted.
+    // (`std.Io.Reader.fixed`), so end-of-stream is always reached:
+    // `readSliceShort` returns the number of bytes actually read, and a
+    // zero return means the stream is exhausted. On a live socket, a
+    // single short read per iteration should be used instead of
+    // `readSliceShort`, which waits for the buffer to fill or the peer
+    // to close.
     var buf: [1024]u8 = undefined;
     var reader = response.reader();
     var total: usize = 0;
