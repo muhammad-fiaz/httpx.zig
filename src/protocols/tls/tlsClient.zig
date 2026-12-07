@@ -2045,6 +2045,98 @@ test "standard transport uses the owner's configured CA bundle" {
     try std.testing.expectEqualStrings("pong", &response);
 }
 
+test "standard transport short read returns on keep-alive connection" {
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    var listener = try tcp.Listener.bind(ctx.io, 0);
+    defer listener.close(ctx.io);
+    const port = listener.localPort();
+
+    var server = try serverMod.Server.init(a, ctx.io, .{
+        .certificatePem = testCertPem,
+        .privateKeyPem = testKeyPem,
+    });
+    defer server.deinit();
+
+    // Answer one request, then hold the connection open waiting for the
+    // next one (keep-alive). A client read larger than the reply must
+    // return the short reply instead of blocking for more bytes.
+    const Acceptor = struct {
+        fn run(lst: *tcp.Listener, io: std.Io, srv: *serverMod.Server, out: *?anyerror) void {
+            var sock = lst.accept(io) catch {
+                out.* = error.AcceptFailed;
+                return;
+            };
+            defer sock.close();
+            var conn = srv.accept(&sock) catch |e| {
+                out.* = e;
+                return;
+            };
+            defer conn.deinit();
+            var input: [4]u8 = undefined;
+            var received: usize = 0;
+            while (received < input.len) {
+                const n = conn.read(input[received..]) catch |e| {
+                    out.* = e;
+                    return;
+                };
+                if (n == 0) {
+                    out.* = error.UnexpectedEof;
+                    return;
+                }
+                received += n;
+            }
+            if (!std.mem.eql(u8, &input, "ping")) {
+                out.* = error.BadReply;
+                return;
+            }
+            conn.writeAll("pong") catch |e| {
+                out.* = e;
+                return;
+            };
+            // Keep-alive: block here until the client goes away.
+            var extra: [64]u8 = undefined;
+            _ = conn.read(&extra) catch {};
+            out.* = null;
+        }
+    };
+    var result: ?anyerror = error.NotRun;
+    const thread = try std.Thread.spawn(.{}, Acceptor.run, .{ &listener, ctx.io, &server, &result });
+
+    var owner = try Client.init(a, ctx.io, .{
+        .verify = .caBundle,
+        .caPem = testCertPem,
+        .alpn = &.{.@"http/1.1"},
+        .transport = .std,
+    });
+    defer owner.deinit();
+
+    var addr = try addressMod.Address.parseIp("127.0.0.1");
+    addr.port = port;
+    var sock = try tcp.connectAddressStream(ctx.io, &addr);
+    errdefer sock.close();
+    var conn = try owner.connect(&sock, "localhost", .{});
+    try std.testing.expect(conn.backend == .std);
+
+    try conn.writeAll("ping");
+    // The reply is 4 bytes but the buffer is far larger, and the server
+    // keeps the socket open: this read must return the 4 available bytes
+    // promptly rather than wait for the buffer to fill or the peer to close.
+    var big: [8192]u8 = undefined;
+    const n = try conn.read(&big);
+    try std.testing.expectEqual(@as(usize, 4), n);
+    try std.testing.expectEqualStrings("pong", big[0..n]);
+    conn.deinit();
+    // Close first so the blocked server reader observes EOF and exits;
+    // joining against the open connection would deadlock.
+    sock.close();
+
+    thread.join();
+    try std.testing.expect(result == null);
+}
+
 test "tls.Client rejects garbage identity at init" {
     const a = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();

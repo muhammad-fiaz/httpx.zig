@@ -216,7 +216,13 @@ pub const Connection = struct {
     pub fn destroy(self: *Connection, allocator: Allocator) void {
         // In truncation-tolerant mode there is no closeNotify contract;
         // attempting the write against a vanished peer only risks RST noise.
-        if (!self.allowTruncation) self.client.end() catch {};
+        if (!self.allowTruncation) {
+            self.client.end() catch {};
+            // end() only stages the close_notify ciphertext in the stream
+            // writer's buffer; flush it to the socket or the peer never
+            // sees it and may block waiting for the shutdown alert.
+            self.streamWriter.interface.flush() catch {};
+        }
         allocator.free(self.bufStreamWriter);
         allocator.free(self.bufStreamReader);
         allocator.free(self.bufTlsRead);
@@ -235,11 +241,37 @@ pub const Connection = struct {
 
     /// Plaintext read; returns 0 on clean TLS EOF (closeNotify) or, when
     /// truncation-tolerant, on raw FIN.
+    ///
+    /// This is a SHORT read: it returns once one TLS record has been
+    /// decrypted (or straight from already-decrypted buffered plaintext)
+    /// instead of trying to fill `buffer`. `Reader.readSliceShort` must
+    /// not be used here: it loops until the destination is full or the
+    /// stream ends, which blocks indefinitely on keep-alive / SSE
+    /// connections where the peer sends a short response and holds the
+    /// socket open. The `tls.Client` reader vtable ignores the output
+    /// slices, decrypts into `Reader.buffer`, and reports 0 bytes
+    /// written, so drain any buffered plaintext first and otherwise pull
+    /// a single record via `readVec`. A `readVec` that returns 0 with
+    /// nothing buffered means a non-data record (handshake flight,
+    /// partial record) was consumed; loop for the next one.
     pub fn read(self: *Connection, buffer: []u8) ReadError!usize {
         if (buffer.len == 0) return 0;
         if (self.client.eof()) return 0;
-        // readSliceShort maps EndOfStream internally: 0 == TLS EOF.
-        return self.client.reader.readSliceShort(buffer) catch error.ReadFailed;
+        const r = &self.client.reader;
+        while (r.bufferedLen() == 0) {
+            var data: [1][]u8 = .{buffer};
+            const n = r.readVec(&data) catch |err| switch (err) {
+                error.EndOfStream => return 0,
+                error.ReadFailed => return error.ReadFailed,
+            };
+            if (n > 0) return n;
+            if (self.client.eof()) return 0;
+        }
+        const buffered = r.buffered();
+        const copy_len = @min(buffer.len, buffered.len);
+        @memcpy(buffer[0..copy_len], buffered[0..copy_len]);
+        r.toss(copy_len);
+        return copy_len;
     }
 };
 
