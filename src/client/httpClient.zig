@@ -1911,7 +1911,13 @@ test "struct headers/query string literals serialize as strings on the wire" {
     defer res.deinit();
     try std.testing.expectEqual(@as(u16, 200), res.status);
 
-    while (!cap.done.load(.acquire)) std.Thread.yield() catch {};
+    // Bounded wait: if the capture thread died without recording, fail
+    // the test instead of spinning forever.
+    var waitedMs: usize = 0;
+    while (!cap.done.load(.acquire) and waitedMs < 10_000) : (waitedMs += 1) {
+        clock.sleepMillis(io, 1);
+    }
+    try std.testing.expect(cap.done.load(.acquire));
     const raw = cap.buf[0..cap.len];
     try std.testing.expect(std.mem.indexOf(u8, raw, "Authorization: Bearer my-token") != null);
     try std.testing.expect(std.mem.indexOf(u8, raw, "xCount: 42") != null);
