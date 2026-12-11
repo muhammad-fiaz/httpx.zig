@@ -1654,8 +1654,11 @@ pub const Engine = struct {
         // selection breaks clients without an ALPN hook (e.g. IP-literal
         // handshakes), which then speak HTTP/1.1 by default.
         if (alpnPreference.len > 0 and clientAlpnWire.len > 0) {
-            const selectedOpt = alpnMod.negotiateServer(alpnPreference, clientAlpnWire);
-            if (selectedOpt) |selected| {
+            const selected = alpnMod.negotiateServer(alpnPreference, clientAlpnWire) orelse {
+                self.cbs.onAlert(self.cbs.ctx, .{ .level = .fatal, .description = .noApplicationProtocol });
+                return error.TlsAlert;
+            };
+            {
                 const wire = selected.wireName();
                 if (self.negotiatedAlpn) |old| self.allocator.free(old);
                 self.negotiatedAlpn = try self.allocator.dupe(u8, wire);

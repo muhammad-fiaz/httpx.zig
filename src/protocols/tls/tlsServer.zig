@@ -995,7 +995,7 @@ fn parseAlpnExtension(allocator: Allocator, data: []const u8) !std.ArrayList([]c
     errdefer result.deinit(allocator);
     if (data.len < 2) return error.TlsHandshakeFailed;
     const listLen: usize = (@as(usize, data[0]) << 8) | data[1];
-    if (listLen != data.len - 2) return error.TlsHandshakeFailed;
+    if (listLen == 0 or listLen != data.len - 2) return error.TlsHandshakeFailed;
     var pos: usize = 2;
     const listEnd = 2 + listLen;
     while (pos < listEnd) {
@@ -1126,6 +1126,7 @@ test "TLS extension parsers reject malformed SNI and ALPN" {
     try std.testing.expectError(error.TlsHandshakeFailed, parseSniExtension(&.{ 0, 5, 0, 0, 1, 'x', 0 }));
     try std.testing.expectError(error.TlsHandshakeFailed, parseAlpnExtension(a, &.{ 0, 3, 2, 'h' }));
     try std.testing.expectError(error.TlsHandshakeFailed, parseAlpnExtension(a, &.{ 0, 2, 0, 'x' }));
+    try std.testing.expectError(error.TlsHandshakeFailed, parseAlpnExtension(a, &.{ 0, 0 }));
 }
 test "clienthello single-entry alpn offer parses back" {
     const a = std.testing.allocator;

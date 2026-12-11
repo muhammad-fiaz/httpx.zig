@@ -97,6 +97,7 @@ pub const PREFERENCES = struct {
 /// Parses an ALPN ProtocolNameList body (without extension header):
 /// sequence of u8-length-prefixed names.
 pub fn parseList(allocator: Allocator, body: []const u8) Error![]const []const u8 {
+    if (body.len == 0) return Error.MalformedList;
     if (body.len > MAX_LIST_LENGTH) return Error.ListTooLarge;
     var names = std.ArrayList([]const u8).empty;
     errdefer names.deinit(allocator);
@@ -219,4 +220,8 @@ test "ALPN rejects an oversized protocol list" {
     var body: [MAX_LIST_LENGTH + 1]u8 = undefined;
     @memset(&body, 1);
     try std.testing.expectError(Error.ListTooLarge, parseList(std.testing.allocator, &body));
+}
+
+test "ALPN rejects an empty protocol list" {
+    try std.testing.expectError(Error.MalformedList, parseList(std.testing.allocator, &.{}));
 }
