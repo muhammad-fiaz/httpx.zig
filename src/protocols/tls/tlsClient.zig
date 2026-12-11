@@ -553,11 +553,12 @@ pub const Client = struct {
             }
         }
 
-        // Transport selection preserves the historical routing exactly:
-        // native when the handshake needs it, standard otherwise.
+        // Transport selection: `.native` handles mTLS, PSK resumption, ALPN h2,
+        // and IP-literal SAN verification (std.crypto.tls.Client does not
+        // verify IP SANs).
         const useNative = switch (wantedTransport) {
             .native => true,
-            .std => false,
+            .std => verify != .none and transportMod.isIpLiteral(host),
             .auto => idChain != null or opts.session != null or alpnContainsH2(alpnList) or (verify != .none and transportMod.isIpLiteral(host)),
         };
         if (!useNative) {
