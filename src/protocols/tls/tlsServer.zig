@@ -203,6 +203,7 @@ pub const Server = struct {
         postHandshake: handshakeMod.MessageReassembler,
 
         pub fn deinit(self: *Connection) void {
+            self.appKeys.zero();
             self.postHandshake.deinit();
             self.allocator.free(self.writeBuf);
             self.allocator.free(self.readBuf);
@@ -223,7 +224,8 @@ pub const Server = struct {
                     self.appKeys.cipher,
                 );
                 self.socket.writeAll(encoded.bytes[0..encoded.len]) catch return error.IoError;
-                self.txSeq +%= 1;
+                if (self.txSeq == std.math.maxInt(u64)) return error.SequenceOverflow;
+                self.txSeq += 1;
                 offset += chunkLen;
             }
         }
@@ -306,7 +308,8 @@ pub const Server = struct {
                     &self.appKeys.clientIv,
                     self.appKeys.cipher,
                 ) catch return error.TlsRecordError;
-                self.rxSeq +%= 1;
+                if (self.rxSeq == std.math.maxInt(u64)) return error.SequenceOverflow;
+                self.rxSeq += 1;
 
                 switch (result.contentType) {
                     .application_data => {},

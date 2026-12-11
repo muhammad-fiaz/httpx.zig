@@ -172,6 +172,15 @@ pub const DerivedKeys = struct {
     /// RFC 9846 §4.7.3 limits send epochs to 2^48-1.
     pub const MAX_SEND_EPOCH: u64 = (1 << 48) - 1;
 
+    pub fn zero(self: *DerivedKeys) void {
+        std.crypto.secureZero(u8, &self.clientKey);
+        std.crypto.secureZero(u8, &self.clientIv);
+        std.crypto.secureZero(u8, &self.serverKey);
+        std.crypto.secureZero(u8, &self.serverIv);
+        std.crypto.secureZero(u8, &self.clientTrafficSecret);
+        std.crypto.secureZero(u8, &self.serverTrafficSecret);
+    }
+
     pub fn clientKeySlice(self: *const DerivedKeys) []const u8 {
         return self.clientKey[0..self.clientKeyLen];
     }

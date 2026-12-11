@@ -163,6 +163,7 @@ pub const Connection = struct {
         );
 
         var entropy: [tls.Client.Options.entropy_len]u8 = undefined;
+        defer std.crypto.secureZero(u8, &entropy);
         io.random(&entropy);
 
         // SNI handling: virtual-hosted HTTPS servers abort the handshake
