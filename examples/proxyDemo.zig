@@ -38,6 +38,6 @@ pub fn main() !void {
     };
     defer response.deinit();
 
-    std.debug.print("Status: {d}\n", .{response.status});
+    std.debug.print("GET /get (via proxy) -> Status: {d}\n", .{response.status});
     std.debug.print("Body length: {d}\n", .{response.body.len});
 }

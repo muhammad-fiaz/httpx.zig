@@ -1,14 +1,11 @@
-//! XML parser with a Tree-sitter structural foundation.
+//! Native XML tokenizer and DOM builder.
 //!
-//! The Tree-sitter XML grammar below tokenizes source into tags, text,
-//! comments, CDATA, and processing instructions. The DOM builder consumes
-//! those syntax nodes directly, preserving tag case and namespaces.
-//! Parses XML into a dom.Tree. Preserves tag case and CDATA sections.
+//! Parses XML into a `dom.Tree` in a single pass, preserving tag case,
+//! namespaces, comments, CDATA sections, and processing instructions.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const dom = @import("dom.zig");
-const ts = @import("treesitter");
 const z = @import("zigantic");
 const Tree = dom.Tree;
 const Attribute = dom.Attribute;
@@ -63,301 +60,6 @@ fn isXmlChar(cp: u21) bool {
         (cp >= 0x10000 and cp <= 0x10FFFF);
 }
 
-pub const XmlTree = ts.Tree;
-pub const XmlNode = ts.Node;
-
-const xmlSymEnd: u16 = 0;
-const xmlSymOpenTag: u16 = 1;
-const xmlSymCloseTag: u16 = 2;
-const xmlSymSelfcloseTag: u16 = 3;
-const xmlSymComment: u16 = 4;
-const xmlSymCdata: u16 = 5;
-const xmlSymPi: u16 = 6;
-const xmlSymDoctype: u16 = 7;
-const xmlSymText: u16 = 8;
-const xmlSymProgram: u16 = 9;
-const xmlSymNodes: u16 = 10;
-const xmlSymNode: u16 = 11;
-const xmlSymError: u16 = 12;
-
-fn isXmlTagChar(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == ':' or c == '.' or c == '?';
-}
-
-fn xmlTagNameLen(source: []const u8, start: usize) usize {
-    var i = start;
-    while (i < source.len and isXmlTagChar(source[i])) : (i += 1) {}
-    return i - start;
-}
-
-fn matchXmlOpenTag(source: []const u8, start: usize) ?usize {
-    if (start + 2 > source.len or source[start] != '<') return null;
-    const c1 = source[start + 1];
-    if (c1 == '/' or c1 == '!' or c1 == '?') return null;
-    if (!std.ascii.isAlphabetic(c1) and c1 != '_' and c1 != ':') return null;
-    var i = start + 1 + xmlTagNameLen(source, start + 1);
-    var inQuote: u8 = 0;
-    while (i < source.len) {
-        const c = source[i];
-        if (inQuote != 0) {
-            if (c == inQuote) inQuote = 0;
-            i += 1;
-            continue;
-        }
-        if (c == '"' or c == '\'') {
-            inQuote = c;
-            i += 1;
-            continue;
-        }
-        if (c == '>') {
-            if (i > start + 1 and source[i - 1] == '/') return null;
-            return i + 1 - start;
-        }
-        i += 1;
-    }
-    return null;
-}
-
-fn matchXmlCloseTag(source: []const u8, start: usize) ?usize {
-    if (start + 3 > source.len or source[start] != '<' or source[start + 1] != '/') return null;
-    var i = start + 2;
-    while (i < source.len and (source[i] == ' ' or source[i] == '\t' or source[i] == '\r' or source[i] == '\n')) : (i += 1) {}
-    if (xmlTagNameLen(source, i) == 0) return null;
-    i += xmlTagNameLen(source, i);
-    while (i < source.len and (source[i] == ' ' or source[i] == '\t' or source[i] == '\r' or source[i] == '\n')) : (i += 1) {}
-    if (i >= source.len or source[i] != '>') return null;
-    return i + 1 - start;
-}
-
-fn matchXmlSelfCloseTag(source: []const u8, start: usize) ?usize {
-    if (start + 3 > source.len or source[start] != '<') return null;
-    const c1 = source[start + 1];
-    if (c1 == '/' or c1 == '!' or c1 == '?') return null;
-    if (!std.ascii.isAlphabetic(c1) and c1 != '_' and c1 != ':') return null;
-    var i = start + 1 + xmlTagNameLen(source, start + 1);
-    var inQuote: u8 = 0;
-    while (i < source.len) {
-        const c = source[i];
-        if (inQuote != 0) {
-            if (c == inQuote) inQuote = 0;
-            i += 1;
-            continue;
-        }
-        if (c == '"' or c == '\'') {
-            inQuote = c;
-            i += 1;
-            continue;
-        }
-        if (c == '>' and i > start + 1 and source[i - 1] == '/') return i + 1 - start;
-        if (c == '>') return null;
-        i += 1;
-    }
-    return null;
-}
-
-fn matchXmlComment(source: []const u8, start: usize) ?usize {
-    if (start + 4 > source.len) return null;
-    if (!std.mem.eql(u8, source[start .. start + 4], "<!--")) return null;
-    const close = std.mem.indexOfPos(u8, source, start + 4, "-->") orelse return source.len - start;
-    return close + 3 - start;
-}
-
-fn matchXmlCdata(source: []const u8, start: usize) ?usize {
-    if (start + 9 > source.len) return null;
-    if (!std.mem.eql(u8, source[start .. start + 9], "<![CDATA[")) return null;
-    const close = std.mem.indexOfPos(u8, source, start + 9, "]]>") orelse return source.len - start;
-    return close + 3 - start;
-}
-
-fn matchXmlPi(source: []const u8, start: usize) ?usize {
-    if (start + 2 > source.len or source[start] != '<' or source[start + 1] != '?') return null;
-    const close = std.mem.indexOfPos(u8, source, start + 2, "?>") orelse return null;
-    return close + 2 - start;
-}
-
-fn matchXmlDoctype(source: []const u8, start: usize) ?usize {
-    if (start + 2 > source.len or source[start] != '<' or source[start + 1] != '!') return null;
-    if (start + 9 <= source.len and std.mem.eql(u8, source[start .. start + 9], "<![CDATA[")) return null;
-    if (start + 4 <= source.len and std.mem.eql(u8, source[start .. start + 4], "<!--")) return null;
-    var i = start + 2;
-    var depth: usize = 0;
-    var inQuote: u8 = 0;
-    while (i < source.len) {
-        const c = source[i];
-        if (inQuote != 0) {
-            if (c == inQuote) inQuote = 0;
-            i += 1;
-            continue;
-        }
-        if (c == '"' or c == '\'') {
-            inQuote = c;
-            i += 1;
-            continue;
-        }
-        if (c == '[') depth += 1;
-        if (c == '>') {
-            if (depth == 0) return i + 1 - start;
-            depth -= 0;
-        }
-        if (c == ']' and depth > 0) depth -= 1;
-        i += 1;
-    }
-    return null;
-}
-
-fn matchXmlText(source: []const u8, start: usize) ?usize {
-    if (start >= source.len) return null;
-    if (source[start] == '<') {
-        if (start + 1 >= source.len) return 1;
-        const n = source[start + 1];
-        if (std.ascii.isAlphabetic(n) or n == '_' or n == ':' or n == '/' or n == '!' or n == '?') return null;
-        return 1;
-    }
-    var i = start;
-    while (i < source.len and source[i] != '<') : (i += 1) {}
-    return i - start;
-}
-
-const xmlSymbolTable: []const ts.language_mod.symbols.SymbolInfo = &.{
-    .{ .id = xmlSymEnd, .name = "end", .kind = .end, .metadata = .{ .visible = false, .named = false } },
-    .{ .id = xmlSymOpenTag, .name = "open_tag", .kind = .terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = xmlSymCloseTag, .name = "close_tag", .kind = .terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = xmlSymSelfcloseTag, .name = "selfclose_tag", .kind = .terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = xmlSymComment, .name = "comment", .kind = .terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = xmlSymCdata, .name = "cdata", .kind = .terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = xmlSymPi, .name = "pi", .kind = .terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = xmlSymDoctype, .name = "doctype", .kind = .terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = xmlSymText, .name = "text", .kind = .terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = xmlSymProgram, .name = "program", .kind = .non_terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = xmlSymNodes, .name = "nodes", .kind = .non_terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = xmlSymNode, .name = "node", .kind = .non_terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = xmlSymError, .name = "ERROR", .kind = .non_terminal, .metadata = .{ .visible = true, .named = true } },
-};
-
-const xmlTokenMatchers: []const ts.language_mod.TokenMatcher = &.{
-    .{ .symbol = xmlSymCdata, .match = matchXmlCdata },
-    .{ .symbol = xmlSymComment, .match = matchXmlComment },
-    .{ .symbol = xmlSymPi, .match = matchXmlPi },
-    .{ .symbol = xmlSymDoctype, .match = matchXmlDoctype },
-    .{ .symbol = xmlSymCloseTag, .match = matchXmlCloseTag },
-    .{ .symbol = xmlSymSelfcloseTag, .match = matchXmlSelfCloseTag },
-    .{ .symbol = xmlSymOpenTag, .match = matchXmlOpenTag },
-    .{ .symbol = xmlSymText, .match = matchXmlText },
-};
-
-const xmlS0Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = xmlSymOpenTag, .action = .{ .shift = 6 } },
-    .{ .symbol = xmlSymCloseTag, .action = .{ .shift = 12 } },
-    .{ .symbol = xmlSymSelfcloseTag, .action = .{ .shift = 7 } },
-    .{ .symbol = xmlSymText, .action = .{ .shift = 8 } },
-    .{ .symbol = xmlSymComment, .action = .{ .shift = 9 } },
-    .{ .symbol = xmlSymCdata, .action = .{ .shift = 10 } },
-    .{ .symbol = xmlSymPi, .action = .{ .shift = 13 } },
-    .{ .symbol = xmlSymDoctype, .action = .{ .shift = 14 } },
-    .{ .symbol = xmlSymEnd, .action = .{ .reduce = .{ .symbol = xmlSymProgram, .child_count = 0, .production_id = 0 } } },
-};
-const xmlS0Gotos: []const ts.language_mod.tables.GotoEntry = &.{
-    .{ .symbol = xmlSymProgram, .state = 1 },
-    .{ .symbol = xmlSymNodes, .state = 2 },
-    .{ .symbol = xmlSymNode, .state = 3 },
-};
-const xmlS1Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = xmlSymEnd, .action = .accept },
-};
-const xmlS2Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = xmlSymOpenTag, .action = .{ .shift = 6 } },
-    .{ .symbol = xmlSymCloseTag, .action = .{ .shift = 12 } },
-    .{ .symbol = xmlSymSelfcloseTag, .action = .{ .shift = 7 } },
-    .{ .symbol = xmlSymText, .action = .{ .shift = 8 } },
-    .{ .symbol = xmlSymComment, .action = .{ .shift = 9 } },
-    .{ .symbol = xmlSymCdata, .action = .{ .shift = 10 } },
-    .{ .symbol = xmlSymPi, .action = .{ .shift = 13 } },
-    .{ .symbol = xmlSymDoctype, .action = .{ .shift = 14 } },
-    .{ .symbol = xmlSymEnd, .action = .{ .reduce = .{ .symbol = xmlSymProgram, .child_count = 1, .production_id = 1 } } },
-};
-const xmlS2Gotos: []const ts.language_mod.tables.GotoEntry = &.{
-    .{ .symbol = xmlSymNode, .state = 4 },
-};
-const xmlS3Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = xmlSymOpenTag, .action = .{ .reduce = .{ .symbol = xmlSymNodes, .child_count = 1, .production_id = 2 } } },
-    .{ .symbol = xmlSymCloseTag, .action = .{ .reduce = .{ .symbol = xmlSymNodes, .child_count = 1, .production_id = 2 } } },
-    .{ .symbol = xmlSymSelfcloseTag, .action = .{ .reduce = .{ .symbol = xmlSymNodes, .child_count = 1, .production_id = 2 } } },
-    .{ .symbol = xmlSymText, .action = .{ .reduce = .{ .symbol = xmlSymNodes, .child_count = 1, .production_id = 2 } } },
-    .{ .symbol = xmlSymComment, .action = .{ .reduce = .{ .symbol = xmlSymNodes, .child_count = 1, .production_id = 2 } } },
-    .{ .symbol = xmlSymCdata, .action = .{ .reduce = .{ .symbol = xmlSymNodes, .child_count = 1, .production_id = 2 } } },
-    .{ .symbol = xmlSymPi, .action = .{ .reduce = .{ .symbol = xmlSymNodes, .child_count = 1, .production_id = 2 } } },
-    .{ .symbol = xmlSymDoctype, .action = .{ .reduce = .{ .symbol = xmlSymNodes, .child_count = 1, .production_id = 2 } } },
-    .{ .symbol = xmlSymEnd, .action = .{ .reduce = .{ .symbol = xmlSymNodes, .child_count = 1, .production_id = 2 } } },
-};
-const xmlS4Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = xmlSymOpenTag, .action = .{ .reduce = .{ .symbol = xmlSymNodes, .child_count = 2, .production_id = 3 } } },
-    .{ .symbol = xmlSymCloseTag, .action = .{ .reduce = .{ .symbol = xmlSymNodes, .child_count = 2, .production_id = 3 } } },
-    .{ .symbol = xmlSymSelfcloseTag, .action = .{ .reduce = .{ .symbol = xmlSymNodes, .child_count = 2, .production_id = 3 } } },
-    .{ .symbol = xmlSymText, .action = .{ .reduce = .{ .symbol = xmlSymNodes, .child_count = 2, .production_id = 3 } } },
-    .{ .symbol = xmlSymComment, .action = .{ .reduce = .{ .symbol = xmlSymNodes, .child_count = 2, .production_id = 3 } } },
-    .{ .symbol = xmlSymCdata, .action = .{ .reduce = .{ .symbol = xmlSymNodes, .child_count = 2, .production_id = 3 } } },
-    .{ .symbol = xmlSymPi, .action = .{ .reduce = .{ .symbol = xmlSymNodes, .child_count = 2, .production_id = 3 } } },
-    .{ .symbol = xmlSymDoctype, .action = .{ .reduce = .{ .symbol = xmlSymNodes, .child_count = 2, .production_id = 3 } } },
-    .{ .symbol = xmlSymEnd, .action = .{ .reduce = .{ .symbol = xmlSymNodes, .child_count = 2, .production_id = 3 } } },
-};
-const xmlS5Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = xmlSymOpenTag, .action = .{ .reduce = .{ .symbol = xmlSymNode, .child_count = 1, .production_id = 4 } } },
-    .{ .symbol = xmlSymCloseTag, .action = .{ .reduce = .{ .symbol = xmlSymNode, .child_count = 1, .production_id = 4 } } },
-    .{ .symbol = xmlSymSelfcloseTag, .action = .{ .reduce = .{ .symbol = xmlSymNode, .child_count = 1, .production_id = 4 } } },
-    .{ .symbol = xmlSymText, .action = .{ .reduce = .{ .symbol = xmlSymNode, .child_count = 1, .production_id = 4 } } },
-    .{ .symbol = xmlSymComment, .action = .{ .reduce = .{ .symbol = xmlSymNode, .child_count = 1, .production_id = 4 } } },
-    .{ .symbol = xmlSymCdata, .action = .{ .reduce = .{ .symbol = xmlSymNode, .child_count = 1, .production_id = 4 } } },
-    .{ .symbol = xmlSymPi, .action = .{ .reduce = .{ .symbol = xmlSymNode, .child_count = 1, .production_id = 4 } } },
-    .{ .symbol = xmlSymDoctype, .action = .{ .reduce = .{ .symbol = xmlSymNode, .child_count = 1, .production_id = 4 } } },
-    .{ .symbol = xmlSymEnd, .action = .{ .reduce = .{ .symbol = xmlSymNode, .child_count = 1, .production_id = 4 } } },
-};
-
-const xmlParseStates: []const ts.language_mod.tables.ParseState = &.{
-    .{ .actions = xmlS0Actions, .gotos = xmlS0Gotos },
-    .{ .actions = xmlS1Actions },
-    .{ .actions = xmlS2Actions, .gotos = xmlS2Gotos },
-    .{ .actions = xmlS3Actions },
-    .{ .actions = xmlS4Actions },
-    .{ .actions = xmlS5Actions },
-    .{ .actions = xmlS5Actions },
-    .{ .actions = xmlS5Actions },
-    .{ .actions = xmlS5Actions },
-    .{ .actions = xmlS5Actions },
-    .{ .actions = xmlS5Actions },
-    .{ .actions = xmlS5Actions },
-    .{ .actions = xmlS5Actions },
-    .{ .actions = xmlS5Actions },
-    .{ .actions = xmlS5Actions },
-};
-
-pub const xmlLanguage: ts.Language = .{
-    .metadata = .{
-        .name = "xml",
-        .abi_version = ts.language_mod.metadata.current_abi_version,
-        .version = "0.0.1",
-        .symbol_count = 13,
-        .state_count = 15,
-        .field_count = 0,
-    },
-    .symbols = xmlSymbolTable,
-    .token_matchers = xmlTokenMatchers,
-    .extra_symbols = &.{},
-    .table = .{
-        .states = xmlParseStates,
-        .start_state = 0,
-        .end_symbol = xmlSymEnd,
-        .error_symbol = xmlSymError,
-    },
-    .fields = .{},
-};
-
-fn parseXmlTree(allocator: Allocator, src: []const u8) ParseError!XmlTree {
-    var parser = ts.Parser.init(allocator);
-    defer parser.deinit();
-    parser.setLanguage(xmlLanguage) catch return error.OutOfMemory;
-    return parser.parseString(src) catch return error.OutOfMemory;
-}
-
 const XmlTokenKind = enum { openTag, closeTag, selfcloseTag, comment, cdata, pi, doctype, text };
 
 const XmlToken = struct {
@@ -366,41 +68,120 @@ const XmlToken = struct {
     end: usize,
 };
 
-fn collectXmlTokens(tree: *const XmlTree, allocator: Allocator) Allocator.Error![]XmlToken {
-    var out = std.ArrayList(XmlToken).empty;
+const XmlScanResult = struct {
+    tokens: []XmlToken,
+    hasError: bool,
+};
+
+fn scanXmlTokens(allocator: Allocator, source: []const u8) Allocator.Error!XmlScanResult {
+    var out: std.ArrayList(XmlToken) = .empty;
     errdefer out.deinit(allocator);
-    var stack = std.ArrayList(ts.Node).empty;
-    defer stack.deinit(allocator);
-    try stack.append(allocator, tree.rootNode());
-    var ordered = std.ArrayList(ts.Node).empty;
-    defer ordered.deinit(allocator);
-    while (stack.pop()) |cur| {
-        const t = cur.nodeType();
-        if (std.mem.eql(u8, t, "open_tag") or std.mem.eql(u8, t, "close_tag") or
-            std.mem.eql(u8, t, "selfclose_tag") or std.mem.eql(u8, t, "comment") or
-            std.mem.eql(u8, t, "cdata") or std.mem.eql(u8, t, "pi") or
-            std.mem.eql(u8, t, "doctype") or std.mem.eql(u8, t, "text"))
-        {
-            try ordered.append(allocator, cur);
-            continue;
+
+    var hasError = false;
+    var i: usize = 0;
+
+    while (i < source.len) {
+        if (source[i] == '<') {
+            if (i + 4 <= source.len and std.mem.eql(u8, source[i .. i + 4], "<!--")) {
+                const start = i;
+                if (std.mem.indexOfPos(u8, source, i + 4, "-->")) |endIdx| {
+                    i = endIdx + 3;
+                } else {
+                    hasError = true;
+                    i = source.len;
+                }
+                try out.append(allocator, .{ .kind = .comment, .start = start, .end = i });
+                continue;
+            }
+            if (i + 9 <= source.len and std.mem.eql(u8, source[i .. i + 9], "<![CDATA[")) {
+                const start = i;
+                if (std.mem.indexOfPos(u8, source, i + 9, "]]>")) |endIdx| {
+                    i = endIdx + 3;
+                } else {
+                    hasError = true;
+                    i = source.len;
+                }
+                try out.append(allocator, .{ .kind = .cdata, .start = start, .end = i });
+                continue;
+            }
+            if (i + 9 <= source.len and std.ascii.eqlIgnoreCase(source[i .. i + 9], "<!doctype")) {
+                const start = i;
+                var j = i + 9;
+                var bracketDepth: usize = 0;
+                var closed = false;
+                while (j < source.len) : (j += 1) {
+                    if (source[j] == '[') {
+                        bracketDepth += 1;
+                    } else if (source[j] == ']' and bracketDepth > 0) {
+                        bracketDepth -= 1;
+                    } else if (source[j] == '>' and bracketDepth == 0) {
+                        j += 1;
+                        closed = true;
+                        break;
+                    }
+                }
+                if (!closed) hasError = true;
+                try out.append(allocator, .{ .kind = .doctype, .start = start, .end = j });
+                i = j;
+                continue;
+            }
+            if (i + 2 <= source.len and source[i + 1] == '?') {
+                const start = i;
+                if (std.mem.indexOfPos(u8, source, i + 2, "?>")) |endIdx| {
+                    i = endIdx + 2;
+                } else {
+                    hasError = true;
+                    i = source.len;
+                }
+                try out.append(allocator, .{ .kind = .pi, .start = start, .end = i });
+                continue;
+            }
+            if (i + 2 <= source.len and source[i + 1] == '/') {
+                const start = i;
+                if (std.mem.indexOfScalarPos(u8, source, i + 2, '>')) |endIdx| {
+                    i = endIdx + 1;
+                } else {
+                    hasError = true;
+                    i = source.len;
+                }
+                try out.append(allocator, .{ .kind = .closeTag, .start = start, .end = i });
+                continue;
+            }
+            if (i + 1 < source.len and (std.ascii.isAlphabetic(source[i + 1]) or source[i + 1] == '_' or source[i + 1] == ':')) {
+                const start = i;
+                var j = i + 1;
+                var quote: u8 = 0;
+                var closed = false;
+                var selfClose = false;
+                while (j < source.len) : (j += 1) {
+                    const b = source[j];
+                    if (quote != 0) {
+                        if (b == quote) quote = 0;
+                    } else if (b == '"' or b == '\'') {
+                        quote = b;
+                    } else if (b == '>') {
+                        selfClose = j > start + 1 and source[j - 1] == '/';
+                        j += 1;
+                        closed = true;
+                        break;
+                    }
+                }
+                if (!closed) hasError = true;
+                try out.append(allocator, .{ .kind = if (selfClose) .selfcloseTag else .openTag, .start = start, .end = j });
+                i = j;
+                continue;
+            }
         }
-        var i: u32 = cur.childCount();
-        while (i > 0) {
-            i -= 1;
-            if (cur.child(i)) |c| try stack.append(allocator, c);
-        }
+        const start = i;
+        i += 1;
+        while (i < source.len and source[i] != '<') : (i += 1) {}
+        try out.append(allocator, .{ .kind = .text, .start = start, .end = i });
     }
-    std.mem.sort(ts.Node, ordered.items, {}, struct {
-        fn less(_: void, a: ts.Node, b: ts.Node) bool {
-            return a.startByte() < b.startByte();
-        }
-    }.less);
-    for (ordered.items) |n| {
-        const t = n.nodeType();
-        const kind: XmlTokenKind = if (std.mem.eql(u8, t, "open_tag")) .openTag else if (std.mem.eql(u8, t, "close_tag")) .closeTag else if (std.mem.eql(u8, t, "selfclose_tag")) .selfcloseTag else if (std.mem.eql(u8, t, "comment")) .comment else if (std.mem.eql(u8, t, "cdata")) .cdata else if (std.mem.eql(u8, t, "pi")) .pi else if (std.mem.eql(u8, t, "doctype")) .doctype else .text;
-        try out.append(allocator, .{ .kind = kind, .start = n.startByte(), .end = n.endByte() });
-    }
-    return out.toOwnedSlice(allocator);
+
+    return .{
+        .tokens = try out.toOwnedSlice(allocator),
+        .hasError = hasError,
+    };
 }
 
 pub const ParseError = error{
@@ -441,14 +222,12 @@ pub fn parse(arena: Allocator, xmlSrc: []const u8, opts: Options) ParseError!Tre
         .opts = opts,
     };
     try p.openStack.append(arena, root);
-    var tsTree = try parseXmlTree(arena, xmlSrc);
-    defer tsTree.deinit();
-    const tokens = try collectXmlTokens(&tsTree, arena);
-    if (tsTree.hasError()) {
+    const scan = try scanXmlTokens(arena, xmlSrc);
+    if (scan.hasError) {
         tree.getMut(root).hasError = true;
         if (!opts.lenient) return error.MalformedXml;
     }
-    try p.runTokens(tokens);
+    try p.runTokens(scan.tokens);
     return tree;
 }
 
@@ -613,10 +392,10 @@ fn isStop(c: u8) bool {
 
 test "xml grammar tokenizes elements and text" {
     const a = std.testing.allocator;
-    var t = try parseXmlTree(a, "<feed xmlns=\"http://a\"><title>x</title></feed>");
-    defer t.deinit();
-    try std.testing.expect(!t.hasError());
-    try std.testing.expectEqualStrings("program", t.rootNode().nodeType());
+    const scan = try scanXmlTokens(a, "<feed xmlns=\"http://a\"><title>x</title></feed>");
+    defer a.free(scan.tokens);
+    try std.testing.expect(!scan.hasError);
+    try std.testing.expectEqual(@as(usize, 5), scan.tokens.len);
 }
 
 test "xml preserves namespaces and cdata via syntax tree" {

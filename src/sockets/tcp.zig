@@ -642,7 +642,7 @@ pub const Socket = struct {
                 const rc = ws.recv(s, buf.ptr, @intCast(@min(buf.len, 65536)), 0);
                 if (rc == ws.SOCKET_ERROR) {
                     return switch (ws.WSAGetLastError()) {
-                        10054 => ReadError.ConnectionReset, // WSAECONNRESET
+                        10053, 10054 => ReadError.ConnectionReset, // WSAECONNABORTED, WSAECONNRESET
                         ws.WSAETIMEDOUT => ReadError.Timeout,
                         0 => ReadError.ConnectionClosed,
                         else => ReadError.ReadFailed,

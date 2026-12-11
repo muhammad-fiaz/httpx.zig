@@ -49,7 +49,7 @@ pub fn main() !void {
         return;
     };
 
-    std.debug.print("Update succeeded: {s} ({d} bytes)\n", .{ res.destination, res.downloadedBytes });
+    std.debug.print("Update succeeded: {s} ({d} bytes)\n", .{ httpx.client.download.destinationPath(&res), res.downloadedBytes });
 
     server.requestShutdown();
     thread.join();

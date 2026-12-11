@@ -36,6 +36,6 @@ pub fn main() !void {
     var response = try client.get(url, .{});
     defer response.deinit();
 
-    std.debug.print("Status: {d}\n", .{response.status});
+    std.debug.print("GET /get -> Status: {d}\n", .{response.status});
     std.debug.print("Body: {s}\n", .{response.bytes()});
 }

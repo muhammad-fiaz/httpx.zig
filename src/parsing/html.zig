@@ -1,16 +1,15 @@
-//! HTML5 parser with a Tree-sitter structural foundation.
+//! Native HTML5 tokenizer and DOM builder.
 //!
-//! The Tree-sitter HTML grammar below tokenizes source into tags, text,
-//! comments, and declarations (with byte ranges and error recovery).
-//! The DOM builder consumes those syntax nodes directly, applying HTML5
-//! semantics: void elements, raw-text elements (script/style), attribute
-//! parsing (quoted/unquoted/boolean), case-insensitive tag matching,
-//! source range tracking, and graceful recovery for malformed input.
+//! Tokenizes HTML source into tags, text, comments, processing instructions,
+//! and declarations in a single pass with byte ranges and line/column points.
+//! The DOM builder consumes those tokens directly, applying HTML5 semantics:
+//! void elements, raw-text elements (script/style), attribute parsing
+//! (quoted/unquoted/boolean), case-insensitive tag matching, source range
+//! tracking, and graceful recovery for malformed input.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const dom = @import("dom.zig");
-const ts = @import("treesitter");
 const z = @import("zigantic");
 const Tree = dom.Tree;
 const Node = dom.Node;
@@ -19,431 +18,235 @@ const SourceRange = dom.SourceRange;
 const SourcePoint = dom.SourcePoint;
 const NO_NODE = dom.NO_NODE;
 
-pub const HtmlTree = ts.Tree;
-pub const HtmlNode = ts.Node;
-
-const htmlSymEnd: u16 = 0;
-const htmlSymOpenTag: u16 = 1;
-const htmlSymCloseTag: u16 = 2;
-const htmlSymSelfcloseTag: u16 = 3;
-const htmlSymComment: u16 = 4;
-const htmlSymDoctype: u16 = 5;
-const htmlSymPi: u16 = 6;
-const htmlSymText: u16 = 7;
-const htmlSymProgram: u16 = 8;
-const htmlSymNodes: u16 = 9;
-const htmlSymNode: u16 = 10;
-const htmlSymError: u16 = 11;
-
-fn isHtmlTagChar(c: u8) bool {
-    return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == ':' or c == '.';
-}
-
-fn matchHtmlTagName(source: []const u8, start: usize) usize {
-    var i = start;
-    while (i < source.len and isHtmlTagChar(source[i])) : (i += 1) {}
-    return i - start;
-}
-
-fn matchHtmlOpenTag(source: []const u8, start: usize) ?usize {
-    if (start + 2 > source.len or source[start] != '<') return null;
-    const c1 = source[start + 1];
-    if (c1 == '/' or c1 == '!' or c1 == '?') return null;
-    if (!std.ascii.isAlphabetic(c1)) return null;
-    var i = start + 1 + matchHtmlTagName(source, start + 1);
-    var inQuote: u8 = 0;
-    while (i < source.len) {
-        const c = source[i];
-        if (inQuote != 0) {
-            if (c == inQuote) inQuote = 0;
-            i += 1;
-            continue;
-        }
-        if (c == '"' or c == '\'') {
-            inQuote = c;
-            i += 1;
-            continue;
-        }
-        if (c == '>') {
-            if (i > start + 1 and source[i - 1] == '/') return null;
-            return i + 1 - start;
-        }
-        i += 1;
-    }
-    return null;
-}
-
-fn matchHtmlCloseTag(source: []const u8, start: usize) ?usize {
-    if (start + 3 > source.len or source[start] != '<' or source[start + 1] != '/') return null;
-    var i = start + 2;
-    while (i < source.len and (source[i] == ' ' or source[i] == '\t' or source[i] == '\r' or source[i] == '\n')) : (i += 1) {}
-    const nameLen = matchHtmlTagName(source, i);
-    if (nameLen == 0) return null;
-    i += nameLen;
-    while (i < source.len and (source[i] == ' ' or source[i] == '\t' or source[i] == '\r' or source[i] == '\n')) : (i += 1) {}
-    if (i >= source.len or source[i] != '>') return null;
-    return i + 1 - start;
-}
-
-fn matchHtmlSelfCloseTag(source: []const u8, start: usize) ?usize {
-    if (start + 3 > source.len or source[start] != '<') return null;
-    const c1 = source[start + 1];
-    if (c1 == '/' or c1 == '!' or c1 == '?') return null;
-    if (!std.ascii.isAlphabetic(c1)) return null;
-    var i = start + 1 + matchHtmlTagName(source, start + 1);
-    var inQuote: u8 = 0;
-    while (i < source.len) {
-        const c = source[i];
-        if (inQuote != 0) {
-            if (c == inQuote) inQuote = 0;
-            i += 1;
-            continue;
-        }
-        if (c == '"' or c == '\'') {
-            inQuote = c;
-            i += 1;
-            continue;
-        }
-        if (c == '>' and i > start + 1 and source[i - 1] == '/') return i + 1 - start;
-        if (c == '>') return null;
-        i += 1;
-    }
-    return null;
-}
-
-fn matchHtmlComment(source: []const u8, start: usize) ?usize {
-    if (start + 4 > source.len) return null;
-    if (!std.mem.eql(u8, source[start .. start + 4], "<!--")) return null;
-    const close = std.mem.indexOfPos(u8, source, start + 4, "-->") orelse return source.len - start;
-    return close + 3 - start;
-}
-
-fn matchHtmlDoctype(source: []const u8, start: usize) ?usize {
-    if (start + 2 > source.len or source[start] != '<' or source[start + 1] != '!') return null;
-    if (start + 4 <= source.len and std.mem.eql(u8, source[start .. start + 4], "<!--")) return null;
-    var i = start + 2;
-    var inQuote: u8 = 0;
-    while (i < source.len) {
-        const c = source[i];
-        if (inQuote != 0) {
-            if (c == inQuote) inQuote = 0;
-            i += 1;
-            continue;
-        }
-        if (c == '"' or c == '\'') {
-            inQuote = c;
-            i += 1;
-            continue;
-        }
-        if (c == '>') return i + 1 - start;
-        i += 1;
-    }
-    return null;
-}
-
-fn matchHtmlPi(source: []const u8, start: usize) ?usize {
-    if (start + 2 > source.len or source[start] != '<' or source[start + 1] != '?') return null;
-    const close = std.mem.indexOfPos(u8, source, start + 2, "?>") orelse return null;
-    return close + 2 - start;
-}
-
-fn matchHtmlText(source: []const u8, start: usize) ?usize {
-    if (start >= source.len) return null;
-    if (source[start] == '<') {
-        if (start + 1 >= source.len) return 1;
-        const n = source[start + 1];
-        if (std.ascii.isAlphabetic(n) or n == '/' or n == '!' or n == '?') return null;
-        return 1;
-    }
-    var i = start;
-    while (i < source.len and source[i] != '<') : (i += 1) {}
-    return i - start;
-}
-
-const htmlSymbolTable: []const ts.language_mod.symbols.SymbolInfo = &.{
-    .{ .id = htmlSymEnd, .name = "end", .kind = .end, .metadata = .{ .visible = false, .named = false } },
-    .{ .id = htmlSymOpenTag, .name = "open_tag", .kind = .terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = htmlSymCloseTag, .name = "close_tag", .kind = .terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = htmlSymSelfcloseTag, .name = "selfclose_tag", .kind = .terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = htmlSymComment, .name = "comment", .kind = .terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = htmlSymDoctype, .name = "doctype", .kind = .terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = htmlSymPi, .name = "pi", .kind = .terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = htmlSymText, .name = "text", .kind = .terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = htmlSymProgram, .name = "program", .kind = .non_terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = htmlSymNodes, .name = "nodes", .kind = .non_terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = htmlSymNode, .name = "node", .kind = .non_terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = htmlSymError, .name = "ERROR", .kind = .non_terminal, .metadata = .{ .visible = true, .named = true } },
+const HtmlTokenKind = enum {
+    openTag,
+    closeTag,
+    selfcloseTag,
+    comment,
+    doctype,
+    pi,
+    text,
 };
-
-const htmlTokenMatchers: []const ts.language_mod.TokenMatcher = &.{
-    .{ .symbol = htmlSymComment, .match = matchHtmlComment },
-    .{ .symbol = htmlSymDoctype, .match = matchHtmlDoctype },
-    .{ .symbol = htmlSymPi, .match = matchHtmlPi },
-    .{ .symbol = htmlSymCloseTag, .match = matchHtmlCloseTag },
-    .{ .symbol = htmlSymSelfcloseTag, .match = matchHtmlSelfCloseTag },
-    .{ .symbol = htmlSymOpenTag, .match = matchHtmlOpenTag },
-    .{ .symbol = htmlSymText, .match = matchHtmlText },
-};
-
-const htmlS0Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = htmlSymOpenTag, .action = .{ .shift = 6 } },
-    .{ .symbol = htmlSymCloseTag, .action = .{ .shift = 12 } },
-    .{ .symbol = htmlSymSelfcloseTag, .action = .{ .shift = 7 } },
-    .{ .symbol = htmlSymText, .action = .{ .shift = 8 } },
-    .{ .symbol = htmlSymComment, .action = .{ .shift = 9 } },
-    .{ .symbol = htmlSymDoctype, .action = .{ .shift = 10 } },
-    .{ .symbol = htmlSymPi, .action = .{ .shift = 11 } },
-    .{ .symbol = htmlSymEnd, .action = .{ .reduce = .{ .symbol = htmlSymProgram, .child_count = 0, .production_id = 0 } } },
-};
-const htmlS0Gotos: []const ts.language_mod.tables.GotoEntry = &.{
-    .{ .symbol = htmlSymProgram, .state = 1 },
-    .{ .symbol = htmlSymNodes, .state = 2 },
-    .{ .symbol = htmlSymNode, .state = 3 },
-};
-const htmlS1Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = htmlSymEnd, .action = .accept },
-};
-const htmlS2Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = htmlSymOpenTag, .action = .{ .shift = 6 } },
-    .{ .symbol = htmlSymCloseTag, .action = .{ .shift = 12 } },
-    .{ .symbol = htmlSymSelfcloseTag, .action = .{ .shift = 7 } },
-    .{ .symbol = htmlSymText, .action = .{ .shift = 8 } },
-    .{ .symbol = htmlSymComment, .action = .{ .shift = 9 } },
-    .{ .symbol = htmlSymDoctype, .action = .{ .shift = 10 } },
-    .{ .symbol = htmlSymPi, .action = .{ .shift = 11 } },
-    .{ .symbol = htmlSymEnd, .action = .{ .reduce = .{ .symbol = htmlSymProgram, .child_count = 1, .production_id = 1 } } },
-};
-const htmlS2Gotos: []const ts.language_mod.tables.GotoEntry = &.{
-    .{ .symbol = htmlSymNode, .state = 4 },
-};
-const htmlS3Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = htmlSymOpenTag, .action = .{ .reduce = .{ .symbol = htmlSymNodes, .child_count = 1, .production_id = 2 } } },
-    .{ .symbol = htmlSymCloseTag, .action = .{ .reduce = .{ .symbol = htmlSymNodes, .child_count = 1, .production_id = 2 } } },
-    .{ .symbol = htmlSymSelfcloseTag, .action = .{ .reduce = .{ .symbol = htmlSymNodes, .child_count = 1, .production_id = 2 } } },
-    .{ .symbol = htmlSymComment, .action = .{ .reduce = .{ .symbol = htmlSymNodes, .child_count = 1, .production_id = 2 } } },
-    .{ .symbol = htmlSymDoctype, .action = .{ .reduce = .{ .symbol = htmlSymNodes, .child_count = 1, .production_id = 2 } } },
-    .{ .symbol = htmlSymPi, .action = .{ .reduce = .{ .symbol = htmlSymNodes, .child_count = 1, .production_id = 2 } } },
-    .{ .symbol = htmlSymText, .action = .{ .reduce = .{ .symbol = htmlSymNodes, .child_count = 1, .production_id = 2 } } },
-    .{ .symbol = htmlSymEnd, .action = .{ .reduce = .{ .symbol = htmlSymNodes, .child_count = 1, .production_id = 2 } } },
-};
-const htmlS4Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = htmlSymOpenTag, .action = .{ .reduce = .{ .symbol = htmlSymNodes, .child_count = 2, .production_id = 3 } } },
-    .{ .symbol = htmlSymCloseTag, .action = .{ .reduce = .{ .symbol = htmlSymNodes, .child_count = 2, .production_id = 3 } } },
-    .{ .symbol = htmlSymSelfcloseTag, .action = .{ .reduce = .{ .symbol = htmlSymNodes, .child_count = 2, .production_id = 3 } } },
-    .{ .symbol = htmlSymComment, .action = .{ .reduce = .{ .symbol = htmlSymNodes, .child_count = 2, .production_id = 3 } } },
-    .{ .symbol = htmlSymDoctype, .action = .{ .reduce = .{ .symbol = htmlSymNodes, .child_count = 2, .production_id = 3 } } },
-    .{ .symbol = htmlSymPi, .action = .{ .reduce = .{ .symbol = htmlSymNodes, .child_count = 2, .production_id = 3 } } },
-    .{ .symbol = htmlSymText, .action = .{ .reduce = .{ .symbol = htmlSymNodes, .child_count = 2, .production_id = 3 } } },
-    .{ .symbol = htmlSymEnd, .action = .{ .reduce = .{ .symbol = htmlSymNodes, .child_count = 2, .production_id = 3 } } },
-};
-const htmlS5Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = htmlSymOpenTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 4 } } },
-    .{ .symbol = htmlSymCloseTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 4 } } },
-    .{ .symbol = htmlSymSelfcloseTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 4 } } },
-    .{ .symbol = htmlSymComment, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 4 } } },
-    .{ .symbol = htmlSymDoctype, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 4 } } },
-    .{ .symbol = htmlSymPi, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 4 } } },
-    .{ .symbol = htmlSymText, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 4 } } },
-    .{ .symbol = htmlSymEnd, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 4 } } },
-};
-const htmlS6Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = htmlSymOpenTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 5 } } },
-    .{ .symbol = htmlSymCloseTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 5 } } },
-    .{ .symbol = htmlSymSelfcloseTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 5 } } },
-    .{ .symbol = htmlSymComment, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 5 } } },
-    .{ .symbol = htmlSymDoctype, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 5 } } },
-    .{ .symbol = htmlSymPi, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 5 } } },
-    .{ .symbol = htmlSymText, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 5 } } },
-    .{ .symbol = htmlSymEnd, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 5 } } },
-};
-const htmlS7Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = htmlSymOpenTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 6 } } },
-    .{ .symbol = htmlSymCloseTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 6 } } },
-    .{ .symbol = htmlSymSelfcloseTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 6 } } },
-    .{ .symbol = htmlSymComment, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 6 } } },
-    .{ .symbol = htmlSymDoctype, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 6 } } },
-    .{ .symbol = htmlSymPi, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 6 } } },
-    .{ .symbol = htmlSymText, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 6 } } },
-    .{ .symbol = htmlSymEnd, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 6 } } },
-};
-const htmlS8Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = htmlSymOpenTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 7 } } },
-    .{ .symbol = htmlSymCloseTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 7 } } },
-    .{ .symbol = htmlSymSelfcloseTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 7 } } },
-    .{ .symbol = htmlSymComment, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 7 } } },
-    .{ .symbol = htmlSymDoctype, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 7 } } },
-    .{ .symbol = htmlSymPi, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 7 } } },
-    .{ .symbol = htmlSymText, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 7 } } },
-    .{ .symbol = htmlSymEnd, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 7 } } },
-};
-const htmlS9Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = htmlSymOpenTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 8 } } },
-    .{ .symbol = htmlSymCloseTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 8 } } },
-    .{ .symbol = htmlSymSelfcloseTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 8 } } },
-    .{ .symbol = htmlSymComment, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 8 } } },
-    .{ .symbol = htmlSymDoctype, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 8 } } },
-    .{ .symbol = htmlSymPi, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 8 } } },
-    .{ .symbol = htmlSymText, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 8 } } },
-    .{ .symbol = htmlSymEnd, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 8 } } },
-};
-const htmlS10Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = htmlSymOpenTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 9 } } },
-    .{ .symbol = htmlSymCloseTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 9 } } },
-    .{ .symbol = htmlSymSelfcloseTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 9 } } },
-    .{ .symbol = htmlSymComment, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 9 } } },
-    .{ .symbol = htmlSymDoctype, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 9 } } },
-    .{ .symbol = htmlSymPi, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 9 } } },
-    .{ .symbol = htmlSymText, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 9 } } },
-    .{ .symbol = htmlSymEnd, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 9 } } },
-};
-const htmlS11Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = htmlSymOpenTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 10 } } },
-    .{ .symbol = htmlSymCloseTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 10 } } },
-    .{ .symbol = htmlSymSelfcloseTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 10 } } },
-    .{ .symbol = htmlSymComment, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 10 } } },
-    .{ .symbol = htmlSymDoctype, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 10 } } },
-    .{ .symbol = htmlSymPi, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 10 } } },
-    .{ .symbol = htmlSymText, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 10 } } },
-    .{ .symbol = htmlSymEnd, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 10 } } },
-};
-
-const htmlS12Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = htmlSymOpenTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 11 } } },
-    .{ .symbol = htmlSymCloseTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 11 } } },
-    .{ .symbol = htmlSymSelfcloseTag, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 11 } } },
-    .{ .symbol = htmlSymComment, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 11 } } },
-    .{ .symbol = htmlSymDoctype, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 11 } } },
-    .{ .symbol = htmlSymPi, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 11 } } },
-    .{ .symbol = htmlSymText, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 11 } } },
-    .{ .symbol = htmlSymEnd, .action = .{ .reduce = .{ .symbol = htmlSymNode, .child_count = 1, .production_id = 11 } } },
-};
-
-const htmlParseStates: []const ts.language_mod.tables.ParseState = &.{
-    .{ .actions = htmlS0Actions, .gotos = htmlS0Gotos },
-    .{ .actions = htmlS1Actions },
-    .{ .actions = htmlS2Actions, .gotos = htmlS2Gotos },
-    .{ .actions = htmlS3Actions },
-    .{ .actions = htmlS4Actions },
-    .{ .actions = htmlS5Actions },
-    .{ .actions = htmlS6Actions },
-    .{ .actions = htmlS7Actions },
-    .{ .actions = htmlS8Actions },
-    .{ .actions = htmlS9Actions },
-    .{ .actions = htmlS10Actions },
-    .{ .actions = htmlS11Actions },
-    .{ .actions = htmlS12Actions },
-};
-
-pub const htmlLanguage: ts.Language = .{
-    .metadata = .{
-        .name = "html",
-        .abi_version = ts.language_mod.metadata.current_abi_version,
-        .version = "0.0.1",
-        .symbol_count = 12,
-        .state_count = 13,
-        .field_count = 0,
-    },
-    .symbols = htmlSymbolTable,
-    .token_matchers = htmlTokenMatchers,
-    .extra_symbols = &.{},
-    .table = .{
-        .states = htmlParseStates,
-        .start_state = 0,
-        .end_symbol = htmlSymEnd,
-        .error_symbol = htmlSymError,
-    },
-    .fields = .{},
-};
-
-fn parseHtmlTree(allocator: Allocator, src: []const u8) ParseError!HtmlTree {
-    var parser = ts.Parser.init(allocator);
-    defer parser.deinit();
-    parser.setLanguage(htmlLanguage) catch return error.OutOfMemory;
-    return parser.parseString(src) catch return error.OutOfMemory;
-}
-
-const HtmlTokenKind = enum { openTag, closeTag, selfcloseTag, comment, doctype, pi, text };
 
 const HtmlToken = struct {
     kind: HtmlTokenKind,
-    start: usize,
-    end: usize,
+    start: u32,
+    end: u32,
     start_point: SourcePoint,
     end_point: SourcePoint,
 
     fn range(self: HtmlToken) SourceRange {
         return .{
-            .startByte = @intCast(self.start),
-            .endByte = @intCast(self.end),
+            .startByte = self.start,
+            .endByte = self.end,
             .startPoint = self.start_point,
             .endPoint = self.end_point,
         };
     }
 };
 
-fn collectHtmlTokens(tree: *const HtmlTree, allocator: Allocator) Allocator.Error![]HtmlToken {
-    var out = std.ArrayList(HtmlToken).empty;
-    errdefer out.deinit(allocator);
-    var stack = std.ArrayList(ts.Node).empty;
-    defer stack.deinit(allocator);
-    try stack.append(allocator, tree.rootNode());
-    var ordered = std.ArrayList(ts.Node).empty;
-    defer ordered.deinit(allocator);
-    while (stack.pop()) |cur| {
-        const t = cur.nodeType();
-        if (std.mem.eql(u8, t, "open_tag") or std.mem.eql(u8, t, "close_tag") or
-            std.mem.eql(u8, t, "selfclose_tag") or std.mem.eql(u8, t, "comment") or
-            std.mem.eql(u8, t, "doctype") or std.mem.eql(u8, t, "pi") or
-            std.mem.eql(u8, t, "text"))
-        {
-            try ordered.append(allocator, cur);
-            continue;
-        }
-        var i: u32 = cur.childCount();
-        while (i > 0) {
-            i -= 1;
-            if (cur.child(i)) |c| try stack.append(allocator, c);
-        }
+const ScanResult = struct {
+    tokens: []HtmlToken,
+    hasError: bool,
+};
+
+fn stepPoint(pt: *SourcePoint, byte: u8) void {
+    if (byte == '\n') {
+        pt.row += 1;
+        pt.column = 0;
+    } else {
+        pt.column += 1;
     }
-    std.mem.sort(ts.Node, ordered.items, {}, struct {
-        fn less(_: void, a: ts.Node, b: ts.Node) bool {
-            return a.startByte() < b.startByte();
-        }
-    }.less);
-    for (ordered.items) |n| {
-        const t = n.nodeType();
-        const kind: HtmlTokenKind = if (std.mem.eql(u8, t, "open_tag")) .openTag else if (std.mem.eql(u8, t, "close_tag")) .closeTag else if (std.mem.eql(u8, t, "selfclose_tag")) .selfcloseTag else if (std.mem.eql(u8, t, "comment")) .comment else if (std.mem.eql(u8, t, "doctype")) .doctype else if (std.mem.eql(u8, t, "pi")) .pi else .text;
-        const start_point = n.startPoint();
-        const end_point = n.endPoint();
-        try out.append(allocator, .{
-            .kind = kind,
-            .start = n.startByte(),
-            .end = n.endByte(),
-            .start_point = .{ .row = start_point.row, .column = start_point.column },
-            .end_point = .{ .row = end_point.row, .column = end_point.column },
-        });
-    }
-    return out.toOwnedSlice(allocator);
 }
 
-/// Advances `point` over `source[start..]`. Only bytes after the last token
-/// need this; every other range boundary comes from a token.
+fn scanHtmlTokens(allocator: Allocator, source: []const u8) !ScanResult {
+    var out: std.ArrayList(HtmlToken) = .empty;
+    errdefer out.deinit(allocator);
+
+    var hasError = false;
+    var i: usize = 0;
+    var pt: SourcePoint = .{};
+
+    while (i < source.len) {
+        if (source[i] == '<') {
+            if (i + 4 <= source.len and std.mem.eql(u8, source[i .. i + 4], "<!--")) {
+                const start: u32 = @intCast(i);
+                const startPt = pt;
+                var j = i + 4;
+                pt.column += 4;
+                var closed = false;
+                while (j < source.len) {
+                    if (j + 3 <= source.len and std.mem.eql(u8, source[j .. j + 3], "-->")) {
+                        j += 3;
+                        pt.column += 3;
+                        closed = true;
+                        break;
+                    }
+                    stepPoint(&pt, source[j]);
+                    j += 1;
+                }
+                if (!closed) hasError = true;
+                try out.append(allocator, .{
+                    .kind = .comment,
+                    .start = start,
+                    .end = @intCast(j),
+                    .start_point = startPt,
+                    .end_point = pt,
+                });
+                i = j;
+                continue;
+            }
+
+            if (i + 9 <= source.len and std.ascii.eqlIgnoreCase(source[i .. i + 9], "<!doctype")) {
+                const start: u32 = @intCast(i);
+                const startPt = pt;
+                var j = i;
+                var closed = false;
+                while (j < source.len) {
+                    const b = source[j];
+                    stepPoint(&pt, b);
+                    j += 1;
+                    if (b == '>') {
+                        closed = true;
+                        break;
+                    }
+                }
+                if (!closed) hasError = true;
+                try out.append(allocator, .{
+                    .kind = .doctype,
+                    .start = start,
+                    .end = @intCast(j),
+                    .start_point = startPt,
+                    .end_point = pt,
+                });
+                i = j;
+                continue;
+            }
+
+            if (i + 2 <= source.len and source[i + 1] == '?') {
+                const start: u32 = @intCast(i);
+                const startPt = pt;
+                var j = i + 2;
+                pt.column += 2;
+                var closed = false;
+                while (j < source.len) {
+                    if (j + 2 <= source.len and source[j] == '?' and source[j + 1] == '>') {
+                        j += 2;
+                        pt.column += 2;
+                        closed = true;
+                        break;
+                    }
+                    stepPoint(&pt, source[j]);
+                    j += 1;
+                }
+                if (!closed) hasError = true;
+                try out.append(allocator, .{
+                    .kind = .pi,
+                    .start = start,
+                    .end = @intCast(j),
+                    .start_point = startPt,
+                    .end_point = pt,
+                });
+                i = j;
+                continue;
+            }
+
+            if (i + 2 <= source.len and source[i + 1] == '/') {
+                const start: u32 = @intCast(i);
+                const startPt = pt;
+                var j = i + 2;
+                pt.column += 2;
+                var closed = false;
+                while (j < source.len) {
+                    const b = source[j];
+                    stepPoint(&pt, b);
+                    j += 1;
+                    if (b == '>') {
+                        closed = true;
+                        break;
+                    }
+                }
+                if (!closed) hasError = true;
+                try out.append(allocator, .{
+                    .kind = .closeTag,
+                    .start = start,
+                    .end = @intCast(j),
+                    .start_point = startPt,
+                    .end_point = pt,
+                });
+                i = j;
+                continue;
+            }
+
+            if (i + 1 < source.len and (std.ascii.isAlphabetic(source[i + 1]) or source[i + 1] == '!')) {
+                const start: u32 = @intCast(i);
+                const startPt = pt;
+                var j = i + 1;
+                pt.column += 1;
+                var quote: u8 = 0;
+                var closed = false;
+                var selfClose = false;
+                while (j < source.len) {
+                    const b = source[j];
+                    stepPoint(&pt, b);
+                    j += 1;
+                    if (quote != 0) {
+                        if (b == quote) quote = 0;
+                    } else if (b == '"' or b == '\'') {
+                        quote = b;
+                    } else if (b == '>') {
+                        closed = true;
+                        selfClose = j >= start + 2 and source[j - 2] == '/';
+                        break;
+                    }
+                }
+                if (!closed) hasError = true;
+                try out.append(allocator, .{
+                    .kind = if (selfClose) .selfcloseTag else .openTag,
+                    .start = start,
+                    .end = @intCast(j),
+                    .start_point = startPt,
+                    .end_point = pt,
+                });
+                i = j;
+                continue;
+            }
+        }
+
+        const start: u32 = @intCast(i);
+        const startPt = pt;
+        stepPoint(&pt, source[i]);
+        i += 1;
+        while (i < source.len and source[i] != '<') {
+            stepPoint(&pt, source[i]);
+            i += 1;
+        }
+        try out.append(allocator, .{
+            .kind = .text,
+            .start = start,
+            .end = @intCast(i),
+            .start_point = startPt,
+            .end_point = pt,
+        });
+    }
+
+    return .{
+        .tokens = try out.toOwnedSlice(allocator),
+        .hasError = hasError,
+    };
+}
+
+/// Advances `point` over `source[start..]`.
 fn advancePoint(source: []const u8, start: usize, point: SourcePoint) SourcePoint {
     var p = point;
     var i = start;
     while (i < source.len) : (i += 1) {
-        if (source[i] == '\n') {
-            p.row += 1;
-            p.column = 0;
-        } else {
-            p.column += 1;
-        }
+        stepPoint(&p, source[i]);
     }
     return p;
 }
 
-/// Point at the end of the document. Tree-sitter's last token stops before any
-/// trailing whitespace, which the document range still covers.
+/// Point at the end of the document.
 fn sourceEndPoint(source: []const u8, tokens: []const HtmlToken) SourcePoint {
     var end: usize = 0;
     var point: SourcePoint = .{};
@@ -456,42 +259,38 @@ fn sourceEndPoint(source: []const u8, tokens: []const HtmlToken) SourcePoint {
     return advancePoint(source, end, point);
 }
 
+/// Computes the number of changed token regions between `oldSrc` and `newSrc`.
 pub fn changedRanges(allocator: Allocator, oldSrc: []const u8, newSrc: []const u8) !usize {
-    var parser = ts.Parser.init(allocator);
-    defer parser.deinit();
-    parser.setLanguage(htmlLanguage) catch return error.OutOfMemory;
-    var oldTree = parser.parseString(oldSrc) catch return error.OutOfMemory;
-    defer oldTree.deinit();
-    const edit = ts.InputEdit{
-        .start_byte = 0,
-        .old_end_byte = @intCast(oldSrc.len),
-        .new_end_byte = @intCast(newSrc.len),
-        .start_point = .{ .row = 0, .column = 0 },
-        .old_end_point = pointForOffsetTs(oldSrc, oldSrc.len),
-        .new_end_point = pointForOffsetTs(newSrc, newSrc.len),
-    };
-    var newTree = parser.parse(&oldTree, edit, newSrc) catch return error.OutOfMemory;
-    defer newTree.deinit();
-    const ranges = ts.getChangedRanges(allocator, &oldTree, &newTree) catch return error.OutOfMemory;
-    defer ts.freeChangedRanges(allocator, ranges);
-    return ranges.len;
-}
+    const oldScan = try scanHtmlTokens(allocator, oldSrc);
+    defer allocator.free(oldScan.tokens);
+    const newScan = try scanHtmlTokens(allocator, newSrc);
+    defer allocator.free(newScan.tokens);
 
-fn pointForOffsetTs(source: []const u8, offset: usize) ts.Point {
-    const clamped = @min(offset, source.len);
-    var row: u32 = 0;
-    var col: u32 = 0;
-    for (source[0..clamped]) |b| {
-        if (b == '\n') {
-            row += 1;
-            col = 0;
-        } else {
-            col += 1;
-        }
+    const oldToks = oldScan.tokens;
+    const newToks = newScan.tokens;
+
+    var prefix: usize = 0;
+    while (prefix < oldToks.len and prefix < newToks.len) : (prefix += 1) {
+        const a = oldToks[prefix];
+        const b = newToks[prefix];
+        if (a.kind != b.kind) break;
+        if (!std.mem.eql(u8, oldSrc[a.start..a.end], newSrc[b.start..b.end])) break;
     }
-    return .{ .row = row, .column = col };
-}
 
+    if (prefix == oldToks.len and prefix == newToks.len) return 0;
+
+    var suffix: usize = 0;
+    while (suffix < oldToks.len - prefix and suffix < newToks.len - prefix) : (suffix += 1) {
+        const a = oldToks[oldToks.len - 1 - suffix];
+        const b = newToks[newToks.len - 1 - suffix];
+        if (a.kind != b.kind) break;
+        if (!std.mem.eql(u8, oldSrc[a.start..a.end], newSrc[b.start..b.end])) break;
+    }
+
+    const oldDiff = oldToks.len - prefix - suffix;
+    const newDiff = newToks.len - prefix - suffix;
+    return @max(oldDiff, newDiff);
+}
 /// Limits for the HTML parser.
 pub const LimitsSchema = z.objectOf(.{
     .maxInputSize = z.withDefault(z.positiveInt(usize, .{}), 64 * 1024 * 1024),
@@ -533,9 +332,8 @@ pub fn parse(arena: Allocator, htmlSrc: []const u8, limits: Limits) ParseError!T
     if (htmlSrc.len > limits.maxInputSize) return error.InputTooLarge;
     var tree = try Tree.initCapacity(arena, @min(htmlSrc.len / 16 + 4, limits.maxNodes));
     errdefer tree.deinit(arena);
-    var tsTree = try parseHtmlTree(arena, htmlSrc);
-    defer tsTree.deinit();
-    const tokens = try collectHtmlTokens(&tsTree, arena);
+    const scan = try scanHtmlTokens(arena, htmlSrc);
+    const tokens = scan.tokens;
     const source_end = sourceEndPoint(htmlSrc, tokens);
     const root = try tree.append(arena, .{
         .kind = .document,
@@ -553,7 +351,7 @@ pub fn parse(arena: Allocator, htmlSrc: []const u8, limits: Limits) ParseError!T
         .limits = limits,
     };
     try builder.openStack.append(arena, root);
-    try builder.runTokens(htmlSrc, tokens, tsTree.hasError(), source_end);
+    try builder.runTokens(htmlSrc, tokens, scan.hasError, source_end);
     return tree;
 }
 
@@ -842,10 +640,10 @@ fn lowerBuf(arena: Allocator, s: []const u8) Allocator.Error![]u8 {
 
 test "html grammar tokenizes document structure" {
     const a = std.testing.allocator;
-    var t = try parseHtmlTree(a, "<div class=\"x\">Hi<!--c--></div>");
-    defer t.deinit();
-    try std.testing.expect(!t.hasError());
-    try std.testing.expectEqualStrings("program", t.rootNode().nodeType());
+    const scan = try scanHtmlTokens(a, "<div class=\"x\">Hi<!--c--></div>");
+    defer a.free(scan.tokens);
+    try std.testing.expect(!scan.hasError);
+    try std.testing.expectEqual(@as(usize, 4), scan.tokens.len);
 }
 
 test "html parses nested elements with attributes via syntax tree" {
@@ -883,12 +681,12 @@ test "html parser enforces configured input size before parsing" {
 
 test "html flags malformed input with error recovery" {
     const a = std.testing.allocator;
-    var t = try parseHtmlTree(a, "<div><span>oops");
-    defer t.deinit();
+    const scan = try scanHtmlTokens(a, "<div><span>oops");
+    defer a.free(scan.tokens);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     var tree = try parse(arena.allocator(), "<div><span>oops", .{});
-    try std.testing.expect(tree.get(0).hasError or t.hasError());
+    try std.testing.expect(tree.get(0).hasError or scan.hasError);
 }
 
 test "html lowercases element names with std.ascii" {

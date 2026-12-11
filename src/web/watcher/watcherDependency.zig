@@ -1,7 +1,7 @@
 //! Resource dependency graph for targeted invalidation.
 //!
 //! Tracks edges like `profile.html -> base.html` (dependent -> dependency)
-//! discovered from Tree-sitter structural analysis (template extends and
+//! discovered from native template structural analysis (template extends and
 //! includes). Given a changed file, computes the full affected set:
 //! the file itself plus every transitive dependent. This graph is the
 //! watcher's filesystem-level index and is intentionally separate from

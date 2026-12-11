@@ -55,7 +55,7 @@ pub fn main() !void {
     std.debug.print("Download status: resumed={any}, downloaded={d} bytes to {s}\n", .{
         result.resumed,
         result.downloadedBytes,
-        result.destination,
+        httpx.client.download.destinationPath(&result),
     });
 
     server.requestShutdown();

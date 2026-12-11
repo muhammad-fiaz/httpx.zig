@@ -54,7 +54,7 @@ pub fn main() !void {
     var response = try client.get(url, .{});
     defer response.deinit();
 
-    std.debug.print("Status: {d}\n", .{response.status});
+    std.debug.print("GET / -> Status: {d}\n", .{response.status});
     std.debug.print("Content-Type: {s}\n\n", .{response.contentType()});
 
     // Parse HTML directly from response

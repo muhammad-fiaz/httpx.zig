@@ -41,7 +41,7 @@ pub fn main() !void {
             continue;
         };
         defer response.deinit();
-        std.debug.print("Status: {d}\n", .{response.status});
+        std.debug.print("GET /get (with retries) -> Status: {d}\n", .{response.status});
         return;
     }
     std.debug.print("All retries exhausted\n", .{});
