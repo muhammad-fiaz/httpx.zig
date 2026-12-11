@@ -60,7 +60,6 @@ fn isXmlChar(cp: u21) bool {
         (cp >= 0x10000 and cp <= 0x10FFFF);
 }
 
-
 const XmlTokenKind = enum { openTag, closeTag, selfcloseTag, comment, cdata, pi, doctype, text };
 
 const XmlToken = struct {

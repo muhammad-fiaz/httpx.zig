@@ -15,7 +15,6 @@ pub const TemplateError = errMod.TemplateError;
 pub const SourceError = errMod.SourceError;
 pub const lineColFromOffset = errMod.lineColFromOffset;
 
-
 const TsTokenKind = enum { text, expression, directive, comment };
 
 const TsToken = struct {

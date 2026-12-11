@@ -11,7 +11,7 @@ const z = @import("zigantic");
 /// and the client `User-Agent`.
 const InfoSchema = z.objectOf(.{
     .title = z.withDefault(z.string(.{ .min = 1 }), "HTTPX API"),
-    .version = z.withDefault(z.string(.{ .min = 1 }), "0.2.4"),
+    .version = z.withDefault(z.string(.{ .min = 1 }), "0.2.5"),
     .description = z.withDefault(z.string(.{}), "A Fast, High-Performance HTTP Client and Server Library for Zig."),
 }, .{});
 pub const Info = InfoSchema.Value;
@@ -21,5 +21,5 @@ pub const defaultInfo: Info = .{};
 
 test "version identity" {
     try std.testing.expectEqualStrings("HTTPX API", defaultInfo.title);
-    try std.testing.expectEqualStrings("0.2.4", defaultInfo.version);
+    try std.testing.expectEqualStrings("0.2.5", defaultInfo.version);
 }
