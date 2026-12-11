@@ -1291,7 +1291,10 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                 .chunked = isChunkedH1,
                 .streamingBody = !bodyStripped and req.bodySource != null,
             },
-        ) catch return Error.OutOfMemory;
+        ) catch |e| switch (e) {
+            error.OutOfMemory => return Error.OutOfMemory,
+            else => return Error.ProtocolViolation,
+        };
         defer a.free(raw);
 
         var hostCopy: [256]u8 = undefined;
@@ -1299,11 +1302,14 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
         // Strip :port from authority for DNS/connect when present.
         var hostOnly = authorityStr;
         if (std.mem.lastIndexOfScalar(u8, hostOnly, ':')) |ci| {
-            if (std.mem.indexOfScalar(u8, hostOnly, ']') == null or ci > std.mem.indexOfScalar(u8, hostOnly, ']').?)
+            const rbracket = std.mem.indexOfScalar(u8, hostOnly, ']');
+            if (rbracket == null or ci > rbracket.?) {
                 hostOnly = hostOnly[0..ci];
-            port = std.fmt.parseInt(u16, authorityStr[ci + 1 ..], 10) catch port;
+                port = std.fmt.parseInt(u16, authorityStr[ci + 1 ..], 10) catch port;
+            }
         }
         const hl = hostOnly.len;
+        if (hl == 0 or hl > hostCopy.len - 1) return Error.InvalidUrl;
         @memcpy(hostCopy[0..hl], hostOnly);
 
         // HTTP/3 leaves TCP entirely: branch to the QUIC path before any
@@ -2745,6 +2751,24 @@ test "client treats 205 Reset Content as bodyless and preserves HTTP/1.0 version
         var conn = MockConn{ .wire = "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n" };
         try std.testing.expectError(Error.MalformedResponse, readFullResponse(a, &conn, false));
     }
+}
+
+test "client rejects oversized hostname and CRLF header injection cleanly" {
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    var longHost: [300]u8 = undefined;
+    @memset(&longHost, 'a');
+    const longUrl = try std.fmt.allocPrint(a, "http://{s}/", .{longHost});
+    defer a.free(longUrl);
+    try std.testing.expectError(Error.InvalidUrl, request(a, ctx.io, .{ .url = longUrl }));
+
+    const badHeaders = [_]Header{.{ .name = "X-Test", .value = "ok\r\nInjected: 1" }};
+    try std.testing.expectError(Error.ProtocolViolation, request(a, ctx.io, .{
+        .url = "http://127.0.0.1:1/",
+        .headers = &badHeaders,
+    }));
 }
 
 fn isRedirect(status: u16) bool {
