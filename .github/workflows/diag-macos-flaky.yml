@@ -13,10 +13,10 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.0
-      - name: Repeat targeted test
+      - name: Repeat full test
         shell: bash
         run: |
-          for i in $(seq 1 30); do
+          for i in $(seq 1 10); do
             echo "=== run $i ==="
-            zig build test -Dtest-filter="connection close response is not pooled" --summary all || exit 1
+            zig build test --summary all || exit 1
           done
