@@ -233,10 +233,20 @@ pub const Session = struct {
             }
         }
 
+        var consumed: usize = 0;
+        defer if (consumed > 0) {
+            const rem = self.inbuf.items.len - consumed;
+            if (rem > 0) {
+                std.mem.copyForwards(u8, self.inbuf.items[0..rem], self.inbuf.items[consumed..]);
+            }
+            self.inbuf.shrinkRetainingCapacity(rem);
+        };
+
         while (true) {
-            if (self.inbuf.items.len < frameMod.FRAME_HEADER_SIZE) return;
+            const avail = self.inbuf.items[consumed..];
+            if (avail.len < frameMod.FRAME_HEADER_SIZE) return;
             var hdrBytes: [9]u8 = undefined;
-            @memcpy(&hdrBytes, self.inbuf.items[0..9]);
+            @memcpy(&hdrBytes, avail[0..9]);
             const hdr = FrameHeader.parse(&hdrBytes);
 
             if (@as(usize, hdr.length) > self.localSettings.maxFrameSize) {
@@ -244,9 +254,9 @@ pub const Session = struct {
             }
 
             const total = 9 + @as(usize, hdr.length);
-            if (self.inbuf.items.len < total) return;
+            if (avail.len < total) return;
 
-            const payload = self.inbuf.items[9..total];
+            const payload = avail[9..total];
 
             // RFC 9113 Section 3.4: the first frame of a connection MUST
             // be SETTINGS. Anything else is a connection error.
@@ -286,14 +296,14 @@ pub const Session = struct {
                     if (self.streamPtr(hdr.streamId) != null) {
                         try self.resetStream(hdr.streamId, .frameSizeError);
                     }
-                    try self.consumeInvalidFrame(hdr);
+                    consumed += total;
                     continue;
                 },
                 error.StreamProtocolError => {
                     if (self.streamPtr(hdr.streamId) != null) {
                         try self.resetStream(hdr.streamId, .protocolError);
                     }
-                    try self.consumeInvalidFrame(hdr);
+                    consumed += total;
                     continue;
                 },
                 else => return self.connError(.protocolError),
@@ -304,19 +314,11 @@ pub const Session = struct {
 
             try self.handleFrame(hdr, parsed);
 
-            // Consume processed bytes.
-            const n = total;
-            std.mem.copyForwards(u8, self.inbuf.items[0 .. self.inbuf.items.len - n], self.inbuf.items[n..]);
-            self.inbuf.shrinkRetainingCapacity(self.inbuf.items.len - n);
+            // Advance cursor; inbuf compacts once on exit.
+            consumed += total;
 
             if (self.closed) return;
         }
-    }
-
-    fn consumeInvalidFrame(self: *Session, hdr: FrameHeader) Error!void {
-        const n = 9 + @as(usize, hdr.length);
-        std.mem.copyForwards(u8, self.inbuf.items[0 .. self.inbuf.items.len - n], self.inbuf.items[n..]);
-        self.inbuf.shrinkRetainingCapacity(self.inbuf.items.len - n);
     }
 
     fn consumePreface(self: *Session) Error!void {
