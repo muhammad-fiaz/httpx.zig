@@ -4,12 +4,12 @@
 
 | Version | Supported |
 | ------- | --------- |
-| 0.2.4+  | :white_check_mark: |
-| < 0.2.4 | :x: Deprecated (please upgrade to latest) |
+| 0.2.5+  | :white_check_mark: |
+| < 0.2.5 | :x: Deprecated (please upgrade to latest) |
 
-Versions 0.2.4 and newer receive active security patches and updates.
-Versions below 0.2.4 are deprecated and will not receive security fixes.
-Users running versions earlier than 0.2.4 should upgrade to the latest release.
+Versions 0.2.5 and newer receive active security patches and updates.
+Versions below 0.2.5 are deprecated and will not receive security fixes.
+Users running versions earlier than 0.2.5 should upgrade to the latest release.
 
 ---
 
@@ -100,7 +100,7 @@ When reporting a vulnerability, please include:
 - Credit will be given upon request
 
 **Declined:**
-- Issues affecting unsupported or deprecated versions (< 0.2.4)
+- Issues affecting unsupported or deprecated versions (< 0.2.5)
 - Expected or documented behavior
 - Issues already fixed in a newer release
 - Reports without sufficient detail to reproduce

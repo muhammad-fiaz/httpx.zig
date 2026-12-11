@@ -43,6 +43,6 @@ pub fn main() !void {
     });
     defer response.deinit();
 
-    std.debug.print("Status: {d}\n", .{response.status});
+    std.debug.print("POST /post -> Status: {d}\n", .{response.status});
     std.debug.print("Body: {s}\n", .{response.bytes()});
 }

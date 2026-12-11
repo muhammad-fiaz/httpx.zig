@@ -2068,7 +2068,9 @@ pub const Connection = struct {
                     // Surface the peer's reason: a transport close code is
                     // the only clue when a handshake or HTTP/3 exchange
                     // fails against an independent implementation.
-                    std.log.scoped(.httpx).debug("peer closed the connection: code={d} application={} trigger=0x{x} reason={s}", .{ c.errorCode, c.application, c.triggeringFrameType, c.reason });
+                    if (!(c.application and (c.errorCode == 0x100 or c.errorCode == 0))) {
+                        std.log.scoped(.httpx).debug("peer closed the connection: code={d} application={} trigger=0x{x} reason={s}", .{ c.errorCode, c.application, c.triggeringFrameType, c.reason });
+                    }
                     if (self.cbs.onClose) |cb| cb(self.cbs.ctx, c.errorCode, c.reason);
                 },
                 .pathChallenge => |p| {

@@ -9,7 +9,7 @@ This guide covers all supported installation methods for `httpx.zig`.
 
 > [!TIP]
 > **Recommended:** Zig `0.17.0+` with the latest release,
-> httpx.zig `v0.2.4`.
+> httpx.zig `v0.2.5`.
 
 ## Platform Support
 
@@ -47,10 +47,10 @@ zig build -Dtarget=aarch64-macos
 
 ## Method 1: Zig Fetch (Recommended)
 
-**Recommended release: v0.2.4**
+**Recommended release: v0.2.5**
 
 ```bash
-zig fetch --save https://github.com/muhammad-fiaz/httpx.zig/archive/refs/tags/0.2.4.tar.gz
+zig fetch --save https://github.com/muhammad-fiaz/httpx.zig/archive/refs/tags/0.2.5.tar.gz
 ```
 
 This installs the latest stable package as a dependency in your project's
@@ -77,7 +77,7 @@ zig fetch --save git+https://github.com/muhammad-fiaz/httpx.zig.git
     .version = "0.1.0",
     .dependencies = .{
         .httpx = .{
-            .url = "https://github.com/muhammad-fiaz/httpx.zig/archive/refs/tags/0.2.4.tar.gz",
+            .url = "https://github.com/muhammad-fiaz/httpx.zig/archive/refs/tags/0.2.5.tar.gz",
             // Replace with the real hash below. Never invent one:
             // run `zig fetch --save <url>` and copy the hash it prints.
             .hash = "<actual-hash-generated-by-zig-fetch>",

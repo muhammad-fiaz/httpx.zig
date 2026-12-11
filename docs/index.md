@@ -115,10 +115,10 @@ Detailed methodology and analysis: [Benchmarks Reference](/reference/benchmarks)
 
 ### Method 1: Zig Fetch (Recommended)
 
-**Latest Release (v0.2.4)**
+**Latest Release (v0.2.5)**
 
 ```bash
-zig fetch --save https://github.com/muhammad-fiaz/httpx.zig/archive/refs/tags/0.2.4.tar.gz
+zig fetch --save https://github.com/muhammad-fiaz/httpx.zig/archive/refs/tags/0.2.5.tar.gz
 ```
 
 > [!NOTE]
@@ -139,14 +139,14 @@ zig fetch --save git+https://github.com/muhammad-fiaz/httpx.zig.git
 ```zig
 .dependencies = .{
   .httpx = .{
-    .url = "https://github.com/muhammad-fiaz/httpx.zig/archive/refs/tags/0.2.4.tar.gz",
+    .url = "https://github.com/muhammad-fiaz/httpx.zig/archive/refs/tags/0.2.5.tar.gz",
     .hash = "<actual-hash-generated-by-zig-fetch>", // Run `zig fetch --save <url>` to generate the hash.
   },
 },
 ```
 
 ::: tip Release status
-This documentation describes `httpx.zig` `v0.2.4` for Zig `0.17.0`.
+This documentation describes `httpx.zig` `v0.2.5` for Zig `0.17.0`.
 :::
 
 ::: tip Related Zig Projects

@@ -43,7 +43,7 @@ When files within `liveReload.watchDir` are created, modified, deleted, or renam
 1. Native filesystem notifications normalize across Windows (`ReadDirectoryChangesW`), Linux (`inotify`), and macOS (kqueue), with recursive watching and rename pairing.
 2. Rapid editor saves (including atomic save+rename) are debounced and coalesced into one logical change.
 3. CSS changes trigger instant in-place style refreshes (`hot_reload`).
-4. HTML/template modifications run Tree-sitter incremental analysis, invalidate exactly the affected cache entries via the dependency graph, and trigger page reloads (`warm_reload`).
+4. HTML/template modifications run native incremental analysis, invalidate exactly the affected cache entries via the dependency graph, and trigger page reloads (`warm_reload`).
 
 ## Key Capabilities
 

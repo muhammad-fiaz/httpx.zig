@@ -45,10 +45,11 @@ fn sseHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
     defer writer.deinit();
     try writer.writeEvent(&.{"Connected to SSE live stream"}, .{ .event = "status", .id = 1, .retryMs = 5000 });
     try writer.writeEvent(&.{"First data packet"}, .{ .event = "message", .id = 2 });
+    const body = try ctx.allocator.dupe(u8, writer.buffered());
 
     return .{
         .status = 200,
-        .body = writer.buffered(),
+        .body = body,
         .contentType = "text/event-stream; charset=utf-8",
         .headers = try ctx.allocator.dupe(httpx.router.Header, &[_]httpx.router.Header{
             .{ .name = "Cache-Control", .value = "no-cache" },

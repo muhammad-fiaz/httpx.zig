@@ -91,10 +91,17 @@ pub fn main() !void {
     defer doc.deinit();
     std.debug.print("Page Title: {s}\n", .{try doc.title()});
 
-    // Test incremental update directly on Document
-    const edit = doc.computeEdit(0, 0, 0, devTemplate);
+    // Test incremental update directly on Document with an actual edit
+    const updatedTemplate =
+        \\<!DOCTYPE html>
+        \\<html>
+        \\<head><title>Development Server (Updated)</title></head>
+        \\<body><h1>Live Reload Active</h1></body>
+        \\</html>
+    ;
+    const edit = doc.computeEdit(0, 0, 0, updatedTemplate);
     std.debug.print("Document incremental edit verified (startByte: {d})\n", .{edit.startByte});
-    const changed = try doc.incrementalUpdate(devTemplate);
+    const changed = try doc.incrementalUpdate(updatedTemplate);
     std.debug.print("Document incremental reparse detected {d} changed range(s)\n", .{changed});
 
     watcher.stop();

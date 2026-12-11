@@ -48,7 +48,7 @@ pub fn main() !void {
     });
     defer response.deinit();
 
-    std.debug.print("Status: {d}\n", .{response.status});
+    std.debug.print("GET /get (HTTP/1.1) -> Status: {d}\n", .{response.status});
     std.debug.print("Protocol Version: {s}\n", .{@tagName(response.version)});
     if (response.header("content-type")) |ct| {
         std.debug.print("Content-Type: {s}\n", .{ct});

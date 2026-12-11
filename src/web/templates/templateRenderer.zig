@@ -1940,6 +1940,59 @@ fn valueContains(needle: Value, haystack: Value) bool {
     }
 }
 
+fn appendHtmlEscaped(out: *std.ArrayList(u8), s: []const u8, alloc: Allocator) !void {
+    for (s) |ch| {
+        switch (ch) {
+            '&' => try out.appendSlice(alloc, "&amp;"),
+            '<' => try out.appendSlice(alloc, "&lt;"),
+            '>' => try out.appendSlice(alloc, "&gt;"),
+            '"' => try out.appendSlice(alloc, "&quot;"),
+            '\'' => try out.appendSlice(alloc, "&#x27;"),
+            else => try out.append(alloc, ch),
+        }
+    }
+}
+
+fn filterUrlize(alloc: Allocator, val: Value, args: []const Value, kwargs: []const FilterKwarg) anyerror!Value {
+    _ = args;
+    _ = kwargs;
+    const raw: []const u8 = switch (val) {
+        .string, .rawHtml => |s| s,
+        else => return val,
+    };
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (std.mem.startsWith(u8, raw[i..], "https://") or
+            std.mem.startsWith(u8, raw[i..], "http://") or
+            std.mem.startsWith(u8, raw[i..], "www."))
+        {
+            var end = i;
+            while (end < raw.len and !std.ascii.isWhitespace(raw[end]) and raw[end] != '<' and raw[end] != '>' and raw[end] != '"' and raw[end] != '\'') : (end += 1) {}
+            while (end > i and (raw[end - 1] == '.' or raw[end - 1] == ',' or raw[end - 1] == ')' or raw[end - 1] == '!')) {
+                end -= 1;
+            }
+            const urlText = raw[i..end];
+            const hrefPrefix: []const u8 = if (std.mem.startsWith(u8, urlText, "www.")) "https://" else "";
+            try out.appendSlice(alloc, "<a href=\"");
+            try out.appendSlice(alloc, hrefPrefix);
+            try appendHtmlEscaped(&out, urlText, alloc);
+            try out.appendSlice(alloc, "\">");
+            try appendHtmlEscaped(&out, urlText, alloc);
+            try out.appendSlice(alloc, "</a>");
+            i = end;
+        } else {
+            const start = i;
+            i += 1;
+            while (i < raw.len and !std.mem.startsWith(u8, raw[i..], "http://") and !std.mem.startsWith(u8, raw[i..], "https://") and !std.mem.startsWith(u8, raw[i..], "www.")) : (i += 1) {}
+            try appendHtmlEscaped(&out, raw[start..i], alloc);
+        }
+    }
+    return .{ .rawHtml = try out.toOwnedSlice(alloc) };
+}
+
 pub fn builtinFilter(name: []const u8) ?FilterFn {
     if (std.mem.eql(u8, name, "upper")) return filterUpper;
     if (std.mem.eql(u8, name, "lower")) return filterLower;
@@ -1986,6 +2039,7 @@ pub fn builtinFilter(name: []const u8) ?FilterFn {
     if (std.mem.eql(u8, name, "tojson")) return filterToJson;
     if (std.mem.eql(u8, name, "unique")) return filterUnique;
     if (std.mem.eql(u8, name, "urlencode")) return filterUrlencode;
+    if (std.mem.eql(u8, name, "urlize")) return filterUrlize;
     if (std.mem.eql(u8, name, "wordcount")) return filterWordcount;
     if (std.mem.eql(u8, name, "wordwrap")) return filterWordwrap;
     if (std.mem.eql(u8, name, "xmlattr")) return filterXmlattr;
@@ -3685,7 +3739,7 @@ pub const Renderer = struct {
             var iterScope = contextMod.Scope{ .parent = &loopScope };
             defer iterScope.deinit(state.alloc);
             try self.bindLoopVars(forInfo, item, &iterScope, state.alloc);
-            const loopMeta = try state.alloc.alloc(contextMod.Entry, 9);
+            const loopMeta = try state.alloc.alloc(contextMod.Entry, 11);
             loopMeta[0] = .{ .key = "index", .value = .{ .integer = @intCast(i + 1) } };
             loopMeta[1] = .{ .key = "index0", .value = .{ .integer = @intCast(i) } };
             loopMeta[2] = .{ .key = "first", .value = .{ .boolean = (i == 0) } };
@@ -3695,6 +3749,8 @@ pub const Renderer = struct {
             loopMeta[6] = .{ .key = "revindex0", .value = .{ .integer = @intCast(items.len - 1 - i) } };
             loopMeta[7] = .{ .key = "depth", .value = .{ .integer = @intCast(state.loopDepth) } };
             loopMeta[8] = .{ .key = "depth0", .value = .{ .integer = @intCast(if (state.loopDepth > 0) state.loopDepth - 1 else 0) } };
+            loopMeta[9] = .{ .key = "previtem", .value = if (i > 0) items[i - 1] else .missing };
+            loopMeta[10] = .{ .key = "nextitem", .value = if (i + 1 < items.len) items[i + 1] else .missing };
             try iterScope.set(state.alloc, "loop", .{ .map = loopMeta });
 
             var iterState = loopState;

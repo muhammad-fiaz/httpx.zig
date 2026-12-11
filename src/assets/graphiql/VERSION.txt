@@ -1,15 +1,15 @@
-graphiql 6.0.1
-Source: https://registry.npmjs.org/graphiql/-/graphiql-6.0.1.tgz
-Release: https://github.com/graphql/graphiql/releases/tag/graphiql%406.0.1
+graphiql 6.1.0
+Source: https://registry.npmjs.org/graphiql/-/graphiql-6.1.0.tgz
+Release: https://github.com/graphql/graphiql/releases/tag/graphiql%406.1.0
 Project: https://github.com/graphql/graphiql
-Package: graphiql 6.0.1
-Runtime: react 19.3.1, react-dom 19.3.1, graphql 16.11.x, @graphiql/react 1.0.2, monaco-editor 0.57.0
+Package: graphiql 6.1.0
+Runtime: react 19.3.1, react-dom 19.3.1, graphql 17.1.0, monaco-editor 0.58.0
 License: MIT
 Built with bun (esbuild IIFE):
   bun build entry.js --outdir=out --minify --target browser --format iife
   cp out/entry.js graphiql.js
   cp out/entry.css graphiql.css
-  cp out/codicon-mxdk0fnd.ttf codicon-mxdk0fnd.ttf
+  cp out/codicon-jdswhhtn.ttf codicon-jdswhhtn.ttf
   bun build node_modules/monaco-editor/esm/vs/editor/editor.worker.js --outfile=editor.worker.js --minify --target browser
   bun build node_modules/monaco-editor/esm/vs/language/json/json.worker.js --outfile=json.worker.js --minify --target browser
 Files vendored:
@@ -17,7 +17,7 @@ Files vendored:
   { endpoint, defaultQuery?, editorTheme?, headers? }; headers is a JSON object merged over
   Content-Type: application/json for every request)
 - graphiql.css (bundle CSS; GraphiQL, plugin, and Monaco styles; no fonts inlined)
-- codicon-mxdk0fnd.ttf (Monaco icon font referenced by graphiql.css)
+- codicon-jdswhhtn.ttf (Monaco icon font referenced by graphiql.css)
 - editor.worker.js (Monaco editor worker)
 - json.worker.js (Monaco JSON language worker)
 Notes:

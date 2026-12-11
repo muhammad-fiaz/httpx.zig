@@ -48,7 +48,7 @@ pub fn main() !void {
         .liveReload = .{
             .enabled = true,
             .watch = true,
-            .watchDir = ".",
+            .watchDir = "examples/static",
         },
     });
     defer server.deinit();
@@ -59,13 +59,11 @@ pub fn main() !void {
     const port = server.localPort();
     std.debug.print("Server listening on http://127.0.0.1:{d}\n", .{port});
 
-    const ServerThread = struct {
-        fn run(s: *httpx.Server) void {
-            s.run();
-        }
-    };
-    const t = try std.Thread.spawn(.{}, ServerThread.run, .{&server});
-    defer t.join();
+    const thread = try server.start();
+    defer {
+        server.requestShutdown();
+        thread.join();
+    }
 
     var client = httpx.Client.init(allocator, io, .{});
     defer client.deinit();
@@ -80,6 +78,4 @@ pub fn main() !void {
     var doc = try httpx.parsing.init(allocator, io, .{}).parseHtml(res.body);
     defer doc.deinit();
     std.debug.print("Parsed Page Title: '{s}'\n", .{try doc.title()});
-
-    server.stop();
 }

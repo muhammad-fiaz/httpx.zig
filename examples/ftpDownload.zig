@@ -13,7 +13,7 @@ pub fn main() !void {
         .user = "anonymous",
         .password = "anonymous@",
     }) catch |err| {
-        std.debug.print("FTP connection handled: {s}\n", .{@errorName(err)});
+        std.debug.print("FTP connection (expected without local FTP server): {s}\n", .{@errorName(err)});
         return;
     };
     defer ftp.deinit();
@@ -30,5 +30,5 @@ pub fn main() !void {
         return;
     };
 
-    std.debug.print("FTP download finished: {s} ({d} bytes)\n", .{ res.destination, res.downloadedBytes });
+    std.debug.print("FTP download finished: {s} ({d} bytes)\n", .{ httpx.client.download.destinationPath(&res), res.downloadedBytes });
 }

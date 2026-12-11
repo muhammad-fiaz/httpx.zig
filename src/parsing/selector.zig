@@ -461,7 +461,7 @@ fn isSelectorIdent(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '-' or c == '_';
 }
 
-test "selectors query tree-sitter-derived dom" {
+test "selectors query native parser dom" {
     const html = @import("html.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

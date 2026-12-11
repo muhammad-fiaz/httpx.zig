@@ -353,7 +353,7 @@ pub fn extractText(tree: *const Tree, allocator: Allocator) ![]u8 {
     return extractNodeText(tree, 0, allocator);
 }
 
-test "extraction consumes tree-sitter-derived dom" {
+test "extraction consumes native parser dom" {
     const html = @import("html.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

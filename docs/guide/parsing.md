@@ -1,104 +1,30 @@
-# Parsing Architecture & Tree-sitter Usage
+# Parsing
 
-HTTPX parses two fundamentally different kinds of input with two
-different engines. This page documents where each lives and why.
+`httpx.zig` provides a native Zig parsing subsystem for HTML, XML, RSS/Atom/JSON feeds, `robots.txt`, XML sitemaps, CSS selectors, and Jinja2-compatible templates.
 
-## Tree-sitter usage
+## Quick Start
 
-Tree-sitter is used where a real grammar beats a hand-written scanner.
-Each parsing module imports the `treesitter` dependency directly, because
-there is no shared wrapper to route through:
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
 
-- `src/parsing/html.zig` - HTML grammar, plus incremental reparse
-- `src/parsing/xml.zig` - XML grammar
-- `src/parsing/document.zig` - incremental edits, edits and queries over
-  whichever grammar the content kind selects
-- `src/web/templates/templateParser.zig` - the template grammar
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
 
-Tree-sitter is intentionally hidden from the public API: user code only
-needs `@import("httpx")`.
+    var parser = httpx.parsing.init(allocator, io, .{});
+    var doc = try parser.parseHtml("<html><head><title>Hello</title></head><body><a href=\"/docs\">Docs</a></body></html>");
+    defer doc.deinit();
 
-Used by:
+    std.debug.print("Title: {s}\n", .{try doc.title()});
+}
+```
 
-- HTML/document parsing - source positions for incremental updates
-- Template parsing - the full Jinja language surface
+## Capabilities
 
-Not used for:
-
-- HTTP wire parsing
-- HTTP/2 frames
-- HTTP/3 frames and QPACK
-- QUIC
-- TLS
-- DNS wire format
-- WebSocket frames
-- FTP wire protocol
-- JSON and JSON Feed, which use `std.json`
-- Robots.txt and sitemaps, which use their own scanners
-- The file watcher, which compares stat results and never parses content
-- compression
-- other binary/protocol parsing
-
-## Why native parsers remain
-
-The installed `treesitter-0.0.1` dependency ships exactly four grammars:
-arithmetic expressions, s-expressions, JSON, and an indentation outline
-demo, so HTTPX defines first-class HTML, XML, and template grammars on
-top of the Tree-sitter runtime: `htmlLanguage` in `src/parsing/html.zig`,
-`xmlLanguage` in `src/parsing/xml.zig`, and `templateLanguage` in
-`src/web/templates/templateParser.zig`. Syntax tokens and ranges come from the
-syntax tree, while tag matching, DOM building, and template nesting/AST
-semantics stay in HTTPX.
-JSON *value* decoding stays on `std.json`; structural consumers are JSON
-Feed and templates (syntax tree + positions from the grammar, field/AST
-mapping in HTTPX). Tiny line-oriented formats (robots.txt, sitemap) and
-small recursive-descent languages (GraphQL, route patterns, selectors)
-are objectively simpler, faster, and lower-allocation as specialized
-native parsers.
-
-## Grammar inventory
-
-| Grammar | Ships in dep | HTTPX consumer | Reason |
-| ------- | ------------ | -------------- | ------ |
-| Arithmetic expressions | Yes (reference) | None | Demo grammar; template expressions are paths/filters, not arithmetic |
-| S-expressions | Yes (reference) | None | No s-expression input in HTTPX |
-| JSON | Yes | Feed (JSON Feed syntax layer) | Only shipped grammar with an HTTPX consumer; value decoding stays `std.json` |
-| Outline (indent demo) | Yes (reference) | None | Reference only |
-| HTML | **No** | - | Native parser retained |
-| Templates (<code v-pre>{{ }}</code>, `{% %}`, `{# #}`) | HTTPX-defined (`templateLanguage`) | Templates (syntax layer) | Tree-sitter tokenizes; nesting/AST stays in HTTPX |
-| CSS selectors | **No** | - | Native parser retained |
-| GraphQL | **No** | - | Native spec-driven parser retained |
-| OpenAPI/YAML | **No** | - | Generation from router metadata + `std.json`; retained |
-
-## Parser decision matrix
-
-| Component       | Current parser              | Tree-sitter | Decision      | Reason |
-| --------------- | --------------------------- | ----------- | ------------- | ------ |
-| Templates       | Tree-sitter syntax tokens + HTTPX AST (`web/templates/parser.zig`) | **Yes** | Integrated | Grammar tokenizes text/expression/directive/comment; nesting stays native |
-| HTML            | native tokenizer + DOM (`parsing/html.zig`, `dom.zig`) | No grammar | Keep native | No HTML grammar ships; streaming + arena DOM fits serving |
-| DOM             | built from native HTML parse | No | Keep native | Single representation already; no second tree |
-| Document        | native HTML + `computeEdit` vocabulary | Vocabulary only | Keep native | Edit descriptors shared with watcher; no grammar to parse with |
-| Selectors       | native CSS-selector parser (`parsing/selector.zig`) | No | Keep native | Tiny grammar; dedicated parser is faster/simpler |
-| Extraction      | DOM traversal (`parsing/extract.zig`) | No | Keep native | Operates on the single DOM; no reparse |
-| JSON            | `std.json` for values | Structural for feeds | Values decode via std; feed documents parse via the grammar |
-| XML             | native streaming parser (`parsing/xml.zig`) | No | Keep native | Streaming fits feeds; no XML grammar ships |
-| Feed (RSS/Atom) | native over XML/DOM | No | Keep native | Thin layer over retained parsers |
-| Feed (JSON)     | Tree-sitter JSON syntax + HTTPX semantics | **Yes** | Integrated | Grammar fits; replaces a stub that ignored its input |
-| Robots.txt      | native line parser (`parsing/robots.zig`) | No | Keep native | Line-oriented; Tree-sitter is overkill |
-| Sitemap         | native XML-backed parser (`parsing/sitemap.zig`) | No | Keep native | Same as XML/feeds |
-| GraphQL         | native lexer + recursive descent (`web/graphql/`) | No | Keep native | Spec-driven with depth/complexity limits; no GraphQL grammar ships |
-| OpenAPI         | built from router metadata + `std.json` | No | Keep native | Generation, not parsing; no grammar needed |
-| Router patterns | native segment parser (`web/router/pattern.zig`) | No | Keep native | Trivial syntax (`{param}`, `*wild`); overhead unjustified |
-| URI/URL         | native (`common/uri.zig`) | No | Keep native | Not a Tree-sitter domain |
-| HTTP/1.x        | native wire parser | No | Keep native | Binary/protocol parsing |
-| HTTP/2 (frames/HPACK) | native | No | Keep native | Binary/protocol parsing |
-| HTTP/3/QUIC     | native | No | Keep native | Binary/protocol parsing |
-| TLS/DNS/WS/FTP  | native | No | Keep native | Binary/protocol parsing |
-| Multipart       | native boundary parser | No | Keep native | Wire format parsing |
-| Compression     | brotli/zstd deps + std | No | Keep deps/std | Codec domain, not parsing |
-
-## Related
-
-- [Templates](/web/templates)
-- [Development watcher flow](/guide/static-files)
-- [Parse HTML example](/examples/parse-html)
+- **HTML & XML**: Single-pass DOM parsing with void/raw-text element handling, namespaces, CDATA, and incremental updates (`doc.incrementalUpdate`).
+- **CSS Selectors & Extraction**: Query elements (`doc.select`), links, images, forms, and metadata.
+- **Feeds, Robots & Sitemaps**: Parse RSS, Atom, JSON Feed, `robots.txt`, and XML sitemaps.
+- **Templates**: Native Jinja2-compatible template rendering via `httpx.templates.Engine`.
