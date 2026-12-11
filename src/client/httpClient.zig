@@ -702,7 +702,8 @@ pub const Client = struct {
         const h2t = @import("../protocols/http2/transport.zig");
 
         const firstUri = uriMod.parse(requests[0].url) catch return false;
-        if (!std.ascii.eqlIgnoreCase(firstUri.scheme, "http")) return false; // h2c fast path
+        const isTls = std.ascii.eqlIgnoreCase(firstUri.scheme, "https");
+        if (!isTls and !std.ascii.eqlIgnoreCase(firstUri.scheme, "http")) return false;
         if (firstUri.host.len == 0 or firstUri.host.len > 255) return false;
         const port = uriMod.effectivePort(&firstUri);
 
@@ -713,19 +714,45 @@ pub const Client = struct {
             if (uriMod.effectivePort(&u) != port) return false;
         }
 
-        const pc = self.pool.acquireH2(firstUri.host, port, false) orelse blk: {
+        const pc = self.pool.acquireH2(firstUri.host, port, isTls) orelse blk: {
             const addr = addressMod.Address.parseIp(firstUri.host) catch return false;
             var dst = addr;
             dst.port = port;
-            var sock = tcp.connectAddress(self.io, &dst) catch return false;
-            break :blk h2t.PooledConn.wrapPlain(self.allocator, sock) catch {
-                sock.close();
-                return false;
-            };
+            if (!isTls) {
+                var sock = tcp.connectAddress(self.io, &dst) catch return false;
+                break :blk h2t.PooledConn.wrapPlain(self.allocator, sock) catch {
+                    sock.close();
+                    return false;
+                };
+            }
+            const tlsClientMod = @import("../protocols/tls/tlsClient.zig");
+            const tlsOpts = self.config.tls orelse req.TlsOptions{};
+            var tlsOwner = tlsClientMod.Client.init(self.allocator, self.io, .{}) catch return false;
+            defer tlsOwner.deinit();
+            const box = self.allocator.create(h2t.TlsBox) catch return Error.OutOfMemory;
+            errdefer self.allocator.destroy(box);
+            box.sock = tcp.connectAddressStream(self.io, &dst) catch return false;
+            errdefer box.sock.close();
+            box.conn = tlsOwner.connect(&box.sock, firstUri.host, .{
+                .verify = tlsOpts.verify,
+                .caPem = tlsOpts.caPem,
+                .caBundle = tlsOpts.caBundle,
+                .clientCertPem = tlsOpts.clientCertPem,
+                .clientKeyPem = tlsOpts.clientKeyPem,
+                .alpn = &.{.h2},
+                .transport = .native,
+                .allowTruncation = tlsOpts.allowTruncation,
+            }) catch return false;
+            if (box.conn.alpn() != .h2) {
+                box.conn.deinit();
+                self.allocator.destroy(box);
+                return Error.AlpnNegotiationFailed;
+            }
+            break :blk h2t.PooledConn.wrapTls(self.allocator, box) catch return false;
         };
         defer {
             if (pc.isReusable()) {
-                self.pool.releaseH2(firstUri.host, port, false, pc);
+                self.pool.releaseH2(firstUri.host, port, isTls, pc);
             } else {
                 pc.deinit();
             }
@@ -753,7 +780,7 @@ pub const Client = struct {
                 r.method.toString(),
                 path,
                 r.headers,
-                "http",
+                if (isTls) "https" else "http",
                 authority,
                 r.body,
                 self.config.maxResponseSize orelse h2t.maxResponseBodySize,
