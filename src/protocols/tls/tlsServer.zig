@@ -203,6 +203,7 @@ pub const Server = struct {
         postHandshake: handshakeMod.MessageReassembler,
 
         pub fn deinit(self: *Connection) void {
+            self.appKeys.zero();
             self.postHandshake.deinit();
             self.allocator.free(self.writeBuf);
             self.allocator.free(self.readBuf);
@@ -223,7 +224,8 @@ pub const Server = struct {
                     self.appKeys.cipher,
                 );
                 self.socket.writeAll(encoded.bytes[0..encoded.len]) catch return error.IoError;
-                self.txSeq +%= 1;
+                if (self.txSeq == std.math.maxInt(u64)) return error.SequenceOverflow;
+                self.txSeq += 1;
                 offset += chunkLen;
             }
         }
@@ -306,7 +308,8 @@ pub const Server = struct {
                     &self.appKeys.clientIv,
                     self.appKeys.cipher,
                 ) catch return error.TlsRecordError;
-                self.rxSeq +%= 1;
+                if (self.rxSeq == std.math.maxInt(u64)) return error.SequenceOverflow;
+                self.rxSeq += 1;
 
                 switch (result.contentType) {
                     .application_data => {},
@@ -992,7 +995,7 @@ fn parseAlpnExtension(allocator: Allocator, data: []const u8) !std.ArrayList([]c
     errdefer result.deinit(allocator);
     if (data.len < 2) return error.TlsHandshakeFailed;
     const listLen: usize = (@as(usize, data[0]) << 8) | data[1];
-    if (listLen != data.len - 2) return error.TlsHandshakeFailed;
+    if (listLen == 0 or listLen != data.len - 2) return error.TlsHandshakeFailed;
     var pos: usize = 2;
     const listEnd = 2 + listLen;
     while (pos < listEnd) {
@@ -1123,6 +1126,7 @@ test "TLS extension parsers reject malformed SNI and ALPN" {
     try std.testing.expectError(error.TlsHandshakeFailed, parseSniExtension(&.{ 0, 5, 0, 0, 1, 'x', 0 }));
     try std.testing.expectError(error.TlsHandshakeFailed, parseAlpnExtension(a, &.{ 0, 3, 2, 'h' }));
     try std.testing.expectError(error.TlsHandshakeFailed, parseAlpnExtension(a, &.{ 0, 2, 0, 'x' }));
+    try std.testing.expectError(error.TlsHandshakeFailed, parseAlpnExtension(a, &.{ 0, 0 }));
 }
 test "clienthello single-entry alpn offer parses back" {
     const a = std.testing.allocator;

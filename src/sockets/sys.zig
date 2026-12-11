@@ -280,6 +280,7 @@ pub const posixC = if (!isWindows and builtin.link_libc) struct {
             return .{ .bits = (@as([(1024 / 32)]u32, @splat(0))) };
         }
         pub fn add(self: *FdSet, fd: Fd) void {
+            if (fd < 0 or fd >= 1024) return;
             const idx: u32 = @intCast(@divFloor(fd, 32));
             self.bits[idx] |= @as(u32, 1) << @intCast(@mod(fd, 32));
         }
@@ -361,9 +362,9 @@ pub const posixC = if (!isWindows and builtin.link_libc) struct {
         while (true) {
             const n = recv(fd, buf.ptr, buf.len, 0);
             if (n < 0) {
-                const e = getErrno();
-                if (e == error.Shutdown) continue; // EINTR retry
-                return e;
+                const code = std.c._errno().*;
+                if (code == @backingInt(std.c.E.INTR)) continue;
+                return mapErrno(code);
             }
             return @intCast(n);
         }
@@ -373,27 +374,29 @@ pub const posixC = if (!isWindows and builtin.link_libc) struct {
         while (true) {
             const n = send(fd, bytes.ptr, bytes.len, MSG_NOSIGNAL);
             if (n < 0) {
-                const e = getErrno();
-                if (e == error.Shutdown) continue; // EINTR retry
-                return e;
+                const code = std.c._errno().*;
+                if (code == @backingInt(std.c.E.INTR)) continue;
+                return mapErrno(code);
             }
             return @intCast(n);
         }
     }
 
     pub fn waitReadable(fd: Fd, timeoutMs: u31) Error!bool {
-        var set = FdSet.zero();
-        set.add(fd);
+        if (fd < 0) return error.InvalidHandle;
+        if (fd >= 1024) return error.OutOfBuffers;
         var tv = Timeval{
             .sec = @intCast(timeoutMs / 1000),
             .usec = @intCast((timeoutMs % 1000) * 1000),
         };
         while (true) {
+            var set = FdSet.zero();
+            set.add(fd);
             const rc = select(fd + 1, &set, null, null, &tv);
             if (rc < 0) {
-                const e = getErrno();
-                if (e == error.Shutdown) continue; // EINTR
-                return e;
+                const code = std.c._errno().*;
+                if (code == @backingInt(std.c.E.INTR)) continue;
+                return mapErrno(code);
             }
             return rc > 0;
         }
@@ -439,13 +442,15 @@ pub const posixC = if (!isWindows and builtin.link_libc) struct {
     /// Waits until a non-blocking connect completes (writable) or `timeoutMs`
     /// elapses. Returns false on timeout. Interrupted waits are retried.
     pub fn waitWritable(fd: Fd, timeoutMs: u32) Error!bool {
-        var set = FdSet.zero();
-        set.add(fd);
+        if (fd < 0) return error.InvalidHandle;
+        if (fd >= 1024) return error.OutOfBuffers;
         var tv = Timeval{
             .sec = @intCast(timeoutMs / 1000),
             .usec = @intCast((timeoutMs % 1000) * 1000),
         };
         while (true) {
+            var set = FdSet.zero();
+            set.add(fd);
             const rc = select(fd + 1, null, &set, null, &tv);
             if (rc < 0) {
                 if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;

@@ -318,8 +318,8 @@ pub fn parseHeaderBlock(buf: []const u8, start: usize, fields: []Field, opts: Op
         while (vs < ve and (buf[vs] == ' ' or buf[vs] == '\t')) vs += 1;
         while (ve > vs and (buf[ve - 1] == ' ' or buf[ve - 1] == '\t')) ve -= 1;
         for (buf[vs..ve]) |ch| {
-            // Check for control characters (except HTAB and lone \r)
-            if (isCtl(ch) and ch != '\t' and ch != '\r') return ParseError.MalformedHeaderLine;
+            // Check for control characters (except HTAB).
+            if (isCtl(ch) and ch != '\t') return ParseError.MalformedHeaderLine;
         }
 
         if (name.len > 256) return ParseError.HeaderTooLarge;

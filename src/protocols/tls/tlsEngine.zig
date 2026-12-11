@@ -172,6 +172,15 @@ pub const DerivedKeys = struct {
     /// RFC 9846 §4.7.3 limits send epochs to 2^48-1.
     pub const MAX_SEND_EPOCH: u64 = (1 << 48) - 1;
 
+    pub fn zero(self: *DerivedKeys) void {
+        std.crypto.secureZero(u8, &self.clientKey);
+        std.crypto.secureZero(u8, &self.clientIv);
+        std.crypto.secureZero(u8, &self.serverKey);
+        std.crypto.secureZero(u8, &self.serverIv);
+        std.crypto.secureZero(u8, &self.clientTrafficSecret);
+        std.crypto.secureZero(u8, &self.serverTrafficSecret);
+    }
+
     pub fn clientKeySlice(self: *const DerivedKeys) []const u8 {
         return self.clientKey[0..self.clientKeyLen];
     }
@@ -1645,8 +1654,11 @@ pub const Engine = struct {
         // selection breaks clients without an ALPN hook (e.g. IP-literal
         // handshakes), which then speak HTTP/1.1 by default.
         if (alpnPreference.len > 0 and clientAlpnWire.len > 0) {
-            const selectedOpt = alpnMod.negotiateServer(alpnPreference, clientAlpnWire);
-            if (selectedOpt) |selected| {
+            const selected = alpnMod.negotiateServer(alpnPreference, clientAlpnWire) orelse {
+                self.cbs.onAlert(self.cbs.ctx, .{ .level = .fatal, .description = .noApplicationProtocol });
+                return error.TlsAlert;
+            };
+            {
                 const wire = selected.wireName();
                 if (self.negotiatedAlpn) |old| self.allocator.free(old);
                 self.negotiatedAlpn = try self.allocator.dupe(u8, wire);

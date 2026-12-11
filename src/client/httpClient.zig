@@ -630,6 +630,325 @@ pub const Client = struct {
         return self.doRequestStream(m, url, opts);
     }
 
+    pub const BatchRequest = struct {
+        method: Method = .GET,
+        url: []const u8,
+        body: ?[]const u8 = null,
+        headers: []const req.Header = &.{},
+    };
+
+    pub const BatchResult = union(enum) {
+        ok: Response,
+        err: Error,
+
+        pub fn deinit(self: *BatchResult) void {
+            switch (self.*) {
+                .ok => |*r| r.deinit(),
+                .err => {},
+            }
+        }
+    };
+
+    /// Executes a batch of requests. When all requests target the same origin
+    /// over HTTP/2 (`httpVersion = .http2`), they are multiplexed concurrently
+    /// over a single pooled HTTP/2 connection; otherwise each request runs
+    /// through `self.request`. Caller owns the returned slice and must call
+    /// `deinit()` on each `.ok` result and free the slice with `client.allocator`.
+    pub fn batch(self: *Client, requests: []const BatchRequest, opts: anytype) Error![]BatchResult {
+        const results = self.allocator.alloc(BatchResult, requests.len) catch return Error.OutOfMemory;
+        if (requests.len == 0) return results;
+
+        var completed: usize = 0;
+        errdefer {
+            for (results[0..completed]) |*r| r.deinit();
+            self.allocator.free(results);
+        }
+
+        // Check if we can multiplex all requests over a single HTTP/2 connection.
+        const wantH2 = blk: {
+            if (@hasField(@TypeOf(opts), "httpVersion")) {
+                const v = opts.httpVersion;
+                if (@typeInfo(@TypeOf(v)) == .optional) break :blk v != null and v.? == .http2;
+                break :blk v == .http2;
+            }
+            if (@hasField(@TypeOf(opts), "http2")) {
+                const v = opts.http2;
+                if (@typeInfo(@TypeOf(v)) == .bool) break :blk v;
+                if (@typeInfo(@TypeOf(v)) == .optional) break :blk v != null and v.?;
+            }
+            break :blk self.config.httpVersion == .http2 or self.config.http2;
+        };
+
+        const wantH3 = blk: {
+            if (@hasField(@TypeOf(opts), "httpVersion")) {
+                const v = opts.httpVersion;
+                if (@typeInfo(@TypeOf(v)) == .optional) break :blk v != null and v.? == .http3;
+                break :blk v == .http3;
+            }
+            if (@hasField(@TypeOf(opts), "http3")) {
+                const v = opts.http3;
+                if (@typeInfo(@TypeOf(v)) == .bool) break :blk v;
+                if (@typeInfo(@TypeOf(v)) == .optional) break :blk v != null and v.?;
+            }
+            break :blk self.config.httpVersion == .http3 or self.config.http3;
+        };
+
+        if (wantH3 and requests.len > 1) {
+            if (try self.tryBatchHttp3Multiplex(requests, results)) {
+                return results;
+            }
+        }
+
+        if (wantH2 and requests.len > 1) {
+            if (try self.tryBatchHttp2Multiplex(requests, results)) {
+                return results;
+            }
+        }
+
+        for (requests, 0..) |r, i| {
+            const res = self.doRequestWithOverride(r.method, r.url, .{
+                .body = r.body,
+                .headers = r.headers,
+                .httpVersion = if (wantH3) HttpVersion.http3 else if (wantH2) HttpVersion.http2 else HttpVersion.auto,
+            });
+            results[i] = if (res) |ok| .{ .ok = ok } else |e| .{ .err = e };
+            completed += 1;
+        }
+        return results;
+    }
+
+    fn tryBatchHttp3Multiplex(self: *Client, requests: []const BatchRequest, results: []BatchResult) Error!bool {
+        const uriMod = @import("../common/uri.zig");
+        const h3t = @import("../protocols/http3/transport.zig");
+
+        const firstUri = uriMod.parse(requests[0].url) catch return false;
+        if (!std.ascii.eqlIgnoreCase(firstUri.scheme, "https")) return false;
+        if (firstUri.host.len == 0 or firstUri.host.len > 255) return false;
+        const port = uriMod.effectivePort(&firstUri);
+
+        for (requests[1..]) |r| {
+            const u = uriMod.parse(r.url) catch return false;
+            if (!std.ascii.eqlIgnoreCase(u.scheme, firstUri.scheme)) return false;
+            if (!std.ascii.eqlIgnoreCase(u.host, firstUri.host)) return false;
+            if (uriMod.effectivePort(&u) != port) return false;
+        }
+
+        const tlsOpts = self.config.tls orelse req.TlsOptions{};
+        const policy = req.sessionPolicyFingerprint(tlsOpts);
+        const timeoutMs: u64 = self.config.timeoutMs orelse 30_000;
+
+        const pc = self.pool.acquireH3(firstUri.host, port, policy) orelse blk: {
+            const addr = addressMod.Address.parseIp(firstUri.host) catch return false;
+            var dst = addr;
+            dst.port = port;
+            break :blk h3t.PooledConn.connect(
+                self.allocator,
+                self.io,
+                dst.toStd(null),
+                firstUri.host,
+                .{
+                    .verify = tlsOpts.verify,
+                    .caPem = tlsOpts.caPem,
+                    .timeoutMs = timeoutMs,
+                    .quic = self.config.protocols.http3.quic,
+                },
+            ) catch return false;
+        };
+        defer {
+            if (pc.isReusable()) {
+                self.pool.releaseH3(firstUri.host, port, policy, pc);
+            } else {
+                pc.deinit();
+            }
+        }
+
+        const sids = self.allocator.alloc(?u64, requests.len) catch return Error.OutOfMemory;
+        defer self.allocator.free(sids);
+
+        var authBuf: [300]u8 = undefined;
+        const authority = std.fmt.bufPrint(&authBuf, "{s}:{d}", .{ firstUri.host, port }) catch return false;
+
+        for (requests, 0..) |r, i| {
+            const u = uriMod.parse(r.url) catch {
+                sids[i] = null;
+                results[i] = .{ .err = Error.InvalidUrl };
+                continue;
+            };
+            const path = if (u.query.len > 0)
+                std.fmt.allocPrint(self.allocator, "{s}?{s}", .{ u.path, u.query }) catch return Error.OutOfMemory
+            else
+                u.path;
+            defer if (u.query.len > 0) self.allocator.free(path);
+
+            const sid = pc.client.startRequest(
+                r.method.toString(),
+                path,
+                authority,
+                r.headers,
+                r.body,
+                &pc.pump,
+                pc.dest,
+                timeoutMs,
+            ) catch {
+                sids[i] = null;
+                results[i] = .{ .err = Error.ProtocolViolation };
+                continue;
+            };
+            sids[i] = sid;
+        }
+
+        for (requests, 0..) |_, i| {
+            const sid = sids[i] orelse continue;
+            var h3Resp = pc.client.waitResponse(sid, &pc.pump, pc.dest, timeoutMs) catch |e| {
+                results[i] = .{ .err = switch (e) {
+                    error.OutOfMemory => Error.OutOfMemory,
+                    error.ResponseTooLarge => Error.ResponseTooLarge,
+                    error.Timeout => Error.Timeout,
+                    else => Error.ProtocolViolation,
+                } };
+                continue;
+            };
+            const headers = self.allocator.alloc(req.Header, h3Resp.headers.len) catch {
+                h3Resp.deinit();
+                return Error.OutOfMemory;
+            };
+            for (h3Resp.headers, 0..) |h, hi| {
+                headers[hi] = .{ .name = h.name, .value = h.value };
+            }
+            self.allocator.free(h3Resp.headers);
+            results[i] = .{ .ok = .{
+                .allocator = self.allocator,
+                .status = h3Resp.status,
+                .version = .http3,
+                .headers = headers,
+                .body = h3Resp.body,
+            } };
+        }
+        return true;
+    }
+
+    fn tryBatchHttp2Multiplex(self: *Client, requests: []const BatchRequest, results: []BatchResult) Error!bool {
+        const uriMod = @import("../common/uri.zig");
+        const h2t = @import("../protocols/http2/transport.zig");
+
+        const firstUri = uriMod.parse(requests[0].url) catch return false;
+        const isTls = std.ascii.eqlIgnoreCase(firstUri.scheme, "https");
+        if (!isTls and !std.ascii.eqlIgnoreCase(firstUri.scheme, "http")) return false;
+        if (firstUri.host.len == 0 or firstUri.host.len > 255) return false;
+        const port = uriMod.effectivePort(&firstUri);
+
+        for (requests[1..]) |r| {
+            const u = uriMod.parse(r.url) catch return false;
+            if (!std.ascii.eqlIgnoreCase(u.scheme, firstUri.scheme)) return false;
+            if (!std.ascii.eqlIgnoreCase(u.host, firstUri.host)) return false;
+            if (uriMod.effectivePort(&u) != port) return false;
+        }
+
+        const pc = self.pool.acquireH2(firstUri.host, port, isTls) orelse blk: {
+            const addr = addressMod.Address.parseIp(firstUri.host) catch return false;
+            var dst = addr;
+            dst.port = port;
+            if (!isTls) {
+                var sock = tcp.connectAddress(self.io, &dst) catch return false;
+                break :blk h2t.PooledConn.wrapPlain(self.allocator, sock) catch {
+                    sock.close();
+                    return false;
+                };
+            }
+            const tlsClientMod = @import("../protocols/tls/tlsClient.zig");
+            const tlsOpts = self.config.tls orelse req.TlsOptions{};
+            var tlsOwner = tlsClientMod.Client.init(self.allocator, self.io, .{}) catch return false;
+            defer tlsOwner.deinit();
+            const box = self.allocator.create(h2t.TlsBox) catch return Error.OutOfMemory;
+            errdefer self.allocator.destroy(box);
+            box.sock = tcp.connectAddressStream(self.io, &dst) catch return false;
+            errdefer box.sock.close();
+            box.conn = tlsOwner.connect(&box.sock, firstUri.host, .{
+                .verify = tlsOpts.verify,
+                .caPem = tlsOpts.caPem,
+                .caBundle = tlsOpts.caBundle,
+                .clientCertPem = tlsOpts.clientCertPem,
+                .clientKeyPem = tlsOpts.clientKeyPem,
+                .alpn = &.{.h2},
+                .transport = .native,
+                .allowTruncation = tlsOpts.allowTruncation,
+            }) catch return false;
+            if (box.conn.alpn() != .h2) {
+                box.conn.deinit();
+                self.allocator.destroy(box);
+                return Error.AlpnNegotiationFailed;
+            }
+            break :blk h2t.PooledConn.wrapTls(self.allocator, box) catch return false;
+        };
+        defer {
+            if (pc.isReusable()) {
+                self.pool.releaseH2(firstUri.host, port, isTls, pc);
+            } else {
+                pc.deinit();
+            }
+        }
+
+        const sids = self.allocator.alloc(?u31, requests.len) catch return Error.OutOfMemory;
+        defer self.allocator.free(sids);
+
+        var authBuf: [300]u8 = undefined;
+        const authority = std.fmt.bufPrint(&authBuf, "{s}:{d}", .{ firstUri.host, port }) catch return false;
+
+        for (requests, 0..) |r, i| {
+            const u = uriMod.parse(r.url) catch {
+                sids[i] = null;
+                results[i] = .{ .err = Error.InvalidUrl };
+                continue;
+            };
+            const path = if (u.query.len > 0)
+                std.fmt.allocPrint(self.allocator, "{s}?{s}", .{ u.path, u.query }) catch return Error.OutOfMemory
+            else
+                u.path;
+            defer if (u.query.len > 0) self.allocator.free(path);
+
+            const sid = pc.client.beginRequest(
+                r.method.toString(),
+                path,
+                r.headers,
+                if (isTls) "https" else "http",
+                authority,
+                r.body,
+                self.config.maxResponseSize orelse h2t.maxResponseBodySize,
+            ) catch {
+                sids[i] = null;
+                results[i] = .{ .err = Error.ProtocolViolation };
+                continue;
+            };
+            if (r.body) |b| {
+                if (b.len > 0) {
+                    var sent: usize = 0;
+                    _ = pc.client.sendRequestBody(sid, b, &sent) catch {};
+                }
+            }
+            sids[i] = sid;
+        }
+
+        for (requests, 0..) |_, i| {
+            const sid = sids[i] orelse continue;
+            const h2Resp = pc.client.awaitResponse(sid) catch |e| {
+                results[i] = .{ .err = switch (e) {
+                    error.OutOfMemory => Error.OutOfMemory,
+                    error.ResponseTooLarge => Error.ResponseTooLarge,
+                    else => Error.ProtocolViolation,
+                } };
+                continue;
+            };
+            results[i] = .{ .ok = .{
+                .allocator = self.allocator,
+                .status = h2Resp.status,
+                .version = .http2,
+                .headers = h2Resp.headers,
+                .body = h2Resp.body,
+            } };
+        }
+        return true;
+    }
+
     /// Streams a download to disk with progress reporting, resume, and verification.
     pub fn download(self: *Client, url: []const u8, opts: DownloadOptions) DownloadError!DownloadResult {
         var dl = DownloadCore.Downloader.init(self.allocator, self);
@@ -2371,6 +2690,62 @@ test "client pools h2c sessions across sequential requests" {
     try std.testing.expectEqual(@as(u64, 1), st.misses);
     try std.testing.expectEqual(@as(u64, 1), st.hits);
     try std.testing.expectEqual(@as(u64, 2), st.released);
+    try std.testing.expectEqual(@as(usize, 1), client.pool.parkedCount());
+}
+
+test "client multiplexes concurrent HTTP/2 requests in batch over one connection" {
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    const h2t = @import("../protocols/http2/transport.zig");
+    var listener = try tcp.Listener.bind(ctx.io, 0);
+    defer listener.close(ctx.io);
+    const port = listener.localPort();
+
+    const H = struct {
+        fn handle(_: ?*anyopaque, _: []const u8, path: []const u8, _: []const h2t.Header, _: []const u8) anyerror!h2t.HandlerResponse {
+            if (std.mem.eql(u8, path, "/1")) return .{ .status = 200, .body = "one" };
+            if (std.mem.eql(u8, path, "/2")) return .{ .status = 200, .body = "two" };
+            if (std.mem.eql(u8, path, "/3")) return .{ .status = 200, .body = "three" };
+            return .{ .status = 404, .body = "nope" };
+        }
+    };
+    const Acceptor = struct {
+        fn run(lst: *tcp.Listener, io2: std.Io) void {
+            var conn = lst.accept(io2) catch return;
+            defer conn.close();
+            h2t.serveConnection(std.heap.page_allocator, &conn, H.handle, null) catch {};
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Acceptor.run, .{ &listener, ctx.io });
+    defer th.join();
+
+    var client = Client.init(a, ctx.io, .{});
+    defer client.deinit();
+
+    var u1Buf: [64]u8 = undefined;
+    var u2Buf: [64]u8 = undefined;
+    var u3Buf: [64]u8 = undefined;
+    const url1 = try std.fmt.bufPrint(&u1Buf, "http://127.0.0.1:{d}/1", .{port});
+    const url2 = try std.fmt.bufPrint(&u2Buf, "http://127.0.0.1:{d}/2", .{port});
+    const url3 = try std.fmt.bufPrint(&u3Buf, "http://127.0.0.1:{d}/3", .{port});
+
+    const reqs = [_]Client.BatchRequest{
+        .{ .url = url1 },
+        .{ .url = url2 },
+        .{ .url = url3 },
+    };
+    const results = try client.batch(&reqs, .{ .httpVersion = .http2 });
+    defer {
+        for (results) |*r| r.deinit();
+        a.free(results);
+    }
+
+    try std.testing.expectEqual(@as(usize, 3), results.len);
+    try std.testing.expectEqualStrings("one", results[0].ok.body);
+    try std.testing.expectEqualStrings("two", results[1].ok.body);
+    try std.testing.expectEqualStrings("three", results[2].ok.body);
     try std.testing.expectEqual(@as(usize, 1), client.pool.parkedCount());
 }
 

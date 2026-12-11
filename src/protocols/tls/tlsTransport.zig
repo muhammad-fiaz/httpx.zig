@@ -163,6 +163,7 @@ pub const Connection = struct {
         );
 
         var entropy: [tls.Client.Options.entropy_len]u8 = undefined;
+        defer std.crypto.secureZero(u8, &entropy);
         io.random(&entropy);
 
         // SNI handling: virtual-hosted HTTPS servers abort the handshake
@@ -276,7 +277,7 @@ pub const Connection = struct {
 };
 
 /// True for IPv4/IPv6 literals (no SNI per RFC 6066 Section 3).
-fn isIpLiteral(host: []const u8) bool {
+pub fn isIpLiteral(host: []const u8) bool {
     // Strip brackets for "[::1]" style literals.
     var h = host;
     if (h.len >= 2 and h[0] == '[' and h[h.len - 1] == ']') h = h[1 .. h.len - 1];

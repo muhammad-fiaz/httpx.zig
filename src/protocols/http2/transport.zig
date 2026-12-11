@@ -454,11 +454,11 @@ pub const Client = struct {
         maxBytes: usize,
     ) !u31 {
         const a = self.allocator;
-        const sid = try self.session.nextClientStreamId();
         const isConnect = std.mem.eql(u8, method, "CONNECT");
         if (isConnect and bodySource.contentLength != null and bodySource.contentLength.? != 0) {
             return error.ProtocolViolation;
         }
+        const sid = try self.session.nextClientStreamId();
 
         const rstate = try a.create(RequestState);
         rstate.* = .{
@@ -476,15 +476,28 @@ pub const Client = struct {
             clValue = clBuf[0..std.fmt.printInt(&clBuf, n, 10, .lower, .{})];
         }
 
+        var protocolValue: ?[]const u8 = null;
+        for (extra) |h| {
+            if (std.mem.eql(u8, h.name, ":protocol")) {
+                protocolValue = h.value;
+                break;
+            }
+        }
+
         var fields = std.ArrayList(hpack.HeaderField).empty;
         defer fields.deinit(a);
         try fields.append(a, .{ .name = ":method", .value = method });
-        if (!isConnect) {
+        if (protocolValue) |pv| {
+            try fields.append(a, .{ .name = ":protocol", .value = pv });
+            try fields.append(a, .{ .name = ":scheme", .value = scheme });
+            try fields.append(a, .{ .name = ":path", .value = path });
+        } else if (!isConnect) {
             try fields.append(a, .{ .name = ":path", .value = path });
             try fields.append(a, .{ .name = ":scheme", .value = scheme });
         }
         try fields.append(a, .{ .name = ":authority", .value = authority });
         for (extra) |h| {
+            if (std.mem.eql(u8, h.name, ":protocol")) continue;
             if (std.ascii.eqlIgnoreCase(h.name, "content-length")) {
                 const declared = parseContentLength(h.value) catch return error.ProtocolViolation;
                 if (bodySource.contentLength) |actual| {
@@ -520,7 +533,7 @@ pub const Client = struct {
             };
             if (n > 0) {
                 if (bs.contentLength) |expected| {
-                    if (totalSent + n > expected) return Error.ProtocolViolation;
+                    if (n > expected - totalSent) return Error.ProtocolViolation;
                 }
                 var chunkSent: usize = 0;
                 while (chunkSent < n) {
