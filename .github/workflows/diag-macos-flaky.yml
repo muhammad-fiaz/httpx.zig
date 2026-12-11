@@ -2,6 +2,7 @@ name: diag-macos-flaky
 
 on:
   workflow_dispatch:
+  pull_request:
 
 jobs:
   repro:
