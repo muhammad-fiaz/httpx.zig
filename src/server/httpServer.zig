@@ -1628,6 +1628,7 @@ pub const Server = struct {
         defer arena.deinit();
         server.serveConnection(socket, arena.allocator()) catch |err| {
             server.metricsRegistry.recordError();
+            std.debug.print("DIAG serveConnection error={s}\n", .{@errorName(err)});
             return err;
         };
     }
@@ -2316,8 +2317,14 @@ pub const Server = struct {
                 if (hasBare) break;
                 if (std.mem.indexOf(u8, headBuf[0..filled], "\n\n") != null) break;
             }
-            const n = conn.read(headBuf[filled..]) catch return false;
-            if (n == 0) return false; // peer closed
+            const n = conn.read(headBuf[filled..]) catch |err| {
+                std.debug.print("DIAG server read error={s} filled={d}\n", .{ @errorName(err), filled });
+                return false;
+            };
+            if (n == 0) {
+                std.debug.print("DIAG server read EOF filled={d}\n", .{filled});
+                return false;
+            } // peer closed
             filled += n;
             if (!headerDeadlineStarted) {
                 headerDeadlineStarted = true;
@@ -2508,8 +2515,10 @@ pub const Server = struct {
             .trustForwarded = self.trustForwardedFor(conn.peerAddress()),
             .trustedProxies = self.cfg.trustedProxies,
         };
+        std.debug.print("DIAG server dispatch path={s}\n", .{cleanPath});
         self.notifyRequest(&ctx);
         const res: Response = self.router.dispatch(&ctx);
+        std.debug.print("DIAG server dispatched status={d}\n", .{res.status});
 
         // Explicit connection takeover: the handler owns the wire from here.
         // No HTTP response is serialized, no keep-alive state is kept, and the
@@ -2532,10 +2541,12 @@ pub const Server = struct {
         // (`Connection: close`). That is a valid server-side decision, so it
         // participates in the reuse decision alongside the client's request.
         const closeAfterResponse = clientClose or responseWantsClose(res);
-        const bytesOut = writeResponse(conn, arena, reqHead.minorVersion, try self.withLiveReload(arena, res, isHead), isHead, if (closeAfterResponse) "close" else "keep-alive", ctx.header("Accept-Encoding"), self.cfg.compression, self.cfg.maxCompressionInput) catch {
+        const bytesOut = writeResponse(conn, arena, reqHead.minorVersion, try self.withLiveReload(arena, res, isHead), isHead, if (closeAfterResponse) "close" else "keep-alive", ctx.header("Accept-Encoding"), self.cfg.compression, self.cfg.maxCompressionInput) catch |err| {
             self.metricsRegistry.recordError();
+            std.debug.print("DIAG server writeResponse error={s}\n", .{@errorName(err)});
             return false;
         };
+        std.debug.print("DIAG server writeResponse bytesOut={d}\n", .{bytesOut});
         const durNs: u64 = @intCast(@max(0, (clock.monotonicMillis(self.io) -| t0) * 1_000_000));
         self.metricsRegistry.recordResponseFull(res.status, durNs, bytesOut);
         self.emitAccess(reqHead.method, reqHead.path, res.status, body.len, bytesOut, t0);

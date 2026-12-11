@@ -1,0 +1,21 @@
+name: diag-macos-flaky
+
+on:
+  workflow_dispatch:
+
+jobs:
+  repro:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+      - name: Repeat targeted test
+        shell: bash
+        run: |
+          for i in $(seq 1 30); do
+            echo "=== run $i ==="
+            zig build test -Dtest-filter="connection close response is not pooled" --summary all || exit 1
+          done
