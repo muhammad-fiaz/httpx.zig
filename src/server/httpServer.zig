@@ -1690,6 +1690,7 @@ pub const Server = struct {
         // Check for TLS Handshake record (ContentType = 0x16, TLS legacy version 0x03, 0x01..0x03)
         if (protocol == .tls) {
             var tlsConn = self.tlsServer.?.acceptBuffered(conn, peekBuf[0..nPeek]) catch |err| {
+                std.debug.print("DIAG tls acceptBuffered error={s}\n", .{@errorName(err)});
                 var msgBuf: [64]u8 = undefined;
                 const msg = std.fmt.bufPrint(&msgBuf, "TLS handshake failed: {s}", .{@errorName(err)}) catch "TLS handshake failed";
                 self.emit(.{ .kind = .tlsHandshakeFailed, .level = .warn, .message = msg });
@@ -3827,7 +3828,10 @@ test "malformed TLS handshake emits tlsHandshakeFailed event" {
 
     // Send a TLS 1.3 ClientHello record header (0x16, 0x03, 0x01) followed by corrupt payload
     const badTls = [_]u8{ 0x16, 0x03, 0x01, 0x00, 0x05, 0xde, 0xad, 0xbe, 0xef, 0x00 };
-    try client.writeAll(&badTls);
+    client.writeAll(&badTls) catch |err| {
+        std.debug.print("DIAG client writeAll error={s}\n", .{@errorName(err)});
+        return err;
+    };
 
     // Wait for the worker to process the malformed record. A fixed short sleep
     // makes this event assertion race under load and on slower CI machines.
@@ -3841,6 +3845,7 @@ test "malformed TLS handshake emits tlsHandshakeFailed event" {
     }
 
     srv.requestShutdown();
+    if (!seen) std.debug.print("DIAG tlsHandshakeFailed event not seen\n", .{});
     try std.testing.expect(seen);
 }
 
