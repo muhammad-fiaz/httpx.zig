@@ -621,6 +621,7 @@ pub const Session = struct {
                 st.headerBlock.?.appendSlice(self.allocator, finalFrag) catch return Error.OutOfMemory;
             }
             owned = st.headerBlock.?.toOwnedSlice(self.allocator) catch return Error.OutOfMemory;
+            st.headerBlock = null;
             block = owned.?;
         }
 
