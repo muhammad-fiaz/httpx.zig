@@ -1930,7 +1930,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
             }
 
             const isHead = method == .HEAD;
-            if (isHead or respHead.statusCode < 200 or respHead.statusCode == 101 or respHead.statusCode == 204 or respHead.statusCode == 304 or
+            if (isHead or respHead.statusCode < 200 or respHead.statusCode == 101 or respHead.statusCode == 204 or respHead.statusCode == 205 or respHead.statusCode == 304 or
                 (framing.framing == .contentLength and framing.length == 0))
             {
                 if (req.pool) |p| {
@@ -2418,6 +2418,7 @@ fn readFullResponseWithOptions(
         .isResponse = true,
         .status = respHead.statusCode,
         .requestMethod = if (isHead) "HEAD" else "",
+        .isHttp10 = respHead.minorVersion == 0,
     }) catch return Error.MalformedResponse;
 
     const headers = a.alloc(Header, blk.count) catch return Error.OutOfMemory;
@@ -2439,12 +2440,13 @@ fn readFullResponseWithOptions(
         headerCount += 1;
     }
 
-    if (isHead or respHead.statusCode < 200 or respHead.statusCode == 101 or respHead.statusCode == 204 or respHead.statusCode == 304 or
+    if (isHead or respHead.statusCode < 200 or respHead.statusCode == 101 or respHead.statusCode == 204 or respHead.statusCode == 205 or respHead.statusCode == 304 or
         (framing.framing == .contentLength and framing.length == 0))
     {
         return .{ .resp = .{
             .allocator = a,
             .status = respHead.statusCode,
+            .version = if (respHead.minorVersion == 0) .http10 else .http11,
             .headers = headers,
             .body = try a.alloc(u8, 0),
         }, .reusable = respHead.statusCode != 101 and acc.items.len == headEnd };
@@ -2710,6 +2712,39 @@ test "client returns switching-protocols response without reading tunnel data" {
     try std.testing.expectEqual(@as(usize, 0), full.resp.body.len);
     try std.testing.expect(!full.reusable);
     try std.testing.expectEqual(@as(usize, 1), conn.reads);
+}
+
+test "client treats 205 Reset Content as bodyless and preserves HTTP/1.0 version" {
+    const MockConn = struct {
+        wire: []const u8,
+
+        fn read(self: *@This(), dest: []u8) !usize {
+            const n = @min(dest.len, self.wire.len);
+            @memcpy(dest[0..n], self.wire[0..n]);
+            self.wire = self.wire[n..];
+            return n;
+        }
+    };
+    const a = std.testing.allocator;
+    {
+        var conn = MockConn{ .wire = "HTTP/1.1 205 Reset Content\r\nServer: test\r\n\r\n" };
+        var full = try readFullResponse(a, &conn, false);
+        defer full.resp.deinit();
+        try std.testing.expectEqual(@as(u16, 205), full.resp.status);
+        try std.testing.expectEqual(@as(usize, 0), full.resp.body.len);
+        try std.testing.expect(full.reusable);
+    }
+    {
+        var conn = MockConn{ .wire = "HTTP/1.0 204 No Content\r\nServer: test\r\n\r\n" };
+        var full = try readFullResponse(a, &conn, false);
+        defer full.resp.deinit();
+        try std.testing.expectEqual(@as(u16, 204), full.resp.status);
+        try std.testing.expectEqual(HttpVersion.http10, full.resp.version);
+    }
+    {
+        var conn = MockConn{ .wire = "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n" };
+        try std.testing.expectError(Error.MalformedResponse, readFullResponse(a, &conn, false));
+    }
 }
 
 fn isRedirect(status: u16) bool {
