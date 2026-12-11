@@ -5,6 +5,7 @@ fn homeHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
     return ctx.render("index.html", .{
         .title = "HTTPX Native Templates",
         .message = "Hello from high-performance native Zig templates!",
+        .zigVersion = std.fmt.comptimePrint("{f}", .{@import("builtin").zig_version}),
     });
 }
 

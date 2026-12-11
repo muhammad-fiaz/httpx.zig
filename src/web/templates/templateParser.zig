@@ -11,188 +11,10 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const errMod = @import("templateError.zig");
-const ts = @import("treesitter");
 pub const TemplateError = errMod.TemplateError;
 pub const SourceError = errMod.SourceError;
 pub const lineColFromOffset = errMod.lineColFromOffset;
 
-pub const TemplateTree = ts.Tree;
-
-const tmplSymEnd: u16 = 0;
-const tmplSymText: u16 = 1;
-const tmplSymExpression: u16 = 2;
-const tmplSymDirective: u16 = 3;
-const tmplSymComment: u16 = 4;
-const tmplSymProgram: u16 = 5;
-const tmplSymItems: u16 = 6;
-const tmplSymItem: u16 = 7;
-const tmplSymError: u16 = 8;
-
-fn matchTemplateExpression(source: []const u8, start: usize) ?usize {
-    if (start + 2 > source.len) return null;
-    if (source[start] != '{' or source[start + 1] != '{') return null;
-    const close = std.mem.indexOfPos(u8, source, start + 2, "}}") orelse return null;
-    return close + 2 - start;
-}
-
-fn matchTemplateDirective(source: []const u8, start: usize) ?usize {
-    if (start + 2 > source.len) return null;
-    if (source[start] != '{' or source[start + 1] != '%') return null;
-    const close = std.mem.indexOfPos(u8, source, start + 2, "%}") orelse return null;
-    return close + 2 - start;
-}
-
-fn matchTemplateComment(source: []const u8, start: usize) ?usize {
-    if (start + 2 > source.len) return null;
-    if (source[start] != '{' or source[start + 1] != '#') return null;
-    const close = std.mem.indexOfPos(u8, source, start + 2, "#}") orelse return null;
-    return close + 2 - start;
-}
-
-fn matchTemplateText(source: []const u8, start: usize) ?usize {
-    if (start >= source.len) return null;
-    if (source[start] == '{' and start + 1 < source.len) {
-        const n = source[start + 1];
-        if (n == '{' or n == '%' or n == '#') return null;
-    }
-    var i = start;
-    while (i < source.len) {
-        if (source[i] == '{' and i + 1 < source.len) {
-            const n = source[i + 1];
-            if (n == '{' or n == '%' or n == '#') break;
-        }
-        i += 1;
-    }
-    if (i == start) return null;
-    return i - start;
-}
-
-const tmplSymbolTable: []const ts.language_mod.symbols.SymbolInfo = &.{
-    .{ .id = tmplSymEnd, .name = "end", .kind = .end, .metadata = .{ .visible = false, .named = false } },
-    .{ .id = tmplSymText, .name = "text", .kind = .terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = tmplSymExpression, .name = "expression", .kind = .terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = tmplSymDirective, .name = "directive", .kind = .terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = tmplSymComment, .name = "comment", .kind = .terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = tmplSymProgram, .name = "program", .kind = .non_terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = tmplSymItems, .name = "items", .kind = .non_terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = tmplSymItem, .name = "item", .kind = .non_terminal, .metadata = .{ .visible = true, .named = true } },
-    .{ .id = tmplSymError, .name = "ERROR", .kind = .non_terminal, .metadata = .{ .visible = true, .named = true } },
-};
-
-const tmplTokenMatchers: []const ts.language_mod.TokenMatcher = &.{
-    .{ .symbol = tmplSymExpression, .match = matchTemplateExpression },
-    .{ .symbol = tmplSymDirective, .match = matchTemplateDirective },
-    .{ .symbol = tmplSymComment, .match = matchTemplateComment },
-    .{ .symbol = tmplSymText, .match = matchTemplateText },
-};
-
-const tmplS0Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = tmplSymText, .action = .{ .shift = 5 } },
-    .{ .symbol = tmplSymExpression, .action = .{ .shift = 6 } },
-    .{ .symbol = tmplSymDirective, .action = .{ .shift = 7 } },
-    .{ .symbol = tmplSymComment, .action = .{ .shift = 8 } },
-    .{ .symbol = tmplSymEnd, .action = .{ .reduce = .{ .symbol = tmplSymProgram, .child_count = 0, .production_id = 0 } } },
-};
-const tmplS0Gotos: []const ts.language_mod.tables.GotoEntry = &.{
-    .{ .symbol = tmplSymProgram, .state = 1 },
-    .{ .symbol = tmplSymItems, .state = 2 },
-    .{ .symbol = tmplSymItem, .state = 3 },
-};
-const tmplS1Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = tmplSymEnd, .action = .accept },
-};
-const tmplS2Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = tmplSymText, .action = .{ .shift = 5 } },
-    .{ .symbol = tmplSymExpression, .action = .{ .shift = 6 } },
-    .{ .symbol = tmplSymDirective, .action = .{ .shift = 7 } },
-    .{ .symbol = tmplSymComment, .action = .{ .shift = 8 } },
-    .{ .symbol = tmplSymEnd, .action = .{ .reduce = .{ .symbol = tmplSymProgram, .child_count = 1, .production_id = 1 } } },
-};
-const tmplS2Gotos: []const ts.language_mod.tables.GotoEntry = &.{
-    .{ .symbol = tmplSymItem, .state = 4 },
-};
-const tmplS3Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = tmplSymText, .action = .{ .reduce = .{ .symbol = tmplSymItems, .child_count = 1, .production_id = 2 } } },
-    .{ .symbol = tmplSymExpression, .action = .{ .reduce = .{ .symbol = tmplSymItems, .child_count = 1, .production_id = 2 } } },
-    .{ .symbol = tmplSymDirective, .action = .{ .reduce = .{ .symbol = tmplSymItems, .child_count = 1, .production_id = 2 } } },
-    .{ .symbol = tmplSymComment, .action = .{ .reduce = .{ .symbol = tmplSymItems, .child_count = 1, .production_id = 2 } } },
-    .{ .symbol = tmplSymEnd, .action = .{ .reduce = .{ .symbol = tmplSymItems, .child_count = 1, .production_id = 2 } } },
-};
-const tmplS4Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = tmplSymText, .action = .{ .reduce = .{ .symbol = tmplSymItems, .child_count = 2, .production_id = 3 } } },
-    .{ .symbol = tmplSymExpression, .action = .{ .reduce = .{ .symbol = tmplSymItems, .child_count = 2, .production_id = 3 } } },
-    .{ .symbol = tmplSymDirective, .action = .{ .reduce = .{ .symbol = tmplSymItems, .child_count = 2, .production_id = 3 } } },
-    .{ .symbol = tmplSymComment, .action = .{ .reduce = .{ .symbol = tmplSymItems, .child_count = 2, .production_id = 3 } } },
-    .{ .symbol = tmplSymEnd, .action = .{ .reduce = .{ .symbol = tmplSymItems, .child_count = 2, .production_id = 3 } } },
-};
-const tmplS5Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = tmplSymText, .action = .{ .reduce = .{ .symbol = tmplSymItem, .child_count = 1, .production_id = 4 } } },
-    .{ .symbol = tmplSymExpression, .action = .{ .reduce = .{ .symbol = tmplSymItem, .child_count = 1, .production_id = 4 } } },
-    .{ .symbol = tmplSymDirective, .action = .{ .reduce = .{ .symbol = tmplSymItem, .child_count = 1, .production_id = 4 } } },
-    .{ .symbol = tmplSymComment, .action = .{ .reduce = .{ .symbol = tmplSymItem, .child_count = 1, .production_id = 4 } } },
-    .{ .symbol = tmplSymEnd, .action = .{ .reduce = .{ .symbol = tmplSymItem, .child_count = 1, .production_id = 4 } } },
-};
-const tmplS6Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = tmplSymText, .action = .{ .reduce = .{ .symbol = tmplSymItem, .child_count = 1, .production_id = 5 } } },
-    .{ .symbol = tmplSymExpression, .action = .{ .reduce = .{ .symbol = tmplSymItem, .child_count = 1, .production_id = 5 } } },
-    .{ .symbol = tmplSymDirective, .action = .{ .reduce = .{ .symbol = tmplSymItem, .child_count = 1, .production_id = 5 } } },
-    .{ .symbol = tmplSymComment, .action = .{ .reduce = .{ .symbol = tmplSymItem, .child_count = 1, .production_id = 5 } } },
-    .{ .symbol = tmplSymEnd, .action = .{ .reduce = .{ .symbol = tmplSymItem, .child_count = 1, .production_id = 5 } } },
-};
-const tmplS7Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = tmplSymText, .action = .{ .reduce = .{ .symbol = tmplSymItem, .child_count = 1, .production_id = 6 } } },
-    .{ .symbol = tmplSymExpression, .action = .{ .reduce = .{ .symbol = tmplSymItem, .child_count = 1, .production_id = 6 } } },
-    .{ .symbol = tmplSymDirective, .action = .{ .reduce = .{ .symbol = tmplSymItem, .child_count = 1, .production_id = 6 } } },
-    .{ .symbol = tmplSymComment, .action = .{ .reduce = .{ .symbol = tmplSymItem, .child_count = 1, .production_id = 6 } } },
-    .{ .symbol = tmplSymEnd, .action = .{ .reduce = .{ .symbol = tmplSymItem, .child_count = 1, .production_id = 6 } } },
-};
-const tmplS8Actions: []const ts.language_mod.tables.ActionEntry = &.{
-    .{ .symbol = tmplSymText, .action = .{ .reduce = .{ .symbol = tmplSymItem, .child_count = 1, .production_id = 7 } } },
-    .{ .symbol = tmplSymExpression, .action = .{ .reduce = .{ .symbol = tmplSymItem, .child_count = 1, .production_id = 7 } } },
-    .{ .symbol = tmplSymDirective, .action = .{ .reduce = .{ .symbol = tmplSymItem, .child_count = 1, .production_id = 7 } } },
-    .{ .symbol = tmplSymComment, .action = .{ .reduce = .{ .symbol = tmplSymItem, .child_count = 1, .production_id = 7 } } },
-    .{ .symbol = tmplSymEnd, .action = .{ .reduce = .{ .symbol = tmplSymItem, .child_count = 1, .production_id = 7 } } },
-};
-
-const tmplParseStates: []const ts.language_mod.tables.ParseState = &.{
-    .{ .actions = tmplS0Actions, .gotos = tmplS0Gotos },
-    .{ .actions = tmplS1Actions },
-    .{ .actions = tmplS2Actions, .gotos = tmplS2Gotos },
-    .{ .actions = tmplS3Actions },
-    .{ .actions = tmplS4Actions },
-    .{ .actions = tmplS5Actions },
-    .{ .actions = tmplS6Actions },
-    .{ .actions = tmplS7Actions },
-    .{ .actions = tmplS8Actions },
-};
-
-pub const templateLanguage: ts.Language = .{
-    .metadata = .{
-        .name = "template",
-        .abi_version = ts.language_mod.metadata.current_abi_version,
-        .version = "0.0.1",
-        .symbol_count = 9,
-        .state_count = 9,
-        .field_count = 0,
-    },
-    .symbols = tmplSymbolTable,
-    .token_matchers = tmplTokenMatchers,
-    .extra_symbols = &.{},
-    .table = .{
-        .states = tmplParseStates,
-        .start_state = 0,
-        .end_symbol = tmplSymEnd,
-        .error_symbol = tmplSymError,
-    },
-    .fields = .{},
-};
-
-fn parseTemplateTree(allocator: Allocator, src: []const u8) !TemplateTree {
-    var parser = ts.Parser.init(allocator);
-    defer parser.deinit();
-    parser.setLanguage(templateLanguage) catch return error.InvalidTemplate;
-    return parser.parseString(src) catch return error.InvalidTemplate;
-}
 
 const TsTokenKind = enum { text, expression, directive, comment };
 
@@ -202,49 +24,85 @@ const TsToken = struct {
     end: usize,
 };
 
-fn collectTemplateTokens(tree: *const TemplateTree, allocator: Allocator) ![]TsToken {
-    var out = std.ArrayList(TsToken).empty;
+const TemplateScanResult = struct {
+    tokens: []TsToken,
+    hasError: bool,
+    errorOffset: usize = 0,
+};
+
+fn findTagClose(source: []const u8, start: usize, closeTwo: [2]u8) ?usize {
+    var i = start;
+    var quote: u8 = 0;
+    while (i < source.len) : (i += 1) {
+        const ch = source[i];
+        if (quote != 0) {
+            if (ch == '\\' and i + 1 < source.len) {
+                i += 1;
+            } else if (ch == quote) {
+                quote = 0;
+            }
+            continue;
+        }
+        if (ch == '"' or ch == '\'') {
+            quote = ch;
+            continue;
+        }
+        if (ch == closeTwo[0] and i + 1 < source.len and source[i + 1] == closeTwo[1]) {
+            return i + 2;
+        }
+    }
+    return null;
+}
+
+fn scanTemplateTokens(allocator: Allocator, source: []const u8) !TemplateScanResult {
+    var out: std.ArrayList(TsToken) = .empty;
     errdefer out.deinit(allocator);
-    var stack = std.ArrayList(ts.Node).empty;
-    defer stack.deinit(allocator);
-    try stack.append(allocator, tree.rootNode());
-    var ordered = std.ArrayList(ts.Node).empty;
-    defer ordered.deinit(allocator);
-    while (stack.pop()) |cur| {
-        const t = cur.nodeType();
-        if (std.mem.eql(u8, t, "text")) {
-            try ordered.append(allocator, cur);
-            continue;
+
+    var i: usize = 0;
+    while (i < source.len) {
+        if (source[i] == '{' and i + 1 < source.len) {
+            const next = source[i + 1];
+            if (next == '{') {
+                const endIdx = findTagClose(source, i + 2, .{ '}', '}' }) orelse {
+                    return .{ .tokens = try out.toOwnedSlice(allocator), .hasError = true, .errorOffset = i };
+                };
+                try out.append(allocator, .{ .kind = .expression, .start = i, .end = endIdx });
+                i = endIdx;
+                continue;
+            }
+            if (next == '%') {
+                const endIdx = findTagClose(source, i + 2, .{ '%', '}' }) orelse {
+                    return .{ .tokens = try out.toOwnedSlice(allocator), .hasError = true, .errorOffset = i };
+                };
+                try out.append(allocator, .{ .kind = .directive, .start = i, .end = endIdx });
+                i = endIdx;
+                continue;
+            }
+            if (next == '#') {
+                const closeIdx = std.mem.indexOfPos(u8, source, i + 2, "#}") orelse {
+                    return .{ .tokens = try out.toOwnedSlice(allocator), .hasError = true, .errorOffset = i };
+                };
+                const endIdx = closeIdx + 2;
+                try out.append(allocator, .{ .kind = .comment, .start = i, .end = endIdx });
+                i = endIdx;
+                continue;
+            }
         }
-        if (std.mem.eql(u8, t, "expression")) {
-            try ordered.append(allocator, cur);
-            continue;
+
+        const start = i;
+        i += 1;
+        while (i < source.len) {
+            if (source[i] == '{' and i + 1 < source.len and
+                (source[i + 1] == '{' or source[i + 1] == '%' or source[i + 1] == '#'))
+            {
+                break;
+            }
+            i += 1;
         }
-        if (std.mem.eql(u8, t, "directive")) {
-            try ordered.append(allocator, cur);
-            continue;
-        }
-        if (std.mem.eql(u8, t, "comment")) {
-            try ordered.append(allocator, cur);
-            continue;
-        }
-        var i: u32 = cur.childCount();
-        while (i > 0) {
-            i -= 1;
-            if (cur.child(i)) |c| try stack.append(allocator, c);
-        }
+        try out.append(allocator, .{ .kind = .text, .start = start, .end = i });
     }
-    std.mem.sort(ts.Node, ordered.items, {}, struct {
-        fn less(_: void, a: ts.Node, b: ts.Node) bool {
-            return a.startByte() < b.startByte();
-        }
-    }.less);
-    for (ordered.items) |n| {
-        const t = n.nodeType();
-        const kind: TsTokenKind = if (std.mem.eql(u8, t, "text")) .text else if (std.mem.eql(u8, t, "expression")) .expression else if (std.mem.eql(u8, t, "directive")) .directive else .comment;
-        try out.append(allocator, .{ .kind = kind, .start = n.startByte(), .end = n.endByte() });
-    }
-    return out.toOwnedSlice(allocator);
+
+    return .{ .tokens = try out.toOwnedSlice(allocator), .hasError = false };
 }
 
 pub const ElifBranch = struct {
@@ -899,32 +757,14 @@ pub const Parser = struct {
         var macrosList = std.ArrayList(MacroDef).empty;
         var extendsPath: ?[]const u8 = null;
 
-        var tsTree = parseTemplateTree(self.allocator, self.source) catch null;
-        if (tsTree) |*t| {
-            defer {
-                var mut: TemplateTree = t.*;
-                mut.deinit();
-            }
-            if (!t.hasError()) {
-                const tokens = collectTemplateTokens(t, self.allocator) catch null;
-                if (tokens) |toks| {
-                    defer self.allocator.free(toks);
-                    var cursor: usize = 0;
-                    var stripLeading = false;
-                    try self.parseTokenNodes(a, toks, &cursor, &nodesList, &blocksList, &includesList, &macrosList, &extendsPath, null, false, &stripLeading);
-                    return .{
-                        .nodes = try nodesList.toOwnedSlice(a),
-                        .extendsPath = extendsPath,
-                        .blocks = try blocksList.toOwnedSlice(a),
-                        .includes = try includesList.toOwnedSlice(a),
-                        .macros = try macrosList.toOwnedSlice(a),
-                        .arena = arena,
-                    };
-                }
-            }
+        const scan = try scanTemplateTokens(self.allocator, self.source);
+        defer self.allocator.free(scan.tokens);
+        if (scan.hasError) {
+            return self.fail(.syntaxError, scan.errorOffset, "Unclosed template delimiter");
         }
-
-        try self.parseNodes(a, &nodesList, &blocksList, &includesList, &extendsPath, null);
+        var cursor: usize = 0;
+        var stripLeading = false;
+        try self.parseTokenNodes(a, scan.tokens, &cursor, &nodesList, &blocksList, &includesList, &macrosList, &extendsPath, null, false, &stripLeading);
 
         return .{
             .nodes = try nodesList.toOwnedSlice(a),
@@ -1793,33 +1633,26 @@ test "Parser reports syntax errors with line/column" {
 test "template grammar tokenizes text, expression, directive, comment" {
     const testing = std.testing;
     const alloc = testing.allocator;
-    var tree = try parseTemplateTree(alloc, "Hello {{ name }}! {% if ok %}yes{% endif %}{# note #}");
-    defer tree.deinit();
-    try testing.expect(!tree.hasError());
-    try testing.expectEqualStrings("program", tree.rootNode().nodeType());
+    const src = "Hello {{ name }}! {% if ok %}yes{% endif %}{# note #}";
+    const scan = try scanTemplateTokens(alloc, src);
+    defer alloc.free(scan.tokens);
+    try testing.expect(!scan.hasError);
     var foundText = false;
     var foundExpr = false;
     var foundDir = false;
     var foundComment = false;
-    var stack = std.ArrayList(ts.Node).empty;
-    defer stack.deinit(alloc);
-    try stack.append(alloc, tree.rootNode());
-    while (stack.pop()) |cur| {
-        const t = cur.nodeType();
-        if (std.mem.eql(u8, t, "text")) foundText = true;
-        if (std.mem.eql(u8, t, "expression")) {
-            foundExpr = true;
-            try testing.expectEqualStrings("{{ name }}", cur.text());
-        }
-        if (std.mem.eql(u8, t, "directive")) foundDir = true;
-        if (std.mem.eql(u8, t, "comment")) {
-            foundComment = true;
-            try testing.expectEqualStrings("{# note #}", cur.text());
-        }
-        var i: u32 = cur.childCount();
-        while (i > 0) {
-            i -= 1;
-            if (cur.child(i)) |c| try stack.append(alloc, c);
+    for (scan.tokens) |tok| {
+        switch (tok.kind) {
+            .text => foundText = true,
+            .expression => {
+                foundExpr = true;
+                try testing.expectEqualStrings("{{ name }}", src[tok.start..tok.end]);
+            },
+            .directive => foundDir = true,
+            .comment => {
+                foundComment = true;
+                try testing.expectEqualStrings("{# note #}", src[tok.start..tok.end]);
+            },
         }
     }
     try testing.expect(foundText and foundExpr and foundDir and foundComment);
@@ -1828,17 +1661,18 @@ test "template grammar tokenizes text, expression, directive, comment" {
 test "template grammar flags unclosed delimiters" {
     const testing = std.testing;
     const alloc = testing.allocator;
-    var tree = try parseTemplateTree(alloc, "Hello {{ name!");
-    defer tree.deinit();
-    try testing.expect(tree.hasError());
+    const scan = try scanTemplateTokens(alloc, "Hello {{ name!");
+    defer alloc.free(scan.tokens);
+    try testing.expect(scan.hasError);
 }
 
 test "template grammar parses empty template" {
     const testing = std.testing;
     const alloc = testing.allocator;
-    var tree = try parseTemplateTree(alloc, "");
-    defer tree.deinit();
-    try testing.expect(!tree.hasError());
+    const scan = try scanTemplateTokens(alloc, "");
+    defer alloc.free(scan.tokens);
+    try testing.expect(!scan.hasError);
+    try testing.expectEqual(@as(usize, 0), scan.tokens.len);
 }
 
 test "Parser tree-driven path preserves syntax positions" {
@@ -1846,9 +1680,9 @@ test "Parser tree-driven path preserves syntax positions" {
     const alloc = testing.allocator;
 
     const src = "A{{ x }}B{# c #}C{% if y %}D{% endif %}E";
-    var tree = try parseTemplateTree(alloc, src);
-    defer tree.deinit();
-    try testing.expect(!tree.hasError());
+    const scan = try scanTemplateTokens(alloc, src);
+    defer alloc.free(scan.tokens);
+    try testing.expect(!scan.hasError);
 
     var parser = Parser.init(alloc, "pos.html", src);
     var ast = try parser.parse();

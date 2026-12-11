@@ -17,7 +17,12 @@ const DownloadObserver = struct {
         };
         const reset = "\x1b[0m";
 
-        std.debug.print("[Observer Task {d}] State: {s}{s}{s} | Progress: {d:.1}% ({d} bytes) | Speed: {d:.2} KB/s | ETA: {?d}s\n", .{
+        var etaBuf: [24]u8 = undefined;
+        const etaStr = if (info.etaSeconds) |s|
+            std.fmt.bufPrint(&etaBuf, "{d}s", .{s}) catch "unknown"
+        else
+            "unknown";
+        std.debug.print("[Observer Task {d}] State: {s}{s}{s} | Progress: {d:.1}% ({d} bytes) | Speed: {d:.2} KB/s | ETA: {s}\n", .{
             self.taskId,
             stateColor,
             @tagName(info.state),
@@ -25,7 +30,7 @@ const DownloadObserver = struct {
             pct,
             info.downloadedBytes,
             info.speedBps / 1024.0,
-            info.etaSeconds,
+            etaStr,
         });
     }
 };

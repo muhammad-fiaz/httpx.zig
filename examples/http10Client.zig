@@ -40,5 +40,5 @@ pub fn main() !void {
     });
     defer response.deinit();
 
-    std.debug.print("Status: {d}\n", .{response.status});
+    std.debug.print("GET /get (HTTP/1.0) -> Status: {d}\n", .{response.status});
 }

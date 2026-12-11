@@ -849,15 +849,8 @@ pub const Server = struct {
             // An explicit port is a promise to callers, so a UDP bind
             // failure is returned instead of silently moving HTTP/3 to a
             // port nobody was told about.
-            const tcpPort = listener.localPort();
-            const ep = quicTransport.Endpoint.init(allocator, io, placeholder, .{ .port = tcpPort }) catch |err| blk: {
-                if (cfg.port != 0) return err;
-                std.log.scoped(.httpx).warn(
-                    "HTTP/3 could not bind UDP port {d} ({s}); falling back to an ephemeral port. Clients must use http3.port().",
-                    .{ tcpPort, @errorName(err) },
-                );
-                break :blk quicTransport.Endpoint.init(allocator, io, placeholder, .{ .port = 0 }) catch return err;
-            };
+            const udpPort: u16 = if (cfg.port == 0) 0 else listener.localPort();
+            const ep = try quicTransport.Endpoint.init(allocator, io, placeholder, .{ .port = udpPort });
             h3Ep_opt = ep;
             h3Placeholder_opt = placeholder;
             placeholderOwned = false;
@@ -2829,7 +2822,7 @@ test "HTTP/1.1 absolute-form target routes by its path" {
     srv.requestShutdown();
 }
 
-test "template route renders through tree-sitter pipeline end to end" {
+test "template route renders through native parser pipeline end to end" {
     const tmplEngineMod = @import("../web/templates/templateEngine.zig");
     const tmplRendererMod = @import("../web/templates/templateRenderer.zig");
     const a = std.testing.allocator;

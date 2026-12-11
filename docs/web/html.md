@@ -3,7 +3,7 @@
 HTTPX provides high-performance, structured HTML and XML document parsing, DOM manipulation, and CSS selector inspection.
 
 > [!NOTE]
-> HTTPX parses HTML/XML with its bundled DOM engine, built on Tree-sitter grammars in `parsing/html.zig` and `parsing/xml.zig`. Tree-sitter also backs the JSON Feed syntax layer, the template syntax layer, and the shared incremental-edit vocabulary (`Point`/`SourceRange`/`TextEdit`). Applications normally interact only with HTTPX's HTML/document APIs (`httpx.parsing.init`, `doc.select()`). Applications do not need to install or import Tree-sitter directly.
+> HTTPX parses HTML/XML with its bundled native DOM engine in `parsing/html.zig` and `parsing/xml.zig`. Applications normally interact only with HTTPX's HTML/document APIs (`httpx.parsing.init`, `doc.select()`).
 
 ## Parsing Documents
 
@@ -93,7 +93,7 @@ for (links) |link| {
 
 ## Incremental Document Updates
 
-For live-reloading and development mode, HTTPX runs Tree-sitter incremental reparses (`htmlLanguage` in `parsing/html.zig`) to obtain structurally changed ranges; `Document.incrementalUpdate` rebuilds the DOM from the new syntax tree. The file watcher (`web/watcher`) uses the same incremental analysis plus template dependency tracking for targeted cache invalidation.
+For live-reloading and development mode, HTTPX runs native incremental reparses (`parsing/html.zig`) to obtain structurally changed ranges; `Document.incrementalUpdate` rebuilds the DOM from the new syntax tree. The file watcher (`web/watcher`) uses the same incremental analysis plus template dependency tracking for targeted cache invalidation.
 
 ## Related
 

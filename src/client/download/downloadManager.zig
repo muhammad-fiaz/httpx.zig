@@ -321,7 +321,7 @@ pub const Hasher = struct {
 
     pub fn init(verifyOpts: VerifyOptions) Hasher {
         return .{
-            .enableSha256 = verifyOpts.sha256 != null or verifyOpts.checksumFileUrl != null,
+            .enableSha256 = true,
             .enableSha384 = verifyOpts.sha384 != null,
             .enableSha512 = verifyOpts.sha512 != null,
             .enableMd5 = verifyOpts.md5 != null,
@@ -1212,8 +1212,8 @@ pub const ProgressTracker = struct {
 
     pub fn update(self: *ProgressTracker, downloadedBytes: u64) void {
         const now = clock.monotonicMillis(self.io);
-        const elapsedTotalS = @as(f64, @floatFromInt(now - self.startTime)) / 1000.0;
-        const speedBps = if (elapsedTotalS > 0.01) @as(f64, @floatFromInt(downloadedBytes)) / elapsedTotalS else 0.0;
+        const elapsedTotalS = @max(0.001, @as(f64, @floatFromInt(@max(0, now - self.startTime))) / 1000.0);
+        const speedBps = @as(f64, @floatFromInt(downloadedBytes)) / elapsedTotalS;
 
         var etaS: ?u64 = null;
         var percent: ?f32 = null;

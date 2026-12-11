@@ -128,7 +128,7 @@ Measured against a 10-route table mixing static, `{param}`, and typed `{id:int}`
 ### Serialization, Feeds & Live Reload
 - **JSON stringify**: ~188 ns (~5.3 million ops/sec) for a 6-field struct.
 - **JSON parse**: ~264 ns (~3.8 million ops/sec) into a typed Zig struct.
-- **JSON Feed parse**: ~3.34 us for a 3-item feed on `std.json`. Feed documents go through `std.json` rather than a Tree-sitter grammar, so the whole parse is one allocator-backed pass instead of a syntax tree plus a manual tree walk.
+- **JSON Feed parse**: ~3.34 us for a 3-item feed on `std.json`. Feed documents go through `std.json` in one allocator-backed pass.
 - **Live-reload injection**: ~240 ns to append the SSE client script to an HTML page, idempotently, before `</body>`.
 
 ### Authentication
@@ -145,7 +145,7 @@ Measured against a 10-route table mixing static, `{param}`, and typed `{id:int}`
 Compression is ~2.6x more expensive than decompression, which is the usual shape for these codecs and the reason the client negotiates encoding once per connection instead of per response.
 
 ### Web & Document Parsing
-- **HTML parse**: ~12.2 us for a small document, Tree-sitter tokenisation plus DOM construction.
+- **HTML parse**: ~12.2 us for a small document, native tokenization plus DOM construction.
 - **Template parse**: ~2.42 us.
 - **Template render**: ~1.36 us, faster than parsing because the AST is cached and reused.
 - **Template incremental reparse**: ~19.3 us when the source is unchanged; this is the same-work comparison, and it shows the incremental path is not yet cheaper than a fresh parse on identical input.

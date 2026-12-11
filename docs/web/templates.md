@@ -2,9 +2,9 @@
 
 HTTPX ships a Jinja-compatible template engine (`httpx.templates.Engine`)
 with HTML autoescaping to prevent Cross-Site Scripting (XSS). Templates are
-tokenized with a Tree-sitter grammar (expressions, statements, comments),
+tokenized with a native Zig lexer (expressions, statements, comments),
 compiled to an AST, and rendered in a separate cached pass over that AST.
-Tree-sitter stays internal: user code only ever imports `httpx`.
+The parser stays internal: user code only ever imports `httpx`.
 
 ## Template Syntax
 

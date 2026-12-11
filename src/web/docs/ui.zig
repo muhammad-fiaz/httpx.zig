@@ -44,7 +44,7 @@ const swaggerAssetNames = [_][]const u8{
 const redocAssetNames = [_][]const u8{"redoc.standalone.js"};
 const scalarAssetNames = [_][]const u8{"standalone.js"};
 const graphiqlAssetNames = [_][]const u8{
-    "graphiql.js", "graphiql.css", "editor.worker.js", "json.worker.js", "codicon-mxdk0fnd.ttf",
+    "graphiql.js", "graphiql.css", "editor.worker.js", "json.worker.js", "codicon-jdswhhtn.ttf",
 };
 
 /// Operation expansion for Swagger UI: `list`, `full`, or `none`.
@@ -963,9 +963,9 @@ test "graphiql opt-in mounts its page and all worker assets" {
 
     const css = (try invoke(&router, .GET, "/graphiql/graphiql.css", a)).?;
     try std.testing.expectEqual(@import("graphiqlAssets.zig").files[1].data.len, css.body.len);
-    try std.testing.expect(std.mem.indexOf(u8, css.body, "codicon-mxdk0fnd.ttf") != null);
+    try std.testing.expect(std.mem.indexOf(u8, css.body, "codicon-jdswhhtn.ttf") != null);
 
-    const font = (try invoke(&router, .GET, "/graphiql/codicon-mxdk0fnd.ttf", a)).?;
+    const font = (try invoke(&router, .GET, "/graphiql/codicon-jdswhhtn.ttf", a)).?;
     try std.testing.expectEqualStrings("font/ttf", font.contentType.?);
     try std.testing.expectEqualSlices(u8, &.{ 0x00, 0x01, 0x00, 0x00 }, font.body[0..4]);
 }
@@ -981,8 +981,8 @@ test "graphiql codicon font resolves under a custom mount route" {
     defer docs.deinit();
 
     const css = (try invoke(&router, .GET, "/internal/ide/graphiql.css", a)).?;
-    try std.testing.expect(std.mem.indexOf(u8, css.body, "url(\"codicon-mxdk0fnd.ttf\")") != null);
-    const font = (try invoke(&router, .GET, "/internal/ide/codicon-mxdk0fnd.ttf", a)).?;
+    try std.testing.expect(std.mem.indexOf(u8, css.body, "url(\"./codicon-jdswhhtn.ttf\")") != null);
+    const font = (try invoke(&router, .GET, "/internal/ide/codicon-jdswhhtn.ttf", a)).?;
     try std.testing.expectEqualStrings("font/ttf", font.contentType.?);
 
     // Monaco workers resolve against document.baseURI, so a custom mount must
@@ -1126,7 +1126,7 @@ test "all vendored assets serve with correct mime and markers" {
         .{ .path = "/graphiql/graphiql.css", .mime = "text/css; charset=utf-8", .marker = ".monaco-editor" },
         .{ .path = "/graphiql/editor.worker.js", .mime = "text/javascript; charset=utf-8" },
         .{ .path = "/graphiql/json.worker.js", .mime = "text/javascript; charset=utf-8" },
-        .{ .path = "/graphiql/codicon-mxdk0fnd.ttf", .mime = "font/ttf" },
+        .{ .path = "/graphiql/codicon-jdswhhtn.ttf", .mime = "font/ttf" },
     };
     for (cases) |c| {
         const res = (try invoke(&router, .GET, c.path, a)).?;

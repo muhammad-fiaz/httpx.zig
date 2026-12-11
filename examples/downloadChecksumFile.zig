@@ -61,7 +61,7 @@ pub fn main() !void {
             return;
         };
 
-        std.debug.print("Successfully downloaded to {s} ({d} bytes)\n", .{ dlRes.destination, dlRes.downloadedBytes });
+        std.debug.print("Successfully downloaded to {s} ({d} bytes)\n", .{ httpx.client.download.destinationPath(&dlRes), dlRes.downloadedBytes });
     }
 
     server.requestShutdown();

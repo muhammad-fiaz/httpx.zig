@@ -1,6 +1,6 @@
 //! robots.txt parsing and path matching (RFC 9309).
 //!
-//! Deliberately native (no Tree-sitter): robots.txt is a line-oriented
+//! Native line-oriented robots.txt parser.
 //! `field: value` format with group scoping, not a nested syntax tree.
 //! A grammar would add table overhead for zero structural benefit.
 

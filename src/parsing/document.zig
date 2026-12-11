@@ -18,7 +18,6 @@ const selector = @import("selector.zig");
 const feed = @import("feed.zig");
 const robots = @import("robots.zig");
 const sitemap = @import("sitemap.zig");
-const ts = @import("treesitter");
 const regexMod = @import("regex");
 const z = @import("zigantic");
 
@@ -66,17 +65,6 @@ pub fn computeEditFor(oldSource: []const u8, startByte: usize, oldLen: usize, ne
         .startPoint = pointForOffset(oldSource, startByte),
         .oldEndPoint = pointForOffset(oldSource, startByte + oldLen),
         .newEndPoint = pointForOffset(newSource, startByte + newLen),
-    };
-}
-
-pub fn toInputEdit(edit: TextEdit) ts.InputEdit {
-    return .{
-        .start_byte = edit.startByte,
-        .old_end_byte = edit.oldEndByte,
-        .new_end_byte = edit.newEndByte,
-        .start_point = .{ .row = edit.startPoint.row, .column = edit.startPoint.column },
-        .old_end_point = .{ .row = edit.oldEndPoint.row, .column = edit.oldEndPoint.column },
-        .new_end_point = .{ .row = edit.newEndPoint.row, .column = edit.newEndPoint.column },
     };
 }
 
@@ -382,10 +370,9 @@ pub const Document = struct {
     }
 
     /// Incrementally updates the document with new source content.
-    /// Runs a Tree-sitter incremental reparse of the HTML source to obtain
-    /// changed ranges (structurally aware), then rebuilds the DOM in a fresh
-    /// arena. Re-query after updating: prior handles are invalidated.
-    /// Returns the number of changed ranges detected.
+    /// Computes changed token ranges between the previous and new HTML source,
+    /// then rebuilds the DOM in a fresh arena. Re-query after updating:
+    /// prior handles are invalidated. Returns the number of changed ranges.
     pub fn incrementalUpdate(self: *Document, newSource: []const u8) !usize {
         const changed = try html.changedRanges(self.allocator, self.source, newSource);
         self.arena.deinit();
@@ -506,9 +493,6 @@ test "edit vocabulary tracks points across replacement" {
     try std.testing.expectEqual(@as(u32, 16), edit.newEndByte);
     try std.testing.expectEqual(@as(u32, 1), edit.startPoint.row);
     try std.testing.expectEqual(@as(u32, 0), edit.startPoint.column);
-    const inputEdit = toInputEdit(edit);
-    try std.testing.expectEqual(@as(u32, 6), inputEdit.start_byte);
-    try std.testing.expectEqual(@as(u32, 16), inputEdit.new_end_byte);
 }
 
 test "incremental update reparses and reports changed ranges" {
@@ -557,21 +541,17 @@ test "document regex text search and link extraction" {
     try std.testing.expectEqualStrings("https://example.com/item/200", itemLinks[1].href);
 }
 
-test "tree-sitter incremental query proves execution" {
+test "native incremental update reports changed ranges and updates DOM" {
     const a = std.testing.allocator;
-    var parser = ts.Parser.init(a);
-    defer parser.deinit();
-    try parser.setLanguage(html.htmlLanguage);
-    var tree = try parser.parseString("<div><span>hi</span></div>");
-    defer tree.deinit();
-    try std.testing.expect(!tree.hasError());
-    try std.testing.expectEqualStrings("program", tree.rootNode().nodeType());
-    var query = try ts.Query.compile(a, html.htmlLanguage, "(text) @t");
-    defer query.deinit();
-    var qcursor = ts.QueryCursor.init(a);
-    defer qcursor.deinit();
-    try qcursor.execute(html.htmlLanguage, query.patterns(), query.nodes(), query.captureNames(), &tree);
-    try std.testing.expect(qcursor.matchCount() > 0);
+    var ioCtx: std.Io.Threaded = .init_single_threaded;
+    const parser = Parser.init(a, ioCtx.io(), .{});
+    var doc = try parser.parseHtml("<div><span>hi</span></div>");
+    defer doc.deinit();
+
+    const changed = try doc.incrementalUpdate("<div><span>hello</span></div>");
+    try std.testing.expect(changed > 0);
+    const spanText = try doc.text();
+    try std.testing.expectEqualStrings("hello", spanText);
 }
 
 pub fn detectKind(source: []const u8, contentType: ?[]const u8) ContentKind {

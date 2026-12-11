@@ -501,8 +501,11 @@ const Transport = union(enum) {
 
     fn read(self: Transport, buf: []u8) !usize {
         return switch (self) {
-            .plain => |s| s.read(buf) catch return error.ReadFailed,
-            .tls => |t| t.read(buf) catch return error.ReadFailed,
+            .plain => |s| s.read(buf) catch |err| switch (err) {
+                error.Timeout => return Error.Timeout,
+                else => return Error.ReadFailed,
+            },
+            .tls => |t| t.read(buf) catch return Error.ReadFailed,
         };
     }
 };

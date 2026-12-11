@@ -111,7 +111,7 @@ pub const OwnedWatchEvent = struct {
     }
 };
 
-/// What kind of reload pipeline a path belongs to. Tree-sitter analysis
+/// What kind of reload pipeline a path belongs to. Structural analysis
 /// applies to template/html/structured kinds only; everything else reloads
 /// directly without syntax parsing.
 pub const FileKind = enum {
@@ -150,7 +150,7 @@ pub const FileKind = enum {
             std.mem.indexOf(u8, path, "views") != null;
     }
 
-    /// True when Tree-sitter structural analysis applies to this kind.
+    /// True when structural template analysis applies to this kind.
     pub fn wantsStructure(self: FileKind) bool {
         return switch (self) {
             .template, .html, .config => true,

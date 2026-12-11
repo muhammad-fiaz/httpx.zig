@@ -6,6 +6,7 @@ fn inheritanceHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response
         .title = "HTTPX Inheritance Demo",
         .heading = "Template Inheritance Works!",
         .description = "This page extends base.html and overrides the content block dynamically.",
+        .zigVersion = std.fmt.comptimePrint("{f}", .{@import("builtin").zig_version}),
     });
 }
 

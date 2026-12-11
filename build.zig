@@ -41,11 +41,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    const treesitterDep = b.dependency("treesitter", .{
-        .target = target,
-        .optimize = optimize,
-    });
-
     const regexDep = b.dependency("regex", .{
         .target = target,
         .optimize = optimize,
@@ -88,7 +83,6 @@ pub fn build(b: *std.Build) void {
     httpxModule.addImport("brotli", brotliDep.module("brotli"));
     httpxModule.addImport("env", envDep.module("env"));
     httpxModule.addImport("loaders", loadersDep.module("loaders"));
-    httpxModule.addImport("treesitter", treesitterDep.module("treesitter"));
     httpxModule.addImport("tint", tintDep.module("tint"));
     httpxModule.addImport("regex", regexDep.module("regex"));
     httpxModule.addImport("zigantic", ziganticModule);
@@ -237,7 +231,6 @@ pub fn build(b: *std.Build) void {
     tests.root_module.addImport("brotli", brotliDep.module("brotli"));
     tests.root_module.addImport("env", envDep.module("env"));
     tests.root_module.addImport("loaders", loadersDep.module("loaders"));
-    tests.root_module.addImport("treesitter", treesitterDep.module("treesitter"));
     tests.root_module.addImport("tint", tintDep.module("tint"));
     tests.root_module.addImport("regex", regexDep.module("regex"));
     tests.root_module.addImport("zigantic", ziganticModule);
@@ -285,7 +278,6 @@ pub fn build(b: *std.Build) void {
     librootModule.addImport("brotli", brotliDep.module("brotli"));
     librootModule.addImport("env", envDep.module("env"));
     librootModule.addImport("loaders", loadersDep.module("loaders"));
-    librootModule.addImport("treesitter", treesitterDep.module("treesitter"));
     librootModule.addImport("tint", tintDep.module("tint"));
     librootModule.addImport("regex", regexDep.module("regex"));
     librootModule.addImport("zigantic", ziganticModule);
@@ -312,4 +304,7 @@ pub fn build(b: *std.Build) void {
     testAllStep.dependOn(testStep);
     testAllStep.dependOn(benchStep);
     testAllStep.dependOn(runAllExamples);
+
+    const checkIsolationStep = b.step("check-isolation", "Verify modular feature build");
+    checkIsolationStep.dependOn(&tests.step);
 }

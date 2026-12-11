@@ -132,7 +132,7 @@ zig build build-all-examples
 - [Streaming HTML Parsing](/examples/html-stream) - Incremental streaming parsing from `std.Io.Reader`.
 - [HTML File Parsing](/examples/html-file) - Reading and parsing HTML files directly from local storage.
 - [HTML DOM Transformation](/examples/html-transform) - Mutating element attributes, adding nodes, and serializing DOM.
-- [Parse HTML](/examples/parse-html) - Fast, safe DOM parser usage with Tree-sitter backing.
+- [Parse HTML](/examples/parse-html) - Fast, safe native DOM parser usage.
 - [Filesystem Watcher](/examples/file-watcher) - Native OS file notifications with debouncing and polling fallback.
 - [Live Reload with SSE](/examples/live-reload) - Server-Sent Events broadcasting file modifications to connected browsers.
 - [Live Static Watcher](/examples/live-static-watcher) - Combining directory monitoring with static asset serving.
