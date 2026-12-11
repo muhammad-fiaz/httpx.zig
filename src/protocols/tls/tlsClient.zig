@@ -558,7 +558,7 @@ pub const Client = struct {
         const useNative = switch (wantedTransport) {
             .native => true,
             .std => false,
-            .auto => idChain != null or opts.session != null or alpnContainsH2(alpnList),
+            .auto => idChain != null or opts.session != null or alpnContainsH2(alpnList) or (verify != .none and transportMod.isIpLiteral(host)),
         };
         if (!useNative) {
             // The standard transport needs an AFD-backed stream socket;
