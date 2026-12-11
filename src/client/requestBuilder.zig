@@ -3071,14 +3071,6 @@ test "keep-alive: second request reuses pooled connection" {
     defer S.ctx.deinit();
 
     const th = std.Thread.spawn(.{}, @import("../server/httpServer.zig").Server.run, .{srv}) catch |err| return err;
-    var joined = false;
-    // On any early return (failed request, failed expectation) the server
-    // thread must still be shut down and joined before `srv`/`ctx` are
-    // deinitialized, or its deadline-monitor thread touches freed memory.
-    defer if (!joined) {
-        srv.requestShutdown();
-        th.join();
-    };
 
     // Client with pool; two requests over hostname.
     // Manual lifecycle: client must be FULLY torn down (releasing pooled
@@ -3115,7 +3107,6 @@ test "keep-alive: second request reuses pooled connection" {
     //   4. client.deinit -> destroys pool/dns structures with zero in-flight IO
     client.pool.purge();
     th.join();
-    joined = true;
     srv.requestShutdown();
     client.deinit();
 }
@@ -3311,14 +3302,6 @@ test "connection close response is not pooled" {
         }
     };
     const th = std.Thread.spawn(.{}, Runner.run, .{&srv}) catch |err| return err;
-    var joined = false;
-    // On any early return the server thread must still be shut down and
-    // joined before `srv`/`ctx` are deinitialized, or its deadline-monitor
-    // thread touches freed memory (macOS CI segfault + worker queue leak).
-    defer if (!joined) {
-        srv.requestShutdown();
-        th.join();
-    };
 
     var client = @import("httpClient.zig").Client.init(a, ctx.io, .{});
     defer client.deinit();
@@ -3332,7 +3315,6 @@ test "connection close response is not pooled" {
 
     srv.requestShutdown();
     th.join();
-    joined = true;
 
     const st = client.pool.statsSnapshot();
     try std.testing.expectEqual(@as(u64, 0), st.hits);
