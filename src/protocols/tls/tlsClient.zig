@@ -124,6 +124,7 @@ const NativeConnection = struct {
             self.sessionHost = null;
         }
         if (self.resumptionMaster) |*m| std.crypto.secureZero(u8, m);
+        self.appKeys.zero();
         self.postHandshake.deinit();
         self.allocator.free(self.writeBuf);
         self.allocator.free(self.readBuf);
@@ -152,7 +153,8 @@ const NativeConnection = struct {
                 self.appKeys.cipher,
             );
             self.socket.writeAll(encoded.bytes[0..encoded.len]) catch return error.IoError;
-            self.txSeq +%= 1;
+            if (self.txSeq == std.math.maxInt(u64)) return error.SequenceOverflow;
+            self.txSeq += 1;
             offset += chunkLen;
         }
     }
@@ -232,7 +234,8 @@ const NativeConnection = struct {
                 &self.appKeys.serverIv,
                 self.appKeys.cipher,
             ) catch return error.TlsRecordError;
-            self.rxSeq +%= 1;
+            if (self.rxSeq == std.math.maxInt(u64)) return error.SequenceOverflow;
+            self.rxSeq += 1;
 
             switch (result.contentType) {
                 .application_data => {},
@@ -299,12 +302,13 @@ const NativeConnection = struct {
         const host = self.sessionHost orelse return error.TlsRecordError;
         const nst = handshakeMod.NewSessionTicket.decode(body) catch return error.TlsRecordError;
         const nowMs: u64 = @intCast(clockMod.millisNow(self.io));
-        var fresh = sessionMod.clientSessionFromTicket(
+        var fresh = sessionMod.clientSessionFromTicketWithAlpn(
             self.allocator,
             nst,
             master,
             self.suite,
             host,
+            if (self.alpn) |p| p.wireName() else null,
             nowMs,
         ) catch return error.TlsRecordError;
         errdefer fresh.deinit(self.allocator);
@@ -549,12 +553,13 @@ pub const Client = struct {
             }
         }
 
-        // Transport selection preserves the historical routing exactly:
-        // native when the handshake needs it, standard otherwise.
+        // Transport selection: `.native` handles mTLS, PSK resumption, ALPN h2,
+        // and IP-literal SAN verification (std.crypto.tls.Client does not
+        // verify IP SANs).
         const useNative = switch (wantedTransport) {
             .native => true,
-            .std => false,
-            .auto => idChain != null or opts.session != null or alpnContainsH2(alpnList),
+            .std => verify != .none and transportMod.isIpLiteral(host),
+            .auto => idChain != null or opts.session != null or alpnContainsH2(alpnList) or (verify != .none and transportMod.isIpLiteral(host)),
         };
         if (!useNative) {
             // The standard transport needs an AFD-backed stream socket;

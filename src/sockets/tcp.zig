@@ -458,14 +458,22 @@ pub const Socket = struct {
         self.shutdownWriteOnly();
     }
 
-    /// Graceful close: half-close write, drain, then close.
+    /// Graceful close: half-close write, drain up to 64 KiB with a bounded
+    /// timeout, then close. Bounding both bytes and wait time prevents a peer
+    /// that ignores FIN or streams infinitely from stalling pool eviction.
     pub fn drainThenClose(self: *const Socket) void {
         if (!self.acquireClose()) return;
         self.shutdownWrite();
+        if (self.readDeadline == null and @constCast(&self.readInactivityMs).load(.acquire) == 0) {
+            @constCast(self).setReadInactivityTimeoutMs(250);
+        }
         var sink: [512]u8 = undefined;
-        while (true) {
+        var drained: usize = 0;
+        const maxDrainBytes: usize = 64 * 1024;
+        while (drained < maxDrainBytes) {
             const n = self.read(&sink) catch break;
             if (n == 0) break;
+            drained += n;
         }
         switch (self.inner) {
             .winsock => |s| if (isWindows) {
@@ -639,17 +647,42 @@ pub const Socket = struct {
                 }
                 @constCast(&self.readActive).store(true, .release);
                 defer @constCast(&self.readActive).store(false, .release);
-                const rc = ws.recv(s, buf.ptr, @intCast(@min(buf.len, 65536)), 0);
-                if (rc == ws.SOCKET_ERROR) {
-                    return switch (ws.WSAGetLastError()) {
+                while (true) {
+                    const rc = ws.recv(s, buf.ptr, @intCast(@min(buf.len, 65536)), 0);
+                    if (rc != ws.SOCKET_ERROR) {
+                        if (rc == 0) return 0; // EOF
+                        return @intCast(rc);
+                    }
+                    const err = ws.WSAGetLastError();
+                    if (err == 10004) continue; // WSAEINTR
+                    if (err == 10035) { // WSAEWOULDBLOCK
+                        var set = ws.FdSet.zero();
+                        set.add(s);
+                        const ms = remainingTimeoutMs(self.readDeadline, self.io) orelse blk: {
+                            const inact = @constCast(&self.readInactivityMs).load(.acquire);
+                            break :blk if (inact > 0) @as(u31, @intCast(@min(inact, std.math.maxInt(u31)))) else 5000;
+                        };
+                        if (ms == 0) return ReadError.Timeout;
+                        var tv = ws.Timeval{
+                            .sec = @intCast(ms / 1000),
+                            .usec = @intCast((ms % 1000) * 1000),
+                        };
+                        const selRes = ws.select(0, &set, null, null, &tv);
+                        if (selRes == 0) return ReadError.Timeout;
+                        if (selRes == ws.SOCKET_ERROR) {
+                            const selErr = ws.WSAGetLastError();
+                            if (selErr == 10004) continue;
+                            return ReadError.ReadFailed;
+                        }
+                        continue;
+                    }
+                    return switch (err) {
                         10053, 10054 => ReadError.ConnectionReset, // WSAECONNABORTED, WSAECONNRESET
                         ws.WSAETIMEDOUT => ReadError.Timeout,
-                        0 => ReadError.ConnectionClosed,
+                        0, 10057, 10058 => ReadError.ConnectionClosed, // WSAENOTCONN, WSAESHUTDOWN
                         else => ReadError.ReadFailed,
                     };
                 }
-                if (rc == 0) return 0; // EOF
-                return @intCast(rc);
             },
             .stream => |st| {
                 var data: [1][]u8 = .{buf};
@@ -695,40 +728,41 @@ pub const Socket = struct {
                 }
                 @constCast(&self.writeActive).store(true, .release);
                 defer @constCast(&self.writeActive).store(false, .release);
-                var rc = ws.send(s, data.ptr, @intCast(@min(data.len, 65536)), 0);
-                if (rc == ws.SOCKET_ERROR) {
+                while (true) {
+                    const rc = ws.send(s, data.ptr, @intCast(@min(data.len, 65536)), 0);
+                    if (rc != ws.SOCKET_ERROR) return @intCast(rc);
                     const err = ws.WSAGetLastError();
+                    if (err == 10004) continue; // WSAEINTR
                     if (err == 10035) { // WSAEWOULDBLOCK
                         var set = ws.FdSet.zero();
                         set.add(s);
-                        const ms = remainingTimeoutMs(self.writeDeadline, self.io) orelse 5000;
+                        const ms = remainingTimeoutMs(self.writeDeadline, self.io) orelse blk: {
+                            const inact = @constCast(&self.writeInactivityMs).load(.acquire);
+                            break :blk if (inact > 0) @as(u31, @intCast(@min(inact, std.math.maxInt(u31)))) else 5000;
+                        };
                         if (ms == 0) return WriteError.Timeout;
                         var tv = ws.Timeval{
                             .sec = @intCast(ms / 1000),
                             .usec = @intCast((ms % 1000) * 1000),
                         };
                         const selRes = ws.select(0, null, &set, null, &tv);
-                        if (selRes <= 0) return WriteError.Timeout;
-                        rc = ws.send(s, data.ptr, @intCast(@min(data.len, 65536)), 0);
-                        if (rc == ws.SOCKET_ERROR) {
-                            return switch (ws.WSAGetLastError()) {
-                                10054, 10053 => WriteError.ConnectionReset,
-                                ws.WSAETIMEDOUT, 10035 => WriteError.Timeout,
-                                else => WriteError.WriteFailed,
-                            };
+                        if (selRes == 0) return WriteError.Timeout;
+                        if (selRes == ws.SOCKET_ERROR) {
+                            const selErr = ws.WSAGetLastError();
+                            if (selErr == 10004) continue;
+                            return WriteError.WriteFailed;
                         }
-                    } else {
-                        return switch (err) {
-                            10054, 10053 => WriteError.ConnectionReset, // WSAECONNRESET, WSAECONNABORTED
-                            ws.WSAETIMEDOUT => WriteError.Timeout,
-                            else => WriteError.WriteFailed,
-                        };
+                        continue;
                     }
+                    return switch (err) {
+                        10054, 10053, 10057, 10058 => WriteError.ConnectionReset, // WSAECONNRESET, WSAECONNABORTED, WSAENOTCONN, WSAESHUTDOWN
+                        ws.WSAETIMEDOUT => WriteError.Timeout,
+                        else => WriteError.WriteFailed,
+                    };
                 }
-                return @intCast(rc);
             },
             .stream => |st| {
-                const chunk = data[0..@min(data.len, 4096)];
+                const chunk = data[0..@min(data.len, 65536)];
                 const operation: std.Io.Operation = .{ .net_write = .{
                     .socket_handle = st.socket.handle,
                     .data = &.{chunk},
@@ -842,11 +876,21 @@ pub const Listener = struct {
         };
     }
 
+    fn mapBindWinsockError() anyerror {
+        return switch (ws.WSAGetLastError()) {
+            10048 => error.AddressInUse, // WSAEADDRINUSE
+            10049 => error.AddressNotAvailable, // WSAEADDRNOTAVAIL
+            10013 => error.AccessDenied, // WSAEACCES
+            10024, 10055 => error.SystemResources, // WSAEMFILE, WSAENOBUFS
+            else => error.Unexpected,
+        };
+    }
+
     fn bindWinsock(addr: *const addressMod.Address) !Listener {
         ws.startup();
         const family: i32 = if (addr.family == .ip4) ws.AF_INET else ws.AF_INET6;
         const sock = ws.socket(family, ws.SOCK_STREAM, ws.IPPROTO_TCP);
-        if (sock == ws.INVALID_SOCKET) return error.AddressInUse;
+        if (sock == ws.INVALID_SOCKET) return mapBindWinsockError();
         errdefer _ = ws.closesocket(sock);
 
         const reuse: c_int = 1;
@@ -858,11 +902,11 @@ pub const Listener = struct {
                 .port = std.mem.nativeToBig(u16, addr.port),
                 .addr = addr.bytes[0..4].*,
             };
-            if (ws.bind(sock, &native, @sizeOf(ws.sockaddrIn)) == ws.SOCKET_ERROR) return error.AddressInUse;
-            if (ws.listen(sock, ws.SOMAXCONN) == ws.SOCKET_ERROR) return error.AddressInUse;
+            if (ws.bind(sock, &native, @sizeOf(ws.sockaddrIn)) == ws.SOCKET_ERROR) return mapBindWinsockError();
+            if (ws.listen(sock, ws.SOMAXCONN) == ws.SOCKET_ERROR) return mapBindWinsockError();
             if (addr.port == 0) {
                 var len: i32 = @sizeOf(ws.sockaddrIn);
-                if (ws.getsockname(sock, &native, &len) == ws.SOCKET_ERROR) return error.AddressInUse;
+                if (ws.getsockname(sock, &native, &len) == ws.SOCKET_ERROR) return mapBindWinsockError();
                 actualPort = std.mem.bigToNative(u16, native.port);
             }
         } else {
@@ -872,11 +916,11 @@ pub const Listener = struct {
                 .addr = addr.bytes,
                 .scopeId = addr.zone,
             };
-            if (ws.bind(sock, &native, @sizeOf(ws.sockaddrIn6)) == ws.SOCKET_ERROR) return error.AddressInUse;
-            if (ws.listen(sock, ws.SOMAXCONN) == ws.SOCKET_ERROR) return error.AddressInUse;
+            if (ws.bind(sock, &native, @sizeOf(ws.sockaddrIn6)) == ws.SOCKET_ERROR) return mapBindWinsockError();
+            if (ws.listen(sock, ws.SOMAXCONN) == ws.SOCKET_ERROR) return mapBindWinsockError();
             if (addr.port == 0) {
                 var len: i32 = @sizeOf(ws.sockaddrIn6);
-                if (ws.getsockname(sock, &native, &len) == ws.SOCKET_ERROR) return error.AddressInUse;
+                if (ws.getsockname(sock, &native, &len) == ws.SOCKET_ERROR) return mapBindWinsockError();
                 actualPort = std.mem.bigToNative(u16, native.port);
             }
         }
@@ -1191,6 +1235,7 @@ pub fn connectAddressStream(io: std.Io, addr: *const addressMod.Address) Connect
 /// No AFD / NTSTATUS path involved -> no unexpectedStatus() side effects.
 fn connectAddressWindows(io: std.Io, addr: *const addressMod.Address) ConnectError!Socket {
     if (!isWindows) unreachable;
+    ws.startup();
 
     switch (addr.family) {
         .ip4 => {
@@ -1366,6 +1411,78 @@ test "accepted sockets capture the peer IP" {
     defer conn.close();
     try std.testing.expectEqualStrings("127.0.0.1", conn.peerAddress());
     t.join();
+}
+
+test "writeAll transmits buffers larger than 64 KiB across multiple chunks" {
+    var ctx = try IoContext.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    var l = try Listener.bind(ctx.io, 0);
+    defer l.close(ctx.io);
+    const port = l.localPort();
+
+    const payloadLen: usize = 96 * 1024;
+    const Receiver = struct {
+        fn run(lst: *Listener, io: std.Io, expectedLen: usize) void {
+            var sock = lst.accept(io) catch return;
+            defer sock.close();
+            var buf: [8192]u8 = undefined;
+            var total: usize = 0;
+            while (total < expectedLen) {
+                const n = sock.read(&buf) catch break;
+                if (n == 0) break;
+                total += n;
+            }
+            if (total == expectedLen) {
+                sock.writeAll("OK") catch {};
+            }
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Receiver.run, .{ &l, ctx.io, payloadLen });
+    defer t.join();
+
+    const data = try std.testing.allocator.alloc(u8, payloadLen);
+    defer std.testing.allocator.free(data);
+    @memset(data, 'A');
+
+    var s = try connect(ctx.io, "127.0.0.1", port);
+    defer s.close();
+    try s.writeAll(data);
+    var ack: [4]u8 = undefined;
+    const n = try s.read(&ack);
+    try std.testing.expectEqualStrings("OK", ack[0..n]);
+}
+
+test "drainThenClose completes boundedly when peer keeps write half open" {
+    var ctx = try IoContext.init(std.testing.allocator);
+    defer ctx.deinit();
+
+    var l = try Listener.bind(ctx.io, 0);
+    defer l.close(ctx.io);
+    const port = l.localPort();
+
+    const Server = struct {
+        fn run(lst: *Listener, io: std.Io) void {
+            var sock = lst.accept(io) catch return;
+            defer sock.close();
+            var buf: [64]u8 = undefined;
+            // Read client FIN
+            while (true) {
+                const n = sock.read(&buf) catch break;
+                if (n == 0) break;
+            }
+            // Deliberately sleep briefly without closing write side immediately
+            std.Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(400), .clock = .awake }, io) catch {};
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Server.run, .{ &l, ctx.io });
+    defer t.join();
+
+    var s = try connect(ctx.io, "127.0.0.1", port);
+    // Clear any default timeout to verify drainThenClose bounds itself
+    s.setReadTimeoutMs(0);
+    s.drainThenClose();
+    try std.testing.expect(!s.isAlive());
 }
 
 /// Flat listener constructor: `httpx.tcp.listen(allocator, io, .{})`.

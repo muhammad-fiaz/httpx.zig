@@ -861,6 +861,8 @@ pub const AlertDescription = enum(u8) {
     badCertificateStatusResponse = 113,
     unknownPskIdentity = 115,
     certificateRequired = 116,
+    noApplicationProtocol = 120,
+    _,
 
     pub fn toError(_: AlertDescription) error{TlsAlert} {
         return error.TlsAlert;

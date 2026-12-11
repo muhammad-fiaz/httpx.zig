@@ -2421,6 +2421,7 @@ pub const Server = struct {
                     var dec = parserMod.ChunkedDecoder.init(.{
                         .allowLfLineEndings = self.cfg.allowLfLineEndings,
                     });
+                    dec.maxChunkSize = self.cfg.maxBody;
                     var acc: std.ArrayList(u8) = .empty;
                     var raw: std.ArrayList(u8) = .empty;
                     raw.appendSlice(arena, headBuf[blk.end..filled]) catch return false;
