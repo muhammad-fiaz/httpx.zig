@@ -679,6 +679,26 @@ pub const Client = struct {
             break :blk self.config.httpVersion == .http2 or self.config.http2;
         };
 
+        const wantH3 = blk: {
+            if (@hasField(@TypeOf(opts), "httpVersion")) {
+                const v = opts.httpVersion;
+                if (@typeInfo(@TypeOf(v)) == .optional) break :blk v != null and v.? == .http3;
+                break :blk v == .http3;
+            }
+            if (@hasField(@TypeOf(opts), "http3")) {
+                const v = opts.http3;
+                if (@typeInfo(@TypeOf(v)) == .bool) break :blk v;
+                if (@typeInfo(@TypeOf(v)) == .optional) break :blk v != null and v.?;
+            }
+            break :blk self.config.httpVersion == .http3 or self.config.http3;
+        };
+
+        if (wantH3 and requests.len > 1) {
+            if (try self.tryBatchHttp3Multiplex(requests, results)) {
+                return results;
+            }
+        }
+
         if (wantH2 and requests.len > 1) {
             if (try self.tryBatchHttp2Multiplex(requests, results)) {
                 return results;
@@ -689,12 +709,122 @@ pub const Client = struct {
             const res = self.doRequestWithOverride(r.method, r.url, .{
                 .body = r.body,
                 .headers = r.headers,
-                .httpVersion = if (wantH2) HttpVersion.http2 else HttpVersion.auto,
+                .httpVersion = if (wantH3) HttpVersion.http3 else if (wantH2) HttpVersion.http2 else HttpVersion.auto,
             });
             results[i] = if (res) |ok| .{ .ok = ok } else |e| .{ .err = e };
             completed += 1;
         }
         return results;
+    }
+
+    fn tryBatchHttp3Multiplex(self: *Client, requests: []const BatchRequest, results: []BatchResult) Error!bool {
+        const uriMod = @import("../common/uri.zig");
+        const h3t = @import("../protocols/http3/transport.zig");
+
+        const firstUri = uriMod.parse(requests[0].url) catch return false;
+        if (!std.ascii.eqlIgnoreCase(firstUri.scheme, "https")) return false;
+        if (firstUri.host.len == 0 or firstUri.host.len > 255) return false;
+        const port = uriMod.effectivePort(&firstUri);
+
+        for (requests[1..]) |r| {
+            const u = uriMod.parse(r.url) catch return false;
+            if (!std.ascii.eqlIgnoreCase(u.scheme, firstUri.scheme)) return false;
+            if (!std.ascii.eqlIgnoreCase(u.host, firstUri.host)) return false;
+            if (uriMod.effectivePort(&u) != port) return false;
+        }
+
+        const tlsOpts = self.config.tls orelse req.TlsOptions{};
+        const policy = req.sessionPolicyFingerprint(tlsOpts);
+        const timeoutMs: u64 = self.config.timeoutMs orelse 30_000;
+
+        const pc = self.pool.acquireH3(firstUri.host, port, policy) orelse blk: {
+            const addr = addressMod.Address.parseIp(firstUri.host) catch return false;
+            var dst = addr;
+            dst.port = port;
+            break :blk h3t.PooledConn.connect(
+                self.allocator,
+                self.io,
+                dst.toStd(null),
+                firstUri.host,
+                .{
+                    .verify = tlsOpts.verify,
+                    .caPem = tlsOpts.caPem,
+                    .timeoutMs = timeoutMs,
+                    .quic = self.config.protocols.http3.quic,
+                },
+            ) catch return false;
+        };
+        defer {
+            if (pc.isReusable()) {
+                self.pool.releaseH3(firstUri.host, port, policy, pc);
+            } else {
+                pc.deinit();
+            }
+        }
+
+        const sids = self.allocator.alloc(?u64, requests.len) catch return Error.OutOfMemory;
+        defer self.allocator.free(sids);
+
+        var authBuf: [300]u8 = undefined;
+        const authority = std.fmt.bufPrint(&authBuf, "{s}:{d}", .{ firstUri.host, port }) catch return false;
+
+        for (requests, 0..) |r, i| {
+            const u = uriMod.parse(r.url) catch {
+                sids[i] = null;
+                results[i] = .{ .err = Error.InvalidUrl };
+                continue;
+            };
+            const path = if (u.query.len > 0)
+                std.fmt.allocPrint(self.allocator, "{s}?{s}", .{ u.path, u.query }) catch return Error.OutOfMemory
+            else
+                u.path;
+            defer if (u.query.len > 0) self.allocator.free(path);
+
+            const sid = pc.client.startRequest(
+                r.method.toString(),
+                path,
+                authority,
+                r.headers,
+                r.body,
+                &pc.pump,
+                pc.dest,
+                timeoutMs,
+            ) catch {
+                sids[i] = null;
+                results[i] = .{ .err = Error.ProtocolViolation };
+                continue;
+            };
+            sids[i] = sid;
+        }
+
+        for (requests, 0..) |_, i| {
+            const sid = sids[i] orelse continue;
+            var h3Resp = pc.client.waitResponse(sid, &pc.pump, pc.dest, timeoutMs) catch |e| {
+                results[i] = .{ .err = switch (e) {
+                    error.OutOfMemory => Error.OutOfMemory,
+                    error.ResponseTooLarge => Error.ResponseTooLarge,
+                    error.Timeout => Error.Timeout,
+                    else => Error.ProtocolViolation,
+                } };
+                continue;
+            };
+            const headers = self.allocator.alloc(req.Header, h3Resp.headers.len) catch {
+                h3Resp.deinit();
+                return Error.OutOfMemory;
+            };
+            for (h3Resp.headers, 0..) |h, hi| {
+                headers[hi] = .{ .name = h.name, .value = h.value };
+            }
+            self.allocator.free(h3Resp.headers);
+            results[i] = .{ .ok = .{
+                .allocator = self.allocator,
+                .status = h3Resp.status,
+                .version = .http3,
+                .headers = headers,
+                .body = h3Resp.body,
+            } };
+        }
+        return true;
     }
 
     fn tryBatchHttp2Multiplex(self: *Client, requests: []const BatchRequest, results: []BatchResult) Error!bool {
