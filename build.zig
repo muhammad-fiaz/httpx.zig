@@ -145,7 +145,6 @@ pub fn build(b: *std.Build) void {
         .{ .name = "body-parser-server", .path = "examples/bodyParserServer.zig" },
         .{ .name = "tls-server", .path = "examples/tlsServer.zig" },
         .{ .name = "https-client", .path = "examples/httpsClient.zig" },
-        .{ .name = "tls12-client", .path = "examples/tls12Client.zig" },
         .{ .name = "tls13-client", .path = "examples/tls13Client.zig" },
         .{ .name = "tls-mtls", .path = "examples/tlsMtls.zig" },
         .{ .name = "dns-cache", .path = "examples/dnsCache.zig" },

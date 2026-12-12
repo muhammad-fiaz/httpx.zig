@@ -105,7 +105,7 @@ fn statusHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
     return ctx.json(.{
         .status = "online",
         .engine = "httpx.zig",
-        .protocols = [_][]const u8{ "HTTP/1.1", "HTTP/2", "HTTP/3", "QUIC", "TLS 1.2", "TLS 1.3" },
+        .protocols = [_][]const u8{ "HTTP/1.1", "HTTP/2", "HTTP/3", "QUIC", "TLS 1.3" },
         .version = httpx.version,
         .reloadGeneration = currentVersion.load(.acquire),
         .uptimeMs = uptimeMs,

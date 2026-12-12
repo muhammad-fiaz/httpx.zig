@@ -186,7 +186,7 @@ Zig's standard library does not provide HTTP/2, HTTP/3, QUIC, or an ALPN hook. *
 |------|----------|
 | HTTP client and server | HTTP/1.0, HTTP/1.1, HTTP/2, and HTTP/3 with connection pooling, retries, redirects, timeouts, and streaming |
 | Web framework | Routing, middleware, typed REST, GraphQL, multipart, cookies, sessions, authentication, static files, templates, SPA hosting, OpenAPI, and documentation UIs |
-| Protocols | Native HTTP/1.x, HTTP/2 (HPACK), HTTP/3 (QPACK), QUIC, TLS 1.3, TLS 1.2 client transport, FTP, and FTPS |
+| Protocols | Native HTTP/1.x, HTTP/2 (HPACK), HTTP/3 (QPACK), QUIC, TLS 1.3 native paths, TLS 1.2/1.3 standard HTTPS/1.1 client, FTP, and FTPS |
 | Data and operations | JSON with declarative schemas, HTML/XML/feed parsing, compression, downloads, metrics, health checks, CORS, CSRF, and rate limiting |
 
 ::: tip Advanced protocol APIs

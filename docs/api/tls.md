@@ -21,6 +21,12 @@ its own TLS 1.3 handshake paths**, including:
 - **Custom record-layer encryption/decryption**
 :::
 
+The ordinary HTTPS/1.1 client uses `std.crypto.tls`, which negotiates TLS
+1.2 or TLS 1.3 according to the peer and the Zig standard library. The high-
+level API does not pin a specific version. The native `httpx.tls.Client` and
+`httpx.tls.Server` are TLS 1.3 paths; HTTP/2 over TLS, mTLS, resumption, and
+ALPN use the native client. The native server is TLS 1.3 only.
+
 ## Supported Features
 
 | Feature | TLS 1.2 (std transport) | TLS 1.3 (native) |
@@ -56,7 +62,7 @@ tls.zig              -- Client/Server owners, Session, Certificate, TrustStore
 +-- certificate.zig  -- X.509 parsing (+ structural DER guard)
 +-- verify.zig       -- chain/hostname verification
 +-- trustStore.zig  -- system + custom trust anchors
-+-- config.zig       -- shared enums (versions, client-auth modes)
++-- config.zig       -- shared client-auth mode
 +-- alpn.zig         -- ALPN protocol negotiation
 +-- key.zig          -- private key parsing (zeroed after use)
 +-- errors.zig       -- Unified TLS error set and alert conversion

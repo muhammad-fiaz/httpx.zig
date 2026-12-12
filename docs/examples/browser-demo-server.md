@@ -111,7 +111,7 @@ fn statusHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
     return ctx.json(.{
         .status = "online",
         .engine = "httpx.zig",
-        .protocols = [_][]const u8{ "HTTP/1.1", "HTTP/2", "HTTP/3", "QUIC", "TLS 1.2", "TLS 1.3" },
+        .protocols = [_][]const u8{ "HTTP/1.1", "HTTP/2", "HTTP/3", "QUIC", "TLS 1.3" },
         .version = if (currentVersion.load(.acquire) == 1) "1.0.0" else "2.0.0-reloaded",
         .uptimeMs = 42000,
         .hotReloadActive = true,
@@ -199,9 +199,9 @@ pub fn main() !void {
 
 ```text
 Listening on http://127.0.0.1:54321
-GET /api/status -> status=200, body={"status":"online","engine":"httpx.zig","protocols":["HTTP/1.1","HTTP/2","HTTP/3","QUIC","TLS 1.2","TLS 1.3"],"version":"1.0.0","uptimeMs":42000,"hotReloadActive":true}
+GET /api/status -> status=200, body={"status":"online","engine":"httpx.zig","protocols":["HTTP/1.1","HTTP/2","HTTP/3","QUIC","TLS 1.3"],"version":"1.0.0","uptimeMs":42000,"hotReloadActive":true}
 POST /api/trigger-reload -> status=200
-GET /api/status (reloaded) -> status=200, body={"status":"online","engine":"httpx.zig","protocols":["HTTP/1.1","HTTP/2","HTTP/3","QUIC","TLS 1.2","TLS 1.3"],"version":"2.0.0-reloaded","uptimeMs":42000,"hotReloadActive":true}
+GET /api/status (reloaded) -> status=200, body={"status":"online","engine":"httpx.zig","protocols":["HTTP/1.1","HTTP/2","HTTP/3","QUIC","TLS 1.3"],"version":"2.0.0-reloaded","uptimeMs":42000,"hotReloadActive":true}
 Browser demo server verification completed successfully.
 ```
 

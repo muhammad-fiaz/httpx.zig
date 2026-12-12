@@ -1,6 +1,8 @@
 //! HTTPX Unified TLS & Cryptography Subsystem.
 //!
-//! Provides production-grade TLS 1.3 and 1.2 support for HTTP client and server:
+//! Provides native TLS 1.3 client/server paths. High-level HTTPS/1.1 requests
+//! without client certificates use Zig's standard-library TLS client, which
+//! negotiates TLS 1.2 or 1.3; the native server engine is TLS 1.3 only.
 //! - X.509 certificate parsing and validation
 //! - Cross-platform system trust store integration (Windows, Linux, macOS)
 //! - RFC 6125 strict hostname verification
@@ -55,7 +57,6 @@ pub const TrustStore = trustStoreMod.TrustStore;
 pub const TrustMode = trustStoreMod.TrustMode;
 /// Server-certificate verification policy.
 pub const VerifyMode = transportMod.VerifyMode;
-pub const TlsVersion = configMod.TlsVersion;
 pub const ClientAuthMode = configMod.ClientAuthMode;
 pub const TlsError = errorsMod.TlsError;
 pub const AlpnProtocol = alpnMod.Protocol;

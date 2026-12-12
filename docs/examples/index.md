@@ -90,7 +90,6 @@ zig build build-all-examples
 
 - [TLS Server](/examples/tls-server) - Custom TLS 1.3 server with certificate and private key loading.
 - [HTTPS Client](/examples/https-client) - HTTPS requests with CA bundle verification.
-- [TLS 1.2 Client](/examples/tls12-client) - Explicit TLS 1.2 handshake and backward-compatible cipher suites.
 - [TLS 1.3 Client](/examples/tls13-client) - Modern TLS 1.3 client with ChaCha20-Poly1305 and AES-GCM.
 - [Mutual TLS (mTLS)](/examples/tls-mtls) - Client certificate authentication and mutual identity verification.
 - [TLS GET](/examples/tls-get) - Lightweight secure GET over loopback.
