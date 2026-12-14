@@ -2790,6 +2790,54 @@ test "HTTP/1.1 server rejects request without Host before dispatch" {
     srv.requestShutdown();
 }
 
+test "HTTP/1.0 server accepts a request without Host and closes the response" {
+    const a = std.testing.allocator;
+    var ioContext = try tcp.IoContext.init(a);
+    defer ioContext.deinit();
+
+    var srv = try Server.init(a, ioContext.io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .limits = .{ .maxConnections = 1 },
+    });
+    defer srv.deinit();
+    try srv.router.get("/hello", helloHandler, .{});
+
+    const Runner = struct {
+        fn run(server: *Server) void {
+            server.run();
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Runner.run, .{&srv});
+    var joined = false;
+    defer if (!joined) {
+        srv.requestShutdown();
+        thread.join();
+    };
+
+    var client = try tcp.connect(ioContext.io, "127.0.0.1", srv.localPort());
+    defer client.close();
+    client.setReadTimeoutMs(2_000);
+    try client.writeAll("GET /hello HTTP/1.0\r\n\r\n");
+
+    var response: [1024]u8 = undefined;
+    var total: usize = 0;
+    while (total < response.len) {
+        const n = try client.read(response[total..]);
+        if (n == 0) break;
+        total += n;
+    }
+
+    srv.requestShutdown();
+    thread.join();
+    joined = true;
+
+    const wire = response[0..total];
+    try std.testing.expect(std.mem.startsWith(u8, wire, "HTTP/1.0 200 OK\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, wire, "Connection: close\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wire, "hi from httpx") != null);
+}
+
 test "HTTP/1.1 absolute-form target routes by its path" {
     const a = std.testing.allocator;
     var ioContext = try tcp.IoContext.init(a);

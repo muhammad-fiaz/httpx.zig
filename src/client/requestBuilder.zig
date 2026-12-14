@@ -3192,18 +3192,20 @@ test "HTTP/1.0 request serialization and keep-alive pooling" {
     const th = try std.Thread.spawn(.{}, Srv.run, .{ &listener, &rec, io });
     defer th.join();
 
-    var client = @import("httpClient.zig").Client.init(a, io, .{ .httpVersion = .http10 });
+    // The client default is HTTP/1.1; both calls explicitly select HTTP/1.0
+    // to prove a per-request version overrides the configured default.
+    var client = @import("httpClient.zig").Client.init(a, io, .{ .httpVersion = .http11 });
     defer client.deinit();
 
     const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/x", .{port});
     defer a.free(url);
 
-    var r1 = try client.get(url, .{});
+    var r1 = try client.get(url, .{ .httpVersion = .http10 });
     defer r1.deinit();
     try std.testing.expectEqual(@as(u16, 200), r1.status);
     try std.testing.expectEqual(@as(u64, 0), client.pool.statsSnapshot().released);
 
-    var r2 = try client.get(url, .{});
+    var r2 = try client.get(url, .{ .httpVersion = .http10 });
     defer r2.deinit();
     try std.testing.expectEqual(@as(u16, 200), r2.status);
     try std.testing.expectEqual(@as(u64, 0), client.pool.statsSnapshot().hits);
