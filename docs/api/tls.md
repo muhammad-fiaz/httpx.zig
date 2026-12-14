@@ -233,14 +233,21 @@ subsequent records.
 
 ## ALPN Negotiation
 
-The ALPN module provides protocol negotiation between client and server:
+The ALPN module exposes the protocol identifiers and wire-name conversion
+helpers. `Protocol.fromWire` parses a protocol identifier, and `wireName`
+returns its wire spelling:
 
 ```zig
-// Protocol detection
-try std.testing.expect(alpn.isHttp2("h2"));
-try std.testing.expect(alpn.isHttp3("h3"));
-try std.testing.expect(alpn.isHttp1x("http/1.1"));
+const protocol = httpx.tls.alpn.Protocol.fromWire("h2") orelse
+    return error.UnknownAlpnProtocol;
+if (protocol == .h2) {
+    std.debug.print("Selected protocol: {s}\n", .{protocol.wireName()});
+}
 ```
+
+The native TLS server connection exposes the negotiated identifier through
+`Connection.alpn`. The high-level HTTP client reports the selected HTTP
+version on its response.
 
 ## Certificate Verification
 
