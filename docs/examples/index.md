@@ -69,6 +69,7 @@ zig build build-all-examples
 ## 3. HTTP Protocols (HTTP/1.0, HTTP/1.1, HTTP/2, HTTP/3)
 
 - [HTTP/1.0 Client](/examples/http10-client) - Legacy HTTP/1.0 client with close-delimited transfers.
+- [HTTP/1.0 Server](/examples/http10-server) - HTTP/1.0-only server with a checked loopback request.
 - [HTTP/1.1 Client](/examples/http11-client) - Dedicated HTTP/1.1 client with keep-alive and chunked encoding.
 - [HTTP/1.1 Server](/examples/http11-server) - Dedicated HTTP/1.1 server with persistent socket connections.
 - [HTTP/2 Client](/examples/http2-client) - Cleartext and TLS HTTP/2 client runtime.

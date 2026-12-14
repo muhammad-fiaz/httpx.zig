@@ -11,7 +11,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ZIG_VERSION: 0.17.0
+  ZIG_VERSION: 0.17.1
 
 jobs:
   verify:
@@ -28,7 +28,28 @@ jobs:
       - name: Test
         run: zig build test --summary all
       - name: Examples
-        run: zig build run-all-examples
+        run: zig build build-all-examples -j2 --summary all
+      - name: Local HTTP example
+        run: zig build run-simple-server
+      - name: Local HTTP/3 example
+        run: zig build run-http3-client
+
+  docs:
+    name: documentation build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - name: Install documentation dependencies
+        working-directory: ./docs
+        run: bun install
+      - name: Build documentation and check links
+        working-directory: ./docs
+        run: bun run docs:build
 
   test-linux:
     name: ${{ matrix.name }}

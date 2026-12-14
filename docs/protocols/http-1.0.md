@@ -1,39 +1,61 @@
-# HTTP/1.0 Protocol
+# HTTP/1.0
 
-RFC 1945 defines the foundational HTTP/1.0 protocol. HTTP/1.0 uses single-shot TCP connections where the server signals EOF by closing the connection.
+The client and server support HTTP/1.0 over TCP. HTTP/1.0 message bodies use
+`Content-Length` when present, or the connection close to mark the end of a
+response body. Chunked transfer coding is rejected for HTTP/1.0. Connections
+close by default; the client and server support the historical
+`Connection: keep-alive` extension when both sides request it.
 
-## Key Characteristics
+HTTP/1.0 does not require `Host`. The HTTPX client still sends one `Host`
+field for interoperability. The server accepts HTTP/1.0 requests without it.
 
-* **Connection Closure**: Connections close after each response by default; persistent Keep-Alive requires non-standard headers.
-* **No Chunked Encoding**: Body framing relies entirely on the `Content-Length` header or closing the socket.
-* **Optional Host Header**: Virtual hosting was not standardized in RFC 1945, though HTTPX transmits it for server compatibility.
-* **No Pipeline**: Requests cannot be queued or pipelined on the same connection.
+## Client
 
-## Wire Request Example
-
-```http
-GET /index.html HTTP/1.0
-
-Host: legacy.example.com
-
-Connection: close
-
-
-
-```
-
-## Client Usage
+Select HTTP/1.0 for one request with `httpVersion`. A request option overrides
+the client-level version:
 
 ```zig
-var res = try client.get("http://legacy-host.lan/", .{
+var client = httpx.Client.init(allocator, io, .{ .httpVersion = .http11 });
+defer client.deinit();
+
+var response = try client.get("http://legacy.example/", .{
     .httpVersion = .http10,
 });
-defer res.deinit();
-
-std.debug.print("Status: {d}\n", .{res.status});
+defer response.deinit();
 ```
+
+The response owns its headers, body, and decoded JSON arena. Call `deinit`
+before the allocator is released.
+
+## Server
+
+HTTP/1.0 is enabled by default. To serve only HTTP/1.0, set
+`protocols.preferred`:
+
+```zig
+var server = try httpx.Server.init(allocator, io, .{
+    .host = "127.0.0.1",
+    .port = 8080,
+    .protocols = .{ .preferred = .http10 },
+});
+defer server.deinit();
+try server.router.get("/", handler, .{});
+server.serve();
+```
+
+The server responds using the request's HTTP version and closes an HTTP/1.0
+connection unless the request explicitly asks for keep-alive. The
+[HTTP/1.0 server example](/examples/http10-server) runs a local client request
+with a per-request version override and checks the negotiated response
+version.
+
+## Limits
+
+HTTP/1.0 does not provide chunked uploads, pipelining, or protocol-level
+compression negotiation. Use HTTP/1.1 or later when those features are
+required.
 
 ## Related
 
-* [Protocol: HTTP/1.1](/protocols/http-1.1)
-* [Guide: Requests](/guide/requests)
+- [HTTP/1.1](/protocols/http-1.1)
+- [Request configuration](/guide/requests)
