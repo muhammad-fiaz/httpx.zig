@@ -26,9 +26,7 @@ pub fn main() !void {
     const thread = try server.start();
     defer thread.join();
 
-    var client = httpx.Client.init(allocator, io, .{
-        .allowLfLineEndings = true,
-    });
+    var client = httpx.Client.init(allocator, io, .{});
     defer client.deinit();
 
     var urlBuf: [64]u8 = undefined;
