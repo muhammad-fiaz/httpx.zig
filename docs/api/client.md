@@ -107,8 +107,8 @@ const apiKey = envStore.get("MY_API_KEY");
 | `timeoutMs` | `?u64` | `null` | Default request timeout in milliseconds. |
 | `followRedirects` | `bool` | `true` | Whether to automatically follow redirects. |
 | `maxRedirects` | `u8` | `10` | Maximum redirects to follow per request. |
-| `maxRetries` | `u32` | `0` | Retry attempts for failed requests (`0` = disabled). |
-| `retryMs` | `u64` | `1000` | Base delay between retries in milliseconds. |
+| `maxRetries` | `u32` | `0` | Retry attempts for failed requests (`0` = disabled; maximum `100`). |
+| `retryMs` | `u64` | `1000` | Base delay between retries in milliseconds; each scheduled delay is capped at 60 seconds. |
 | `retryStatusCodes` | `[]const u16` | `&.{ 502, 503, 504 }` | Status codes that trigger a retry. |
 | `retryUnsafeMethods` | `bool` | `false` | Also retry POST, PATCH, and CONNECT; leave false unless the server deduplicates. |
 | `earlyData` | `EarlyDataOptions` | `{}` | Default 0-RTT early-data settings. |

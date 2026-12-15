@@ -141,7 +141,7 @@ const ConfigSchema = z.objectOf(.{
     .tls = z.optional(req.TlsOptionsSchema),
     .timeoutMs = z.optional(z.integer(u64, .{})),
     .maxResponseSize = z.optional(z.integer(usize, .{})),
-    .maxRetries = z.withDefault(z.integer(u32, .{}), 0),
+    .maxRetries = z.withDefault(z.integer(u32, .{ .max = 100 }), 0),
     .retryMs = z.withDefault(z.integer(u64, .{}), 1000),
     .retryStatusCodes = z.withDefault(z.array(z.integer(u16, .{}), .{}), &.{ 502, 503, 504 }),
     .retryUnsafeMethods = z.withDefault(z.boolean(.{}), false),
@@ -154,6 +154,13 @@ const ConfigSchema = z.objectOf(.{
     .protocols = z.withDefault(ProtocolsSchema, .{}),
 }, .{});
 pub const Config = ConfigSchema.Value;
+
+const maxRetryDelayMs: u64 = 60_000;
+
+fn retryDelayMs(baseMs: u64, retryNumber: u64) u64 {
+    const scaled = std.math.mul(u64, baseMs, retryNumber) catch std.math.maxInt(u64);
+    return @min(scaled, maxRetryDelayMs);
+}
 
 /// Resolves protocol aliases while preserving explicit per-request false
 /// values as overrides of client-wide protocol defaults.
@@ -1464,20 +1471,22 @@ pub const Client = struct {
     fn doRequestWithOverride(self: *Client, method: Method, urlOverride: []const u8, opts: anytype) Error!Response {
         if (!self.configValid) return error.InvalidConfig;
         var attempt: u32 = 0;
-        const maxAttempts = self.config.maxRetries + 1;
+        const maxAttempts = @as(u64, self.config.maxRetries) + 1;
         // RFC 9110 Section 9.2.2: only idempotent methods may be replayed
         // automatically. POST/PATCH/CONNECT need an explicit opt-in.
         const canReplay = self.config.retryUnsafeMethods or switch (method) {
             .GET, .HEAD, .OPTIONS, .TRACE, .PUT, .DELETE => true,
             .POST, .PATCH, .CONNECT => false,
         };
-        while (attempt < maxAttempts) : (attempt += 1) {
+        while (@as(u64, attempt) < maxAttempts) : (attempt += 1) {
             var result = self.doRequestInner(false, method, urlOverride, opts) catch |err| {
-                if (!canReplay or attempt + 1 >= maxAttempts) return err;
-                clock.sleepMillis(self.io, self.config.retryMs * (attempt + 1));
+                const retryNumber = @as(u64, attempt) + 1;
+                if (!canReplay or retryNumber >= maxAttempts) return err;
+                clock.sleepMillis(self.io, retryDelayMs(self.config.retryMs, retryNumber));
                 continue;
             };
-            if (canReplay and self.config.maxRetries > 0 and attempt + 1 < maxAttempts) {
+            const retryNumber = @as(u64, attempt) + 1;
+            if (canReplay and self.config.maxRetries > 0 and retryNumber < maxAttempts) {
                 var shouldRetry = false;
                 for (self.config.retryStatusCodes) |code| {
                     if (result.status == code) {
@@ -1487,7 +1496,7 @@ pub const Client = struct {
                 }
                 if (shouldRetry) {
                     result.deinit();
-                    clock.sleepMillis(self.io, self.config.retryMs * (attempt + 1));
+                    clock.sleepMillis(self.io, retryDelayMs(self.config.retryMs, retryNumber));
                     continue;
                 }
             }
@@ -3483,6 +3492,89 @@ test "per-request protocol flags override client defaults including false" {
     var h3AliasClient = Client.init(a, io, .{ .http3 = true });
     defer h3AliasClient.deinit();
     try std.testing.expectEqual(HttpVersion.http3, resolveHttpVersion(h3AliasClient.config, .{ .http3 = noOverride }));
+}
+
+test "retry delay is bounded without overflowing" {
+    try std.testing.expectEqual(@as(u64, 200), retryDelayMs(100, 2));
+    try std.testing.expectEqual(maxRetryDelayMs, retryDelayMs(maxRetryDelayMs, 100));
+    try std.testing.expectEqual(maxRetryDelayMs, retryDelayMs(std.math.maxInt(u64), 2));
+}
+
+test "client rejects retry counts above the configured safety limit" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var client = Client.init(a, io, .{ .maxRetries = 101 });
+    defer client.deinit();
+    try std.testing.expectError(Error.InvalidConfig, client.get("http://127.0.0.1/", .{}));
+}
+
+test "client retries a configured transient response for an idempotent request" {
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+    var listener = try tcp.Listener.bind(ctx.io, 0);
+    const port = listener.localPort();
+
+    const Acceptor = struct {
+        fn run(lst: *tcp.Listener, io: std.Io, out: *?anyerror) void {
+            for (0..2) |attempt| {
+                var conn = lst.accept(io) catch |err| {
+                    out.* = err;
+                    return;
+                };
+                defer conn.close();
+
+                var request: [4096]u8 = undefined;
+                var used: usize = 0;
+                while (std.mem.indexOf(u8, request[0..used], "\r\n\r\n") == null) {
+                    if (used == request.len) {
+                        out.* = error.RequestTooLarge;
+                        return;
+                    }
+                    const n = conn.read(request[used..]) catch |err| {
+                        out.* = err;
+                        return;
+                    };
+                    if (n == 0) {
+                        out.* = error.UnexpectedEof;
+                        return;
+                    }
+                    used += n;
+                }
+
+                const response = if (attempt == 0)
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                else
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                conn.writeAll(response) catch |err| {
+                    out.* = err;
+                    return;
+                };
+            }
+            out.* = null;
+        }
+    };
+    var serverResult: ?anyerror = error.NotRun;
+    const thread = try std.Thread.spawn(.{}, Acceptor.run, .{ &listener, ctx.io, &serverResult });
+    var joined = false;
+    defer {
+        listener.close(ctx.io);
+        if (!joined) thread.join();
+    }
+
+    var client = Client.init(a, ctx.io, .{ .maxRetries = 1, .retryMs = 0 });
+    errdefer client.deinit();
+    var urlBuf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/retry", .{port});
+    var response = try client.get(url, .{ .httpVersion = .http11, .timeoutMs = 2_000 });
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u16, 200), response.status);
+    try std.testing.expectEqualStrings("ok", response.body);
+
+    client.deinit();
+    thread.join();
+    joined = true;
+    try std.testing.expect(serverResult == null);
 }
 
 test "normalizeMethod enum and string literals" {
