@@ -247,6 +247,7 @@ All methods are URL-first (`url`, then options):
 | `options(url, options)` | HTTP OPTIONS request |
 | `request(url, options)` | Generic request (method set via `options.method`) |
 | `requestStream(url, options)` | Streaming request returning `ResponseStream` (incremental on HTTP/1.1) |
+| `batch(requests, options)` | Execute multiple requests, multiplexing same-origin HTTP/2 or HTTP/3 when no retry attempts are enabled |
 | `builder(method, url)` | Start a fluent `RequestBuilder` for chained request construction |
 | `download(url, options)` | Streaming file download with resume/verify (destination via `options.path`) |
 | `lookupFileInfo(url, options)` | Remote metadata without body download |
@@ -272,6 +273,12 @@ and retry options while retaining its generated JSON body and default JSON
 headers unless caller headers replace them. The fluent builder exposes
 `maxRetries`, `retryMs`, `retryStatusCodes`, and `retryUnsafeMethods` setters;
 omitted builder retry values inherit the client configuration.
+
+`Client.batch` accepts protocol selection (`httpVersion`, `http10`, `http11`,
+`http2`, or `http3`) and the four retry policy options. A batch with retries
+enabled uses the regular per-request path so each result honors the retry,
+cancellation, and replay rules; otherwise eligible same-origin HTTP/2 or
+HTTP/3 requests can be multiplexed.
 
 ### Cookie Jar API
 

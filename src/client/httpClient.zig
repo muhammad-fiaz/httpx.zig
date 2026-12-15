@@ -937,7 +937,30 @@ pub const Client = struct {
         url: []const u8,
         body: ?[]const u8 = null,
         headers: []const req.Header = &.{},
+        tls: ?req.TlsOptions = null,
     };
+
+    const BatchOptionsSchema = z.objectOf(.{
+        .httpVersion = z.optional(z.enumType(HttpVersion, .{})),
+        .http10 = z.optional(z.boolean(.{})),
+        .http11 = z.optional(z.boolean(.{})),
+        .http2 = z.optional(z.boolean(.{})),
+        .http3 = z.optional(z.boolean(.{})),
+        .maxRetries = z.optional(z.integer(u32, .{ .max = 100 })),
+        .retryMs = z.optional(z.integer(u64, .{})),
+        .retryStatusCodes = z.optional(z.array(z.integer(u16, .{}), .{})),
+        .retryUnsafeMethods = z.optional(z.boolean(.{})),
+    }, .{});
+    pub const BatchOptions = BatchOptionsSchema.Value;
+
+    fn validateBatchOptions(comptime Options: type) void {
+        if (@typeInfo(Options) != .@"struct") @compileError("batch options must be a struct literal");
+        inline for (@typeInfo(Options).@"struct".field_names) |name| {
+            if (comptime !@hasField(BatchOptions, name)) {
+                @compileError("unknown client batch option `." ++ name ++ "`; available options are " ++ @typeName(BatchOptions));
+            }
+        }
+    }
 
     pub const BatchResult = union(enum) {
         ok: Response,
@@ -957,6 +980,9 @@ pub const Client = struct {
     /// through `self.request`. Caller owns the returned slice and must call
     /// `deinit()` on each `.ok` result and free the slice with `client.allocator`.
     pub fn batch(self: *Client, requests: []const BatchRequest, opts: anytype) Error![]BatchResult {
+        validateBatchOptions(@TypeOf(opts));
+        if (!self.configValid) return Error.InvalidConfig;
+        const retry = try resolveRetryPolicy(self.config, opts);
         const results = self.allocator.alloc(BatchResult, requests.len) catch return Error.OutOfMemory;
         if (requests.len == 0) return results;
 
@@ -966,42 +992,27 @@ pub const Client = struct {
             self.allocator.free(results);
         }
 
-        // Check if we can multiplex all requests over a single HTTP/2 connection.
-        const wantH2 = blk: {
-            if (@hasField(@TypeOf(opts), "httpVersion")) {
-                const v = opts.httpVersion;
-                if (@typeInfo(@TypeOf(v)) == .optional) break :blk v != null and v.? == .http2;
-                break :blk v == .http2;
+        // Retry-enabled batches use the standard request path so each result
+        // gets the same replay, cancellation, and Retry-After behavior as a
+        // standalone call. The multiplexed path remains available otherwise.
+        const batchVersion = resolveHttpVersion(self.config, opts);
+        const wantH2 = batchVersion == .http2;
+        const wantH3 = batchVersion == .http3;
+        const batchTls = requestOverrideOr(opts, "tls", self.config.tls orelse req.TlsOptions{});
+        var sameTls = true;
+        for (requests) |r| {
+            if (r.tls) |itemTls| {
+                if (!std.meta.eql(itemTls, batchTls)) sameTls = false;
             }
-            if (@hasField(@TypeOf(opts), "http2")) {
-                const v = opts.http2;
-                if (@typeInfo(@TypeOf(v)) == .bool) break :blk v;
-                if (@typeInfo(@TypeOf(v)) == .optional) break :blk v != null and v.?;
-            }
-            break :blk self.config.httpVersion == .http2 or self.config.http2;
-        };
+        }
 
-        const wantH3 = blk: {
-            if (@hasField(@TypeOf(opts), "httpVersion")) {
-                const v = opts.httpVersion;
-                if (@typeInfo(@TypeOf(v)) == .optional) break :blk v != null and v.? == .http3;
-                break :blk v == .http3;
-            }
-            if (@hasField(@TypeOf(opts), "http3")) {
-                const v = opts.http3;
-                if (@typeInfo(@TypeOf(v)) == .bool) break :blk v;
-                if (@typeInfo(@TypeOf(v)) == .optional) break :blk v != null and v.?;
-            }
-            break :blk self.config.httpVersion == .http3 or self.config.http3;
-        };
-
-        if (wantH3 and requests.len > 1) {
-            if (try self.tryBatchHttp3Multiplex(requests, results)) {
+        if (retry.maxRetries == 0 and sameTls and wantH3 and requests.len > 1) {
+            if (try self.tryBatchHttp3Multiplex(requests, results, batchTls)) {
                 return results;
             }
         }
 
-        if (wantH2 and requests.len > 1) {
+        if (retry.maxRetries == 0 and wantH2 and requests.len > 1) {
             if (try self.tryBatchHttp2Multiplex(requests, results)) {
                 return results;
             }
@@ -1011,7 +1022,12 @@ pub const Client = struct {
             const res = self.doRequestWithOverride(r.method, r.url, .{
                 .body = r.body,
                 .headers = r.headers,
-                .httpVersion = if (wantH3) HttpVersion.http3 else if (wantH2) HttpVersion.http2 else HttpVersion.auto,
+                .tls = if (r.tls) |itemTls| itemTls else batchTls,
+                .httpVersion = batchVersion,
+                .maxRetries = retry.maxRetries,
+                .retryMs = retry.delayMs,
+                .retryStatusCodes = retry.statusCodes,
+                .retryUnsafeMethods = retry.unsafeMethods,
             });
             results[i] = if (res) |ok| .{ .ok = ok } else |e| .{ .err = e };
             completed += 1;
@@ -1019,7 +1035,7 @@ pub const Client = struct {
         return results;
     }
 
-    fn tryBatchHttp3Multiplex(self: *Client, requests: []const BatchRequest, results: []BatchResult) Error!bool {
+    fn tryBatchHttp3Multiplex(self: *Client, requests: []const BatchRequest, results: []BatchResult, tlsOpts: req.TlsOptions) Error!bool {
         const uriMod = @import("../common/uri.zig");
         const h3t = @import("../protocols/http3/transport.zig");
 
@@ -1035,7 +1051,6 @@ pub const Client = struct {
             if (uriMod.effectivePort(&u) != port) return false;
         }
 
-        const tlsOpts = self.config.tls orelse req.TlsOptions{};
         const policy = req.sessionPolicyFingerprint(tlsOpts);
         const timeoutMs: u64 = self.config.timeoutMs orelse 30_000;
 
@@ -1046,8 +1061,9 @@ pub const Client = struct {
             break :blk h3t.PooledConn.connect(
                 self.allocator,
                 self.io,
-                dst.toStd(null),
                 firstUri.host,
+                port,
+                dst.toStd(null),
                 .{
                     .verify = tlsOpts.verify,
                     .caPem = tlsOpts.caPem,
@@ -1082,18 +1098,28 @@ pub const Client = struct {
                 u.path;
             defer if (u.query.len > 0) self.allocator.free(path);
 
-            const sid = pc.client.startRequest(
+            const sid = pc.client.startRequestStreaming(
                 r.method.toString(),
-                path,
+                "https",
                 authority,
+                path,
                 r.headers,
-                r.body,
+                if (r.body) |body| blk: {
+                    var reader = req.SliceReader.init(body);
+                    break :blk reader.source();
+                } else null,
                 &pc.pump,
                 pc.dest,
                 timeoutMs,
-            ) catch {
+                @min(self.config.maxResponseSize orelse req.maxResponseBodySize, req.maxResponseBodySize),
+            ) catch |err| {
                 sids[i] = null;
-                results[i] = .{ .err = Error.ProtocolViolation };
+                results[i] = .{ .err = switch (err) {
+                    error.OutOfMemory => Error.OutOfMemory,
+                    error.ResponseTooLarge => Error.ResponseTooLarge,
+                    error.Timeout => Error.Timeout,
+                    else => Error.ProtocolViolation,
+                } };
                 continue;
             };
             sids[i] = sid;
@@ -1575,7 +1601,7 @@ pub const Client = struct {
     /// Example:
     /// ```zig
     /// const r = client.checkConnectivity(.{ .timeoutMs = 2000 });
-    /// if (r.isOnline()) std.debug.print("online via {s} ({?d}ms)\n", .{ r.endpointStr(), r.latencyMs });
+    /// if (r.isOnline()) std.debug.print("online via {s} ({?d}ms)\r\n", .{ r.endpointStr(), r.latencyMs });
     /// ```
     pub fn checkConnectivity(self: *Client, opts: ConnectivityOptions) ConnectivityResult {
         return connectivity.check(self.io, opts);
@@ -1605,7 +1631,7 @@ pub const Client = struct {
     ///   var addresses = try client.resolve("httpbun.com", .{});
     ///   defer addresses.deinit();
     ///   for (addresses.items) |addr| {
-    ///       std.debug.print("Resolved: {f}\n", .{addr});
+    ///       std.debug.print("Resolved: {f}\r\n", .{addr});
     ///   }
     ///
     /// IPv4-only:
@@ -3123,6 +3149,95 @@ test "client multiplexes concurrent HTTP/2 requests in batch over one connection
     try std.testing.expectEqual(@as(usize, 1), client.pool.parkedCount());
 }
 
+test "batch retries each result using per-batch retry policy" {
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+    var listener = try tcp.Listener.bind(ctx.io, 0);
+    const port = listener.localPort();
+
+    const Acceptor = struct {
+        fn run(lst: *tcp.Listener, io: std.Io, out: *?anyerror) void {
+            for (0..3) |attempt| {
+                var conn = lst.accept(io) catch |err| {
+                    out.* = err;
+                    return;
+                };
+                defer conn.close();
+                var request: [4096]u8 = undefined;
+                var used: usize = 0;
+                while (std.mem.indexOf(u8, request[0..used], "\r\n\r\n") == null) {
+                    if (used == request.len) {
+                        out.* = error.RequestTooLarge;
+                        return;
+                    }
+                    const n = conn.read(request[used..]) catch |err| {
+                        out.* = err;
+                        return;
+                    };
+                    if (n == 0) {
+                        out.* = error.UnexpectedEof;
+                        return;
+                    }
+                    used += n;
+                }
+                const response = if (attempt == 0)
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                else
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                conn.writeAll(response) catch |err| {
+                    out.* = err;
+                    return;
+                };
+            }
+            out.* = null;
+        }
+    };
+    var serverResult: ?anyerror = error.NotRun;
+    const thread = try std.Thread.spawn(.{}, Acceptor.run, .{ &listener, ctx.io, &serverResult });
+    var joined = false;
+    defer {
+        listener.close(ctx.io);
+        if (!joined) thread.join();
+    }
+
+    var client = Client.init(a, ctx.io, .{});
+    errdefer client.deinit();
+    var urlBuf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/batch", .{port});
+    const requests = [_]Client.BatchRequest{
+        .{ .url = url },
+        .{ .url = url },
+    };
+    const results = try client.batch(&requests, .{
+        .httpVersion = .http11,
+        .maxRetries = 1,
+        .retryMs = 0,
+        .retryStatusCodes = &.{503},
+    });
+    errdefer {
+        for (results) |*result| result.deinit();
+        a.free(results);
+    }
+    try std.testing.expectEqual(@as(usize, 2), results.len);
+    for (results) |*result| {
+        switch (result.*) {
+            .ok => |response| {
+                try std.testing.expectEqual(@as(u16, 200), response.status);
+                try std.testing.expectEqualStrings("ok", response.body);
+            },
+            .err => |err| return err,
+        }
+    }
+
+    for (results) |*result| result.deinit();
+    a.free(results);
+    client.deinit();
+    thread.join();
+    joined = true;
+    try std.testing.expect(serverResult == null);
+}
+
 test "client enforces configured response size on h2c" {
     const a = std.testing.allocator;
     const IoContext = tcp.IoContext;
@@ -3577,7 +3692,7 @@ test "client get over http3 serves loopback over real udp" {
     // Explicit teardown (no defer join): the server exits on its own
     // after three requests, so join-then-assert is exact. errdefer covers
     // failures (server times out internally and exits by itself).
-    var client = Client.init(a, ctx.io, .{});
+    var client = Client.init(a, ctx.io, .{ .tls = .{ .verify = .caBundle, .caPem = certPem } });
     errdefer client.deinit();
 
     var urlBuf: [64]u8 = undefined;
@@ -3618,7 +3733,7 @@ test "client get over http3 serves loopback over real udp" {
     // doomed handshake aborts as soon as the driver rejects the chain).
     const bad = client.get(url, .{
         .httpVersion = .http3,
-        .tls = .{ .verify = .caBundle, .caPem = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----" },
+        .tls = .{ .verify = .caBundle, .caPem = "-----BEGIN CERTIFICATE-----\r\nAAAA\r\n-----END CERTIFICATE-----" },
         .timeoutMs = 15_000,
     });
     try std.testing.expectError(Error.TlsCertificateNotVerified, bad);
@@ -3626,7 +3741,7 @@ test "client get over http3 serves loopback over real udp" {
     client.deinit();
     th.join();
     serverJoined = true;
-    // Server side: two clean serves, then the quiet-abort timeout.
+    // Server side: three clean serves, then the quiet-abort timeout.
     try std.testing.expect(result == null);
 }
 
