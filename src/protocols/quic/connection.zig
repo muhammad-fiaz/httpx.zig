@@ -1660,12 +1660,9 @@ pub const Connection = struct {
                 self.retryOdcidLen = info.odcidLen;
                 @memcpy(self.origDcid[0..info.odcidLen], info.odcid[0..info.odcidLen]);
                 self.origDcidLen = info.odcidLen;
-            }
-            // Initial keys use the DCID carried in this packet, which is
-            // the Retry SCID after a token round trip.
-            if (self.initialDcidLen != parsed.header.dcid.len or
-                !std.mem.eql(u8, self.initialDcid[0..self.initialDcidLen], parsed.header.dcid))
-            {
+                // A validated Retry changes the DCID used to derive Initial
+                // keys. Ordinary client Initial retransmissions switch to
+                // the server's SCID but keep the original Initial keys.
                 @memcpy(self.initialDcid[0..parsed.header.dcid.len], parsed.header.dcid);
                 self.initialDcidLen = @intCast(parsed.header.dcid.len);
                 try self.installInitialKeys();
@@ -4297,6 +4294,47 @@ test "server discards initial packets below the 1200 byte minimum" {
     const out = try server.takeOutput(a);
     defer a.free(out);
     try std.testing.expectEqual(@as(usize, 0), out.len);
+}
+
+test "server keeps original Initial keys when the client switches to its SCID" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var client = try Connection.init(a, io, .{ .version = 0x6B3343CF });
+    defer client.deinit();
+    var server = try Connection.init(a, io, .{ .role = .server });
+    defer server.deinit();
+
+    try client.installInitialKeys();
+    var originalDcid: [20]u8 = undefined;
+    const originalDcidLen = client.dcidLen;
+    @memcpy(originalDcid[0..originalDcidLen], client.dcid[0..originalDcidLen]);
+    const originalDcidSlice = originalDcid[0..originalDcidLen];
+    try server.acceptInitial(originalDcidSlice);
+
+    try client.queueControlFrame(.ping);
+    try client.flushControl(.initial, 100);
+    const first = try client.takeOutput(a);
+    defer a.free(first);
+    try server.receiveDatagram(first, 101);
+    try std.testing.expectEqualSlices(u8, originalDcidSlice, server.initialDcid[0..server.initialDcidLen]);
+
+    // Receiving the server's first Initial teaches the client the server
+    // SCID. Subsequent Initial packets use it as the DCID but retain keys
+    // derived from the original client DCID.
+    try server.queueControlFrame(.ping);
+    try server.flushControl(.initial, 102);
+    const serverFlight = try server.takeOutput(a);
+    defer a.free(serverFlight);
+    try client.receiveDatagram(serverFlight, 103);
+
+    try client.queueControlFrame(.ping);
+    try client.flushControl(.initial, 104);
+    const second = try client.takeOutput(a);
+    defer a.free(second);
+    const parsed = try packetMod.parseLongHeader(second);
+    try std.testing.expect(!std.mem.eql(u8, parsed.header.dcid, originalDcidSlice));
+    try server.receiveDatagram(second, 105);
+    try std.testing.expectEqualSlices(u8, originalDcidSlice, server.initialDcid[0..server.initialDcidLen]);
 }
 
 test "server accepts the initial flight of an independent quic client" {
