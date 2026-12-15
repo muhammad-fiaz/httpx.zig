@@ -1,6 +1,8 @@
 # Example: FTP Download
 
-Downloads a file over FTP/FTPS with progress reporting and checksum verification.
+Attempts to download a file from an FTP server on `127.0.0.1:21`, with progress
+reporting and minimum-size verification. Run a compatible FTP service with the
+requested anonymous account and file to exercise the successful transfer path.
 
 ## Complete Example
 
@@ -20,7 +22,7 @@ pub fn main() !void {
         .user = "anonymous",
         .password = "anonymous@",
     }) catch |err| {
-        std.debug.print("FTP connection handled: {s}\n", .{@errorName(err)});
+        std.debug.print("FTP connection (expected without local FTP server): {s}\n", .{@errorName(err)});
         return;
     };
     defer ftp.deinit();
@@ -37,7 +39,7 @@ pub fn main() !void {
         return;
     };
 
-    std.debug.print("FTP download finished: {s} ({d} bytes)\n", .{ res.destination, res.downloadedBytes });
+    std.debug.print("FTP download finished: {s} ({d} bytes)\n", .{ httpx.client.download.destinationPath(&res), res.downloadedBytes });
 }
 ```
 
@@ -47,11 +49,12 @@ reuses them. The same client can download multiple files before `deinit`.
 ## Expected Output
 
 ```text
-==> Downloading file over FTP with progress and verification...
-FTP download finished: downloads/archive.tar.gz (12345 bytes)
+FTP connection (expected without local FTP server): ConnectionFailed
 ```
 
-Destinations, byte counts, and file sizes vary with the remote file; only the line format above is stable.
+When a local FTP service accepts the connection, transfer output depends on its
+credentials, remote file, and filesystem permissions. Without one, the example
+prints the connection error shown above and exits successfully.
 
 ## How to Run
 

@@ -557,13 +557,13 @@ pub const Connection = struct {
         const secrets = crypto.initialSecrets(keyDcid, self.version) catch return Error.TlsDriverFailed;
         const sp = &self.spaces[0];
         sp.keysTx = if (self.role == .client)
-            crypto.initialProtection(secrets, .client)
+            crypto.initialProtectionForVersion(secrets, .client, self.version)
         else
-            crypto.initialProtection(secrets, .server);
+            crypto.initialProtectionForVersion(secrets, .server, self.version);
         sp.keysRx = if (self.role == .client)
-            crypto.initialProtection(secrets, .server)
+            crypto.initialProtectionForVersion(secrets, .server, self.version)
         else
-            crypto.initialProtection(secrets, .client);
+            crypto.initialProtectionForVersion(secrets, .client, self.version);
     }
 
     /// Installs Handshake or 1-RTT keys provided by the TLS layer.
@@ -574,8 +574,8 @@ pub const Connection = struct {
         rxSecret: [32]u8,
     ) !void {
         const sp = &self.spaces[@backingInt(kind)];
-        var ktx = crypto.deriveProtectionKeys(txSecret);
-        var krx = crypto.deriveProtectionKeys(rxSecret);
+        var ktx = crypto.deriveProtectionKeysForVersion(txSecret, self.version);
+        var krx = crypto.deriveProtectionKeysForVersion(rxSecret, self.version);
         // AES-128-GCM suite for this build; HP key same width.
         _ = &ktx;
         _ = &krx;
@@ -604,17 +604,17 @@ pub const Connection = struct {
     pub fn initiateKeyUpdate(self: *Connection) Error!void {
         if (self.state != .established and self.state != .closing) return Error.InvalidState;
         const current = self.appTxSecret orelse return Error.TlsDriverFailed;
-        const next = crypto.nextApplicationSecret(current);
+        const next = crypto.nextApplicationSecretForVersion(current, self.version);
         self.appTxSecret = next;
-        self.spaces[2].keysTx = crypto.deriveProtectionKeys(next);
+        self.spaces[2].keysTx = crypto.deriveProtectionKeysForVersion(next, self.version);
         self.keyPhaseTx = !self.keyPhaseTx;
     }
 
     pub fn updateKeysForTesting(self: *Connection, secret: [32]u8) void {
         self.appTxSecret = secret;
         self.appRxSecret = secret;
-        self.spaces[2].keysTx = crypto.deriveProtectionKeys(secret);
-        self.spaces[2].keysRx = crypto.deriveProtectionKeys(secret);
+        self.spaces[2].keysTx = crypto.deriveProtectionKeysForVersion(secret, self.version);
+        self.spaces[2].keysRx = crypto.deriveProtectionKeysForVersion(secret, self.version);
         self.keyPhaseTx = false;
         self.keyPhaseRx = false;
         self.prevAppRxKeys = null;
@@ -623,7 +623,7 @@ pub const Connection = struct {
     }
 
     pub fn installZeroRttKeys(self: *Connection, secret: [32]u8, isTx: bool) void {
-        const keys = crypto.deriveProtectionKeys(secret);
+        const keys = crypto.deriveProtectionKeysForVersion(secret, self.version);
         if (isTx) {
             self.zeroRttKeysTx = keys;
         } else {
@@ -1660,12 +1660,9 @@ pub const Connection = struct {
                 self.retryOdcidLen = info.odcidLen;
                 @memcpy(self.origDcid[0..info.odcidLen], info.odcid[0..info.odcidLen]);
                 self.origDcidLen = info.odcidLen;
-            }
-            // Initial keys use the DCID carried in this packet, which is
-            // the Retry SCID after a token round trip.
-            if (self.initialDcidLen != parsed.header.dcid.len or
-                !std.mem.eql(u8, self.initialDcid[0..self.initialDcidLen], parsed.header.dcid))
-            {
+                // A validated Retry changes the DCID used to derive Initial
+                // keys. Ordinary client Initial retransmissions switch to
+                // the server's SCID but keep the original Initial keys.
                 @memcpy(self.initialDcid[0..parsed.header.dcid.len], parsed.header.dcid);
                 self.initialDcidLen = @intCast(parsed.header.dcid.len);
                 try self.installInitialKeys();
@@ -1831,8 +1828,8 @@ pub const Connection = struct {
         const opened = openShortProtected(dgram, self.scidLen, currentKeys, sp.largestAcked, &work, &pt, &phase) catch |firstErr| blk: {
             if (firstErr != Error.AuthenticationFailed and firstErr != Error.ProtocolViolation) return firstErr;
             if (self.appRxSecret) |secret| {
-                const nextSecret = crypto.nextApplicationSecret(secret);
-                const nextKeys = crypto.deriveProtectionKeys(nextSecret);
+                const nextSecret = crypto.nextApplicationSecretForVersion(secret, self.version);
+                const nextKeys = crypto.deriveProtectionKeysForVersion(nextSecret, self.version);
                 var nextPhase = false;
                 if (openShortProtected(dgram, self.scidLen, nextKeys, sp.largestAcked, &work, &pt, &nextPhase)) |next| {
                     self.prevAppRxKeys = sp.keysRx;
@@ -3073,7 +3070,7 @@ test "http3 request over quic loopback reaches handler and returns response" {
     defer srvD.incoming.deinit(a);
     defer srvD.peerFlight.deinit(a);
 
-    var client = try Connection.init(a, std.Io.Threaded.global_single_threaded.io(), .{});
+    var client = try Connection.init(a, std.Io.Threaded.global_single_threaded.io(), .{ .version = 0x6B3343CF });
     defer client.deinit();
     var server = try Connection.init(a, std.Io.Threaded.global_single_threaded.io(), .{
         .role = .server,
@@ -3084,6 +3081,8 @@ test "http3 request over quic loopback reaches handler and returns response" {
 
     try runTlsHandshake(a, client, server, &cliD, &srvD);
     try std.testing.expectEqual(State.established, client.state);
+    try std.testing.expectEqual(@as(u32, 0x6B3343CF), client.version);
+    try std.testing.expectEqual(@as(u32, 0x6B3343CF), server.version);
 
     var cliH3 = h3conn.Connection.init(a, .{ .role = .client });
     defer cliH3.deinit();
@@ -4295,6 +4294,47 @@ test "server discards initial packets below the 1200 byte minimum" {
     const out = try server.takeOutput(a);
     defer a.free(out);
     try std.testing.expectEqual(@as(usize, 0), out.len);
+}
+
+test "server keeps original Initial keys when the client switches to its SCID" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var client = try Connection.init(a, io, .{ .version = 0x6B3343CF });
+    defer client.deinit();
+    var server = try Connection.init(a, io, .{ .role = .server });
+    defer server.deinit();
+
+    try client.installInitialKeys();
+    var originalDcid: [20]u8 = undefined;
+    const originalDcidLen = client.dcidLen;
+    @memcpy(originalDcid[0..originalDcidLen], client.dcid[0..originalDcidLen]);
+    const originalDcidSlice = originalDcid[0..originalDcidLen];
+    try server.acceptInitial(originalDcidSlice);
+
+    try client.queueControlFrame(.ping);
+    try client.flushControl(.initial, 100);
+    const first = try client.takeOutput(a);
+    defer a.free(first);
+    try server.receiveDatagram(first, 101);
+    try std.testing.expectEqualSlices(u8, originalDcidSlice, server.initialDcid[0..server.initialDcidLen]);
+
+    // Receiving the server's first Initial teaches the client the server
+    // SCID. Subsequent Initial packets use it as the DCID but retain keys
+    // derived from the original client DCID.
+    try server.queueControlFrame(.ping);
+    try server.flushControl(.initial, 102);
+    const serverFlight = try server.takeOutput(a);
+    defer a.free(serverFlight);
+    try client.receiveDatagram(serverFlight, 103);
+
+    try client.queueControlFrame(.ping);
+    try client.flushControl(.initial, 104);
+    const second = try client.takeOutput(a);
+    defer a.free(second);
+    const parsed = try packetMod.parseLongHeader(second);
+    try std.testing.expect(!std.mem.eql(u8, parsed.header.dcid, originalDcidSlice));
+    try server.receiveDatagram(second, 105);
+    try std.testing.expectEqualSlices(u8, originalDcidSlice, server.initialDcid[0..server.initialDcidLen]);
 }
 
 test "server accepts the initial flight of an independent quic client" {

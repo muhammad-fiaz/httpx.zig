@@ -56,7 +56,7 @@ pub fn main() !void {
         return;
     };
 
-    std.debug.print("Update succeeded: {s} ({d} bytes)\n", .{ res.destination, res.downloadedBytes });
+    std.debug.print("Update succeeded: {s} ({d} bytes)\n", .{ httpx.client.download.destinationPath(&res), res.downloadedBytes });
 
     server.requestShutdown();
     thread.join();
@@ -66,11 +66,11 @@ pub fn main() !void {
 ## Expected Output
 
 ```text
-==> Updating local application asset from https://ontheline.trincoll.edu/images/bookdown/sample-local-pdf.pdf with rollback backup...
-Update succeeded: downloads/app-asset.pdf (12345 bytes)
+Update succeeded: downloads/app-asset.pdf (65536 bytes)
 ```
 
-Destinations, byte counts, and file sizes vary with the remote file; only the line format above is stable.
+The loopback handler returns exactly 64 KiB. The destination can be affected by
+filesystem permissions and by an existing asset or backup file.
 
 ## How to Run
 

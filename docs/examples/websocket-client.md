@@ -5,6 +5,8 @@ resolves DNS, connects, authenticates, exchanges messages, and closes.
 
 ```zig
 //! WebSocket client over loopback using `httpx.websocket.Client`.
+//!
+//! Build with: `zig build example-websocket-client`
 
 const std = @import("std");
 const httpx = @import("httpx");

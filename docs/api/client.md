@@ -107,8 +107,8 @@ const apiKey = envStore.get("MY_API_KEY");
 | `timeoutMs` | `?u64` | `null` | Default request timeout in milliseconds. |
 | `followRedirects` | `bool` | `true` | Whether to automatically follow redirects. |
 | `maxRedirects` | `u8` | `10` | Maximum redirects to follow per request. |
-| `maxRetries` | `u32` | `0` | Retry attempts for failed requests (`0` = disabled). |
-| `retryMs` | `u64` | `1000` | Base delay between retries in milliseconds. |
+| `maxRetries` | `u32` | `0` | Retry attempts for failed requests (`0` = disabled; maximum `100`). |
+| `retryMs` | `u64` | `1000` | Initial exponential-backoff delay in milliseconds; each scheduled delay is capped at 60 seconds. |
 | `retryStatusCodes` | `[]const u16` | `&.{ 502, 503, 504 }` | Status codes that trigger a retry. |
 | `retryUnsafeMethods` | `bool` | `false` | Also retry POST, PATCH, and CONNECT; leave false unless the server deduplicates. |
 | `earlyData` | `EarlyDataOptions` | `{}` | Default 0-RTT early-data settings. |
@@ -127,6 +127,38 @@ const apiKey = envStore.get("MY_API_KEY");
 | `eventCallback` | `?ClientEventCallback` | `null` | Application callback for client events (silent by default). |
 
 If you do not set a field, the implicit default value is used. `.{}` is the safe default.
+
+Retries are limited to connection, DNS, timeout, read, and write failures and
+the configured response statuses. Invalid URLs, certificate failures, and
+protocol errors are returned immediately. Delays grow exponentially from
+`retryMs`, up to 60 seconds, and are checked for cancellation every 25 ms.
+For retryable responses, valid `Retry-After` delta-seconds and HTTP-date
+values take precedence over the exponential delay, subject to the same cap.
+HTTP-date parsing accepts IMF-fixdate, obsolete RFC 850 dates, and asctime
+dates. RFC 850 two-digit years use the HTTP 50-year interpretation rule.
+Retries are restricted to idempotent methods unless `retryUnsafeMethods` is
+enabled. A streamed `BodySource` is replayed only when it supplies a working
+reset callback; otherwise the first response or transport error is returned
+without retrying. This applies even when retrying an unsafe method is enabled.
+
+The same retry settings can be overridden for one buffered or streaming
+request. Omitted fields and typed `null` values inherit the client setting;
+request values replace the corresponding setting:
+
+```zig
+var res = try client.get(url, .{
+    .maxRetries = 2,
+    .retryMs = 250,
+    .retryStatusCodes = &.{ 502, 503 },
+});
+defer res.deinit();
+```
+
+Per-request `maxRetries` is limited to 100. Streaming requests retry only
+before returning the response stream; failures while the caller reads an
+already returned stream cannot be replayed.
+Values above the retry limit fail with `error.InvalidRequestOptions` before
+opening a connection.
 
 HTTPS requests verify the server certificate against system trust roots by
 default, including when `tls` is omitted or null. TLS truncation is rejected
@@ -215,6 +247,7 @@ All methods are URL-first (`url`, then options):
 | `options(url, options)` | HTTP OPTIONS request |
 | `request(url, options)` | Generic request (method set via `options.method`) |
 | `requestStream(url, options)` | Streaming request returning `ResponseStream` (incremental on HTTP/1.1) |
+| `batch(requests, options)` | Execute multiple requests, multiplexing same-origin HTTP/2 or HTTP/3 when no retry attempts are enabled |
 | `builder(method, url)` | Start a fluent `RequestBuilder` for chained request construction |
 | `download(url, options)` | Streaming file download with resume/verify (destination via `options.path`) |
 | `lookupFileInfo(url, options)` | Remote metadata without body download |
@@ -235,6 +268,22 @@ All methods are URL-first (`url`, then options):
 
 Request option names are checked at compile time; misspelled top-level options
 are compile errors. Put custom names in `.headers` or `.query` maps.
+`graphql` forwards supported transport, cancellation, redirect, response-size,
+and retry options while retaining its generated JSON body and default JSON
+headers unless caller headers replace them. The fluent builder exposes
+`maxRetries`, `retryMs`, `retryStatusCodes`, and `retryUnsafeMethods` setters;
+omitted builder retry values inherit the client configuration.
+
+`Client.batch` accepts protocol selection (`httpVersion`, `http10`, `http11`,
+`http2`, or `http3`), TLS settings, and the four retry policy options. Each
+`BatchRequest` contains its method, URL, optional body, headers, and optional
+per-request TLS settings. Batch-level TLS fields override only the specified
+client defaults; omitted or null fields inherit. A per-request TLS value
+selects that request's TLS policy. Requests with a TLS policy that differs
+from the batch policy use the regular request path; compatible same-origin
+HTTP/2 or HTTP/3 requests can be multiplexed when retries are disabled. Batches
+with retries enabled use the regular per-request path so each result honors
+the retry and replay rules.
 
 ### Cookie Jar API
 
@@ -345,6 +394,12 @@ optional fields fall back to client-level defaults.
 | `proxy` | `?[]const u8` | `null` | Per-request proxy URL override. |
 | `earlyData` | inline `.{}` | `{}` | Per-request 0-RTT early-data settings (`.enabled`, `.allowUnsafeMethods`). |
 | `cancel` | `*const std.atomic.Value(bool)` | `null` | Cooperative cancellation flag. |
+
+For protocol aliases, a non-null per-request flag overrides that flag in the
+client configuration. Setting a flag to `false` disables that protocol for
+the request and lets the remaining client protocol preferences apply; if no
+version is selected, the request uses `.auto`. A non-null `httpVersion` takes
+precedence over the aliases, while `null` inherits the client defaults.
 
 Pass request fields directly to the operation:
 

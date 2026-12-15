@@ -68,7 +68,7 @@ pub fn main() !void {
             return;
         };
 
-        std.debug.print("Successfully downloaded to {s} ({d} bytes)\n", .{ dlRes.destination, dlRes.downloadedBytes });
+        std.debug.print("Successfully downloaded to {s} ({d} bytes)\n", .{ httpx.client.download.destinationPath(&dlRes), dlRes.downloadedBytes });
     }
 
     server.requestShutdown();
@@ -79,12 +79,14 @@ pub fn main() !void {
 ## Expected Output
 
 ```text
-==> Downloading with SHA256SUMS file parsing & verification...
 Parsed hash for sample-local-pdf.pdf: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
-Successfully downloaded to downloads/sample-local-pdf.pdf (12345 bytes)
+Successfully downloaded to downloads/sample-local-pdf.pdf (65536 bytes)
 ```
 
-The destination path, byte count, and file size vary with the remote file; only the line format above is stable.
+The loopback handler returns exactly 64 KiB. Note that the manifest hash in
+this example is illustrative; it is not the SHA-256 digest of the generated
+64 KiB response body, and the example currently parses but does not compare it
+with the downloaded content.
 
 ## How to Run
 

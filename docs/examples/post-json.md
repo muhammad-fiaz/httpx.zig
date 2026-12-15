@@ -50,7 +50,7 @@ pub fn main() !void {
     });
     defer response.deinit();
 
-    std.debug.print("Status: {d}\n", .{response.status});
+    std.debug.print("POST /post -> Status: {d}\n", .{response.status});
     std.debug.print("Body: {s}\n", .{response.bytes()});
 }
 ```
@@ -58,8 +58,8 @@ pub fn main() !void {
 ## Expected Output
 
 ```text
-Status: 200
-Body: {"json":{"name":"Alice","role":"developer"},...}
+POST /post -> Status: 200
+Body: {"status":"created","received":{"name":"Alice","role":"developer"}}
 ```
 
 The status code and echoed body depend on the remote server's response; the body shape varies with what the server echoes back.

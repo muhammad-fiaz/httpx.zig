@@ -73,7 +73,8 @@ pub fn main() !void {
 }
 
 fn healthCheck(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
-    return ctx.json(.{ .status = "healthy", .timestamp = std.time.timestamp() });
+    const timestamp = std.Io.Clock.real.now(ctx.io).toSeconds();
+    return ctx.json(.{ .status = "healthy", .timestamp = timestamp });
 }
 
 fn dataHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {

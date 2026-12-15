@@ -56,7 +56,11 @@ pub fn main() !void {
     std.debug.print("Remote File Metadata:\n", .{});
     std.debug.print("  - Status:           {d}\n", .{info.status});
     std.debug.print("  - File Name:        {s}\n", .{info.fileName()});
-    std.debug.print("  - File Size:        {?d} bytes ({s})\n", .{ info.fileSize, info.formatSize(&sizeBuf) });
+    if (info.fileSize) |sz| {
+        std.debug.print("  - File Size:        {d} bytes ({s})\n", .{ sz, info.formatSize(&sizeBuf) });
+    } else {
+        std.debug.print("  - File Size:        unknown\n", .{});
+    }
     std.debug.print("  - Content Type:     {?s}\n", .{info.contentType()});
     std.debug.print("  - Accepts Ranges:   {any}\n", .{info.acceptsRanges});
     std.debug.print("  - ETag:             {?s}\n", .{info.etag()});
@@ -70,18 +74,18 @@ pub fn main() !void {
 ## Expected Output
 
 ```text
-==> Inspecting remote file info without downloading: https://ontheline.trincoll.edu/images/bookdown/sample-local-pdf.pdf
 Remote File Metadata:
   - Status:           200
   - File Name:        sample-local-pdf.pdf
-  - File Size:        12345 bytes (12.1 KiB)
+  - File Size:        unknown
   - Content Type:     application/pdf
   - Accepts Ranges:   true
-  - ETag:             "abc123"
-  - Last-Modified:    Wed, 01 Jan 2025 00:00:00 GMT
+  - ETag:             "etag-xyz"
+  - Last-Modified:    Wed, 21 Oct 2026 07:28:00 GMT
 ```
 
-Status, sizes, ETags, and timestamps vary with the remote server and file; only the line format above is stable. Missing headers print as `null`.
+The example serves this metadata from an in-process loopback server. Its HEAD
+response has no content length, so the file size is reported as unknown.
 
 ## How to Run
 

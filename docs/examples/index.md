@@ -69,6 +69,7 @@ zig build build-all-examples
 ## 3. HTTP Protocols (HTTP/1.0, HTTP/1.1, HTTP/2, HTTP/3)
 
 - [HTTP/1.0 Client](/examples/http10-client) - Legacy HTTP/1.0 client with close-delimited transfers.
+- [HTTP/1.0 Server](/examples/http10-server) - HTTP/1.0-only server with a checked loopback request.
 - [HTTP/1.1 Client](/examples/http11-client) - Dedicated HTTP/1.1 client with keep-alive and chunked encoding.
 - [HTTP/1.1 Server](/examples/http11-server) - Dedicated HTTP/1.1 server with persistent socket connections.
 - [HTTP/2 Client](/examples/http2-client) - Cleartext and TLS HTTP/2 client runtime.
@@ -90,7 +91,6 @@ zig build build-all-examples
 
 - [TLS Server](/examples/tls-server) - Custom TLS 1.3 server with certificate and private key loading.
 - [HTTPS Client](/examples/https-client) - HTTPS requests with CA bundle verification.
-- [TLS 1.2 Client](/examples/tls12-client) - Explicit TLS 1.2 handshake and backward-compatible cipher suites.
 - [TLS 1.3 Client](/examples/tls13-client) - Modern TLS 1.3 client with ChaCha20-Poly1305 and AES-GCM.
 - [Mutual TLS (mTLS)](/examples/tls-mtls) - Client certificate authentication and mutual identity verification.
 - [TLS GET](/examples/tls-get) - Lightweight secure GET over loopback.

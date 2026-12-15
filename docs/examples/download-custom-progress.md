@@ -24,7 +24,12 @@ const DownloadObserver = struct {
         };
         const reset = "\x1b[0m";
 
-        std.debug.print("[Observer Task {d}] State: {s}{s}{s} | Progress: {d:.1}% ({d} bytes) | Speed: {d:.2} KB/s | ETA: {?d}s\n", .{
+        var etaBuf: [24]u8 = undefined;
+        const etaStr = if (info.etaSeconds) |s|
+            std.fmt.bufPrint(&etaBuf, "{d}s", .{s}) catch "unknown"
+        else
+            "unknown";
+        std.debug.print("[Observer Task {d}] State: {s}{s}{s} | Progress: {d:.1}% ({d} bytes) | Speed: {d:.2} KB/s | ETA: {s}\n", .{
             self.taskId,
             stateColor,
             @tagName(info.state),
@@ -32,7 +37,7 @@ const DownloadObserver = struct {
             pct,
             info.downloadedBytes,
             info.speedBps / 1024.0,
-            info.etaSeconds,
+            etaStr,
         });
     }
 };
@@ -130,18 +135,18 @@ pub fn main() !void {
 ## Expected Output
 
 ```text
-==> Downloading https://httpbun.com/bytes/90 with custom progress callback observer...
-[Observer Task 101] State: downloading | Progress: 50.0% (45 bytes) | Speed: 12.50 KB/s | ETA: 0s
-[Observer Task 101] State: completed | Progress: 100.0% (90 bytes) | Speed: 15.00 KB/s | ETA: 0s
-
-==> Testing 404 Not Found error handling on https://httpbun.com/status/404...
-Correctly caught error for 404: HttpStatus404
-
-==> Testing invalid URL error handling...
-Correctly caught network/URL error: DnsResolutionFailed
+[Observer Task 101] State: starting | Progress: 0.0% (0 bytes) | Speed: 0.00 KB/s | ETA: unknown
+[Observer Task 101] State: downloading | Progress: 100.0% (90 bytes) | Speed: <measured> KB/s | ETA: unknown
+[Observer Task 101] State: completed | Progress: 100.0% (90 bytes) | Speed: 0.00 KB/s | ETA: 0s
+Correctly caught error for 404: FileNotFound
+Correctly caught network/URL error: ConnectionFailed
 ```
 
-Percentages, byte counts, speeds, ETA values, and exact error names vary with network conditions and timing; only the line format above is stable. (ANSI color codes around the state name are omitted here for readability.)
+The example uses loopback handlers for the 90-byte success body and 404 case,
+then tries an intentionally invalid host. Progress callbacks are emitted at
+runtime; measured speed, ETA, and ANSI colors depend on the transfer and
+terminal. The 404 and invalid-host error names can vary with platform/network
+setup; the output above records one observed run (ANSI codes omitted).
 
 ## How to Run
 

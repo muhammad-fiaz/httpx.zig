@@ -12,6 +12,8 @@ HTTPX ships an in-tree benchmark suite (`bench/main.zig`, run with `zig build be
 
 The harness copies each result into a Markdown table at the end of the run, which is what the tables below contain.
 
+The detailed tables and subsystem notes below are the archived `0.2.5` run from `2026-11-08`. The newer `0.2.6` snapshot, measured with Zig `0.17.1`, is published on the [documentation home page](/).
+
 ---
 
 ## 1. Test Environment

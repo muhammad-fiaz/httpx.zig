@@ -38,6 +38,7 @@ const semanticsMod = @import("../protocols/http1/semantics.zig");
 const writerMod = @import("../protocols/http1/writer.zig");
 const tlsTransport = @import("../protocols/tls/tlsTransport.zig");
 const tlsClientMod = @import("../protocols/tls/tlsClient.zig");
+const alpnMod = @import("../protocols/tls/alpn.zig");
 const http2Transport = @import("../protocols/http2/transport.zig");
 const poolNs = @import("pool/connectionPool.zig");
 const Pool = poolNs.Pool;
@@ -465,6 +466,8 @@ pub const Error = error{
     InvalidRequestBody,
     /// The client configuration failed schema validation.
     InvalidConfig,
+    /// A per-request option failed validation.
+    InvalidRequestOptions,
     /// A `.json` payload could not be encoded by its schema.
     InvalidJsonBody,
     /// GraphQL variables were not valid JSON.
@@ -1743,9 +1746,9 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
             // per-request options; the connection it returns is
             // self-contained and outlives the owner. Transport selection
             // preserves the historical routing exactly: mutual TLS over
-            // HTTP/1.x uses the native transport offering http/1.1 only
-            // (anything else fails loudly, never silently downgraded);
-            // plain HTTP/1.x uses the standard transport.
+            // HTTP/1.x uses the native transport for mutual TLS and offers
+            // the selected HTTP/1.x version through ALPN; plain HTTP/1.x uses
+            // the standard transport.
             var tlsOwner = tlsClientMod.Client.init(a, io, .{}) catch |err| {
                 return mapNativeTlsError(err);
             };
@@ -1753,13 +1756,14 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
             const box = a.create(tlsClientMod.Client.Connection) catch return Error.OutOfMemory;
             errdefer a.destroy(box);
             const wantNative = opts.clientCertPem != null and resolvedVer != .http2;
+            const h1Alpn = [_]alpnMod.Protocol{if (resolvedVer == .http10) .@"http/1.0" else .@"http/1.1"};
             box.* = tlsOwner.connect(&tcpSock, hostCopy[0..hl], .{
                 .verify = opts.verify,
                 .caPem = opts.caPem,
                 .caBundle = opts.caBundle,
                 .clientCertPem = opts.clientCertPem,
                 .clientKeyPem = opts.clientKeyPem,
-                .alpn = if (wantNative) &.{.@"http/1.1"} else null,
+                .alpn = if (wantNative) &h1Alpn else null,
                 .transport = if (wantNative) .native else .std,
                 .allowTruncation = opts.allowTruncation,
             }) catch |err| {
@@ -1769,7 +1773,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
             transport = .{ .tls = box };
             if (wantNative) {
                 const negotiated = box.alpn();
-                if (negotiated != null and negotiated.? != .@"http/1.1") {
+                if (negotiated != null and negotiated.? != h1Alpn[0]) {
                     return Error.AlpnNegotiationFailed;
                 }
             }
@@ -3192,18 +3196,20 @@ test "HTTP/1.0 request serialization and keep-alive pooling" {
     const th = try std.Thread.spawn(.{}, Srv.run, .{ &listener, &rec, io });
     defer th.join();
 
-    var client = @import("httpClient.zig").Client.init(a, io, .{ .httpVersion = .http10 });
+    // The client default is HTTP/1.1; both calls explicitly select HTTP/1.0
+    // to prove a per-request version overrides the configured default.
+    var client = @import("httpClient.zig").Client.init(a, io, .{ .httpVersion = .http11 });
     defer client.deinit();
 
     const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/x", .{port});
     defer a.free(url);
 
-    var r1 = try client.get(url, .{});
+    var r1 = try client.get(url, .{ .httpVersion = .http10 });
     defer r1.deinit();
     try std.testing.expectEqual(@as(u16, 200), r1.status);
     try std.testing.expectEqual(@as(u64, 0), client.pool.statsSnapshot().released);
 
-    var r2 = try client.get(url, .{});
+    var r2 = try client.get(url, .{ .httpVersion = .http10 });
     defer r2.deinit();
     try std.testing.expectEqual(@as(u16, 200), r2.status);
     try std.testing.expectEqual(@as(u64, 0), client.pool.statsSnapshot().hits);

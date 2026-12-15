@@ -62,7 +62,7 @@ pub fn main() !void {
     std.debug.print("Download status: resumed={any}, downloaded={d} bytes to {s}\n", .{
         result.resumed,
         result.downloadedBytes,
-        result.destination,
+        httpx.client.download.destinationPath(&result),
     });
 
     server.requestShutdown();
@@ -73,11 +73,11 @@ pub fn main() !void {
 ## Expected Output
 
 ```text
-==> Downloading https://ontheline.trincoll.edu/images/bookdown/sample-local-pdf.pdf with Range resume policy (.resumePartial)...
-Download status: resumed=false, downloaded=12345 bytes to downloads/resumable-sample.pdf
+Download status: resumed=false, downloaded=2048 bytes to downloads/resumable-sample.pdf
 ```
 
-The `resumed` flag, byte count, and destination vary with local partial-file state and the remote file; only the line format above is stable.
+The loopback server returns 2048 bytes. The first run reports `resumed=false`;
+later runs may report a resumed transfer if a partial destination file exists.
 
 ## How to Run
 
