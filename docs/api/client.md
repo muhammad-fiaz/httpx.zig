@@ -128,6 +128,11 @@ const apiKey = envStore.get("MY_API_KEY");
 
 If you do not set a field, the implicit default value is used. `.{}` is the safe default.
 
+Retries are restricted to idempotent methods unless `retryUnsafeMethods` is
+enabled. A streamed `BodySource` is replayed only when it supplies a working
+reset callback; otherwise the first response or transport error is returned
+without retrying. This applies even when retrying an unsafe method is enabled.
+
 HTTPS requests verify the server certificate against system trust roots by
 default, including when `tls` is omitted or null. TLS truncation is rejected
 unless explicitly enabled with `TlsOptions.allowTruncation`; set

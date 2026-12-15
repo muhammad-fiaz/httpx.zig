@@ -430,6 +430,18 @@ fn extractBodySource(opts: anytype) ?req.BodySource {
     return null;
 }
 
+fn requestBodyCanReplay(opts: anytype) bool {
+    const source = extractBodySource(opts) orelse return true;
+    return source.canReset();
+}
+
+fn resetRequestBody(opts: anytype) bool {
+    const source = extractBodySource(opts) orelse return true;
+    if (!source.canReset()) return false;
+    source.reset() catch return false;
+    return true;
+}
+
 fn extractCancel(opts: anytype) ?*const std.atomic.Value(bool) {
     const O = @TypeOf(opts);
     if (@hasField(O, "cancel")) {
@@ -1474,14 +1486,16 @@ pub const Client = struct {
         const maxAttempts = @as(u64, self.config.maxRetries) + 1;
         // RFC 9110 Section 9.2.2: only idempotent methods may be replayed
         // automatically. POST/PATCH/CONNECT need an explicit opt-in.
-        const canReplay = self.config.retryUnsafeMethods or switch (method) {
+        const methodCanReplay = self.config.retryUnsafeMethods or switch (method) {
             .GET, .HEAD, .OPTIONS, .TRACE, .PUT, .DELETE => true,
             .POST, .PATCH, .CONNECT => false,
         };
+        const canReplay = methodCanReplay and requestBodyCanReplay(opts);
         while (@as(u64, attempt) < maxAttempts) : (attempt += 1) {
             var result = self.doRequestInner(false, method, urlOverride, opts) catch |err| {
                 const retryNumber = @as(u64, attempt) + 1;
                 if (!canReplay or retryNumber >= maxAttempts) return err;
+                if (!resetRequestBody(opts)) return err;
                 clock.sleepMillis(self.io, retryDelayMs(self.config.retryMs, retryNumber));
                 continue;
             };
@@ -1495,6 +1509,7 @@ pub const Client = struct {
                     }
                 }
                 if (shouldRetry) {
+                    if (!resetRequestBody(opts)) return result;
                     result.deinit();
                     clock.sleepMillis(self.io, retryDelayMs(self.config.retryMs, retryNumber));
                     continue;
@@ -3575,6 +3590,85 @@ test "client retries a configured transient response for an idempotent request" 
     thread.join();
     joined = true;
     try std.testing.expect(serverResult == null);
+}
+
+test "retryUnsafeMethods does not replay a non-resettable request body" {
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+    var listener = try tcp.Listener.bind(ctx.io, 0);
+    const port = listener.localPort();
+
+    const Acceptor = struct {
+        fn run(lst: *tcp.Listener, io: std.Io, out: *?anyerror) void {
+            var conn = lst.accept(io) catch |err| {
+                out.* = err;
+                return;
+            };
+            defer conn.close();
+
+            var request: [4096]u8 = undefined;
+            var used: usize = 0;
+            while (std.mem.indexOf(u8, request[0..used], "payload") == null) {
+                if (used == request.len) {
+                    out.* = error.RequestTooLarge;
+                    return;
+                }
+                const n = conn.read(request[used..]) catch |err| {
+                    out.* = err;
+                    return;
+                };
+                if (n == 0) {
+                    out.* = error.UnexpectedEof;
+                    return;
+                }
+                used += n;
+            }
+            conn.writeAll("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch |err| {
+                out.* = err;
+                return;
+            };
+            out.* = null;
+        }
+    };
+    var serverResult: ?anyerror = error.NotRun;
+    const thread = try std.Thread.spawn(.{}, Acceptor.run, .{ &listener, ctx.io, &serverResult });
+    var joined = false;
+    defer {
+        listener.close(ctx.io);
+        if (!joined) thread.join();
+    }
+
+    const Producer = struct {
+        fn read(ptr: *anyopaque, buf: []u8) anyerror!usize {
+            const pos: *usize = @ptrCast(@alignCast(ptr));
+            const body = "payload";
+            if (pos.* >= body.len) return 0;
+            const n = @min(buf.len, body.len - pos.*);
+            @memcpy(buf[0..n], body[pos.* .. pos.* + n]);
+            pos.* += n;
+            return n;
+        }
+    };
+    var bodyPosition: usize = 0;
+    const bodySource: req.BodySource = .{
+        .ptr = &bodyPosition,
+        .readFn = Producer.read,
+        .contentLength = "payload".len,
+    };
+
+    var client = Client.init(a, ctx.io, .{ .maxRetries = 1, .retryMs = 0, .retryUnsafeMethods = true });
+    errdefer client.deinit();
+    var urlBuf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/upload", .{port});
+    var response = try client.post(url, .{ .body = bodySource, .httpVersion = .http11, .timeoutMs = 2_000 });
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u16, 503), response.status);
+    try std.testing.expect(serverResult == null);
+
+    client.deinit();
+    thread.join();
+    joined = true;
 }
 
 test "normalizeMethod enum and string literals" {
