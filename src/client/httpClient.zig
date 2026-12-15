@@ -166,6 +166,52 @@ fn retryDelayMs(baseMs: u64, retryNumber: u64) u64 {
     return delay;
 }
 
+fn parseHttpDateSeconds(value: []const u8) ?u64 {
+    if (value.len != 29 or value[3] != ',' or value[4] != ' ' or value[7] != ' ' or
+        value[11] != ' ' or value[16] != ' ' or value[19] != ':' or value[22] != ':' or
+        value[25] != ' ' or !std.mem.eql(u8, value[26..29], "GMT")) return null;
+
+    const weekday: u3 = if (std.mem.eql(u8, value[0..3], "Mon")) 1 else if (std.mem.eql(u8, value[0..3], "Tue")) 2 else if (std.mem.eql(u8, value[0..3], "Wed")) 3 else if (std.mem.eql(u8, value[0..3], "Thu")) 4 else if (std.mem.eql(u8, value[0..3], "Fri")) 5 else if (std.mem.eql(u8, value[0..3], "Sat")) 6 else if (std.mem.eql(u8, value[0..3], "Sun")) 7 else return null;
+    const day = std.fmt.parseInt(u8, value[5..7], 10) catch return null;
+    const month: u4 = if (std.mem.eql(u8, value[8..11], "Jan")) 1 else if (std.mem.eql(u8, value[8..11], "Feb")) 2 else if (std.mem.eql(u8, value[8..11], "Mar")) 3 else if (std.mem.eql(u8, value[8..11], "Apr")) 4 else if (std.mem.eql(u8, value[8..11], "May")) 5 else if (std.mem.eql(u8, value[8..11], "Jun")) 6 else if (std.mem.eql(u8, value[8..11], "Jul")) 7 else if (std.mem.eql(u8, value[8..11], "Aug")) 8 else if (std.mem.eql(u8, value[8..11], "Sep")) 9 else if (std.mem.eql(u8, value[8..11], "Oct")) 10 else if (std.mem.eql(u8, value[8..11], "Nov")) 11 else if (std.mem.eql(u8, value[8..11], "Dec")) 12 else return null;
+    const year = std.fmt.parseInt(u16, value[12..16], 10) catch return null;
+    const hour = std.fmt.parseInt(u8, value[17..19], 10) catch return null;
+    const minute = std.fmt.parseInt(u8, value[20..22], 10) catch return null;
+    const second = std.fmt.parseInt(u8, value[23..25], 10) catch return null;
+
+    if (day == 0 or hour > 23 or minute > 59 or second > 59) return null;
+    const monthEnum: std.time.epoch.Month = @fromBackingInt(@intCast(month));
+    if (day > std.time.epoch.getDaysInMonth(year, monthEnum)) return null;
+    if (year < std.time.epoch.epoch_year) return null;
+
+    var days: u64 = 0;
+    var y: u16 = std.time.epoch.epoch_year;
+    while (y < year) : (y += 1) days += std.time.epoch.getDaysInYear(y);
+    var m: u4 = 1;
+    while (m < month) : (m += 1) days += std.time.epoch.getDaysInMonth(year, @fromBackingInt(@intCast(m)));
+    days += day - 1;
+    // 1970-01-01 was Thursday. Validate that the weekday agrees with the
+    // calendar date; malformed dates must not influence the retry schedule.
+    const actualWeekday: u3 = @intCast(@mod(days + 3, 7) + 1);
+    if (weekday != actualWeekday) return null;
+    return days * std.time.epoch.secs_per_day + @as(u64, hour) * 3600 + @as(u64, minute) * 60 + second;
+}
+
+fn retryAfterDelayMs(value: []const u8, nowSeconds: u64) ?u64 {
+    if (value.len == 0) return null;
+    var deltaSeconds: u64 = undefined;
+    if (std.ascii.isDigit(value[0])) {
+        deltaSeconds = std.fmt.parseInt(u64, value, 10) catch return null;
+    } else if (std.ascii.isWhitespace(value[0])) {
+        return null;
+    } else {
+        const targetSeconds = parseHttpDateSeconds(value) orelse return null;
+        deltaSeconds = targetSeconds -| nowSeconds;
+    }
+    const delayMs = std.math.mul(u64, deltaSeconds, 1000) catch maxRetryDelayMs;
+    return @min(delayMs, maxRetryDelayMs);
+}
+
 fn retryableRequestError(err: Error) bool {
     return switch (err) {
         error.ConnectFailed, error.DnsFailed, error.Timeout, error.ReadFailed, error.WriteFailed => true,
@@ -1541,8 +1587,13 @@ pub const Client = struct {
                 if (shouldRetry) {
                     if (requestCancelled(opts)) return result;
                     if (!resetRequestBody(opts)) return result;
+                    const retryAfterMs = if (result.header("Retry-After")) |value|
+                        retryAfterDelayMs(value, @intCast(@max(0, std.Io.Clock.real.now(self.io).toSeconds())))
+                    else
+                        null;
                     result.deinit();
-                    if (!waitRetryDelay(self.io, retryDelayMs(self.config.retryMs, retryNumber), extractCancel(opts))) return Error.Cancelled;
+                    const delayMs = retryAfterMs orelse retryDelayMs(self.config.retryMs, retryNumber);
+                    if (!waitRetryDelay(self.io, delayMs, extractCancel(opts))) return Error.Cancelled;
                     continue;
                 }
             }
@@ -3548,6 +3599,20 @@ test "retry delay is bounded without overflowing" {
     try std.testing.expectEqual(maxRetryDelayMs, retryDelayMs(std.math.maxInt(u64), 2));
 }
 
+test "Retry-After accepts delta-seconds and IMF-fixdate within the delay cap" {
+    try std.testing.expectEqual(maxRetryDelayMs, retryAfterDelayMs("999999", 100).?);
+    try std.testing.expectEqual(@as(u64, 3000), retryAfterDelayMs("3", 100).?);
+    try std.testing.expect(retryAfterDelayMs("18446744073709551616", 100) == null);
+    try std.testing.expect(retryAfterDelayMs(" 3", 100) == null);
+    try std.testing.expectEqual(@as(u64, 0), retryAfterDelayMs("Sun, 06 Nov 1994 08:49:37 GMT", 784111777).?);
+    try std.testing.expectEqual(@as(u64, 0), retryAfterDelayMs("Sun, 06 Nov 1994 08:49:37 GMT", 784111778).?);
+    try std.testing.expectEqual(@as(u64, 1000), retryAfterDelayMs("Sun, 06 Nov 1994 08:49:37 GMT", 784111776).?);
+    try std.testing.expect(retryAfterDelayMs("Mon, 06 Nov 1994 08:49:37 GMT", 0) == null);
+    try std.testing.expect(retryAfterDelayMs("Sun, 31 Feb 1994 08:49:37 GMT", 0) == null);
+    try std.testing.expect(retryAfterDelayMs("Sun, 06 Nov 1994 08:49:60 GMT", 0) == null);
+    try std.testing.expect(retryAfterDelayMs("not a date", 0) == null);
+}
+
 test "retry policy excludes permanent client errors and respects cancellation" {
     try std.testing.expect(retryableRequestError(Error.ConnectFailed));
     try std.testing.expect(retryableRequestError(Error.Timeout));
@@ -3605,7 +3670,7 @@ test "client retries a configured transient response for an idempotent request" 
                 }
 
                 const response = if (attempt == 0)
-                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 else
                     "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
                 conn.writeAll(response) catch |err| {
@@ -3628,10 +3693,14 @@ test "client retries a configured transient response for an idempotent request" 
     errdefer client.deinit();
     var urlBuf: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/retry", .{port});
+    const retryStartedAt = clock.monotonicMillis(ctx.io);
     var response = try client.get(url, .{ .httpVersion = .http11, .timeoutMs = 2_000 });
+    const retryElapsedMs = clock.monotonicMillis(ctx.io) - retryStartedAt;
     defer response.deinit();
     try std.testing.expectEqual(@as(u16, 200), response.status);
     try std.testing.expectEqualStrings("ok", response.body);
+    // Retry-After takes precedence over a zero configured exponential delay.
+    try std.testing.expect(retryElapsedMs >= 800);
 
     client.deinit();
     thread.join();

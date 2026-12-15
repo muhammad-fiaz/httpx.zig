@@ -132,6 +132,8 @@ Retries are limited to connection, DNS, timeout, read, and write failures and
 the configured response statuses. Invalid URLs, certificate failures, and
 protocol errors are returned immediately. Delays grow exponentially from
 `retryMs`, up to 60 seconds, and are checked for cancellation every 25 ms.
+For retryable responses, valid `Retry-After` delta-seconds and IMF-fixdate
+values take precedence over the exponential delay, subject to the same cap.
 Retries are restricted to idempotent methods unless `retryUnsafeMethods` is
 enabled. A streamed `BodySource` is replayed only when it supplies a working
 reset callback; otherwise the first response or transport error is returned
