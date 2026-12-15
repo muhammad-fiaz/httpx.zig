@@ -946,6 +946,7 @@ pub const Client = struct {
         .http11 = z.optional(z.boolean(.{})),
         .http2 = z.optional(z.boolean(.{})),
         .http3 = z.optional(z.boolean(.{})),
+        .tls = z.optional(req.TlsOptionsSchema),
         .maxRetries = z.optional(z.integer(u32, .{ .max = 100 })),
         .retryMs = z.optional(z.integer(u64, .{})),
         .retryStatusCodes = z.optional(z.array(z.integer(u16, .{}), .{})),
@@ -960,6 +961,7 @@ pub const Client = struct {
                 @compileError("unknown client batch option `." ++ name ++ "`; available options are " ++ @typeName(BatchOptions));
             }
         }
+        if (@hasField(Options, "tls")) validateNestedOptions("TLS", @FieldType(Options, "tls"), req.TlsOptions);
     }
 
     pub const BatchResult = union(enum) {
@@ -1012,8 +1014,8 @@ pub const Client = struct {
             }
         }
 
-        if (retry.maxRetries == 0 and wantH2 and requests.len > 1) {
-            if (try self.tryBatchHttp2Multiplex(requests, results)) {
+        if (retry.maxRetries == 0 and sameTls and wantH2 and requests.len > 1) {
+            if (try self.tryBatchHttp2Multiplex(requests, results, batchTls)) {
                 return results;
             }
         }
@@ -1155,7 +1157,7 @@ pub const Client = struct {
         return true;
     }
 
-    fn tryBatchHttp2Multiplex(self: *Client, requests: []const BatchRequest, results: []BatchResult) Error!bool {
+    fn tryBatchHttp2Multiplex(self: *Client, requests: []const BatchRequest, results: []BatchResult, tlsOpts: req.TlsOptions) Error!bool {
         const uriMod = @import("../common/uri.zig");
         const h2t = @import("../protocols/http2/transport.zig");
 
@@ -1184,7 +1186,6 @@ pub const Client = struct {
                 };
             }
             const tlsClientMod = @import("../protocols/tls/tlsClient.zig");
-            const tlsOpts = self.config.tls orelse req.TlsOptions{};
             var tlsOwner = tlsClientMod.Client.init(self.allocator, self.io, .{}) catch return false;
             defer tlsOwner.deinit();
             const box = self.allocator.create(h2t.TlsBox) catch return Error.OutOfMemory;
