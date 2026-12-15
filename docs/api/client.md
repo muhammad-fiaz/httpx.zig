@@ -275,9 +275,10 @@ headers unless caller headers replace them. The fluent builder exposes
 omitted builder retry values inherit the client configuration.
 
 `Client.batch` accepts protocol selection (`httpVersion`, `http10`, `http11`,
-`http2`, or `http3`) and the four retry policy options. A batch with retries
-enabled uses the regular per-request path so each result honors the retry,
-cancellation, and replay rules; otherwise eligible same-origin HTTP/2 or
+`http2`, or `http3`) and the four retry policy options. Each `BatchRequest`
+contains its method, URL, optional body, headers, and optional TLS settings.
+Batches with retries enabled use the regular per-request path so each result
+honors the retry and replay rules; otherwise eligible same-origin HTTP/2 or
 HTTP/3 requests can be multiplexed.
 
 ### Cookie Jar API
