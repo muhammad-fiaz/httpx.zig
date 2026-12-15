@@ -11,6 +11,10 @@ RFC 9000 defines QUIC, a secure, general-purpose, multiplexed transport protocol
 * **Transport Parameters**: Peer parameters are exchanged during the handshake and applied to stream limits and flow-control windows.
 * **Handshake Lifecycle**: The server confirms after verifying the client Finished and signals `HANDSHAKE_DONE`; the client confirms on that frame or on an acknowledgment of a 1-RTT packet. Confirmation discards the Handshake keys and releases their recovery state, and late Handshake packets are ignored (RFC 9001 Sections 4.1.2 and 4.9.2).
 
+## QUIC Version 2 Key Derivation
+
+QUIC v2 (RFC 9369) uses its own Initial salt and packet type mapping. It also uses the `quicv2 key`, `quicv2 iv`, `quicv2 hp`, and `quicv2 ku` HKDF labels for packet protection and key updates. The connection applies the selected version's labels at Initial, Handshake, 0-RTT, and 1-RTT encryption levels. The implementation checks these derivations against the published RFC 9369 vectors.
+
 ## Deliberate Limits
 
 * Retry/token validation, QUIC v1/v2 version negotiation, and 1-RTT key updates are implemented; compatible-version negotiation is not.

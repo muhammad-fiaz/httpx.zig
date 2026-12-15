@@ -113,51 +113,69 @@ pub const ProtectionKeys = ProtectionKeysSchema.Value;
 
 /// Derives {key, iv, hp} from a secret using QUIC labels (AES-128-GCM, 16-byte key).
 pub fn deriveProtectionKeys(secret: [32]u8) ProtectionKeys {
-    var pk: ProtectionKeys = .{ .iv = undefined, .hp = undefined, .cipher = .aes128Gcm };
-    pk.keyLen = 16;
-    pk.hpLen = 16;
-    hkdfExpandLabel(secret, "quic key", pk.key[0..16]);
-    hkdfExpandLabel(secret, "quic iv", pk.iv[0..]);
-    hkdfExpandLabel(secret, "quic hp", pk.hp[0..16]);
-    @memset(pk.key[16..], 0);
-    @memset(pk.hp[16..], 0);
-    return pk;
+    return deriveProtectionKeysForVersion(secret, 0x00000001);
 }
 
-/// Derives {key, iv, hp} for the negotiated 1-RTT cipher.
-pub fn deriveProtectionKeysForCipher(secret: [32]u8, cipher: Cipher) ProtectionKeys {
+/// Derives packet protection keys using the labels defined by the QUIC version.
+pub fn deriveProtectionKeysForVersion(secret: [32]u8, version: u32) ProtectionKeys {
+    return deriveProtectionKeysForCipherAndVersion(secret, .aes128Gcm, version);
+}
+
+/// Derives packet protection keys for the negotiated cipher and QUIC version.
+pub fn deriveProtectionKeysForCipherAndVersion(secret: [32]u8, cipher: Cipher, version: u32) ProtectionKeys {
+    return if (version == 0x6B3343CF)
+        deriveProtectionKeysWithLabels(secret, cipher, "quicv2 key", "quicv2 iv", "quicv2 hp")
+    else
+        deriveProtectionKeysWithLabels(secret, cipher, "quic key", "quic iv", "quic hp");
+}
+
+fn deriveProtectionKeysWithLabels(
+    secret: [32]u8,
+    cipher: Cipher,
+    comptime keyLabel: []const u8,
+    comptime ivLabel: []const u8,
+    comptime hpLabel: []const u8,
+) ProtectionKeys {
     var pk: ProtectionKeys = .{ .iv = undefined, .hp = undefined, .cipher = cipher };
+    pk.keyLen = 16;
+    pk.hpLen = 16;
     switch (cipher) {
         .aes128Gcm => {
             pk.keyLen = 16;
             pk.hpLen = 16;
-            hkdfExpandLabel(secret, "quic key", pk.key[0..16]);
+            hkdfExpandLabel(secret, keyLabel, pk.key[0..16]);
             @memset(pk.key[16..], 0);
-            hkdfExpandLabel(secret, "quic hp", pk.hp[0..16]);
+            hkdfExpandLabel(secret, hpLabel, pk.hp[0..16]);
             @memset(pk.hp[16..], 0);
         },
         .aes256Gcm => {
             pk.keyLen = 32;
             pk.hpLen = 16;
-            hkdfExpandLabel(secret, "quic key", pk.key[0..32]);
-            hkdfExpandLabel(secret, "quic hp", pk.hp[0..16]);
+            hkdfExpandLabel(secret, keyLabel, pk.key[0..32]);
+            hkdfExpandLabel(secret, hpLabel, pk.hp[0..16]);
             @memset(pk.hp[16..], 0);
         },
         .chacha20Poly1305 => {
             pk.keyLen = 32;
             pk.hpLen = 32;
-            hkdfExpandLabel(secret, "quic key", pk.key[0..32]);
-            hkdfExpandLabel(secret, "quic hp", pk.hp[0..32]);
+            hkdfExpandLabel(secret, keyLabel, pk.key[0..32]);
+            hkdfExpandLabel(secret, hpLabel, pk.hp[0..32]);
         },
     }
-    hkdfExpandLabel(secret, "quic iv", pk.iv[0..]);
+    hkdfExpandLabel(secret, ivLabel, pk.iv[0..]);
     return pk;
+}
+
+/// Derives {key, iv, hp} for the negotiated 1-RTT cipher using QUIC v1 labels.
+pub fn deriveProtectionKeysForCipher(secret: [32]u8, cipher: Cipher) ProtectionKeys {
+    return deriveProtectionKeysForCipherAndVersion(secret, cipher, 0x00000001);
 }
 
 pub const InitialSecrets = struct {
     client: [32]u8,
     server: [32]u8,
 };
+pub const InitialSide = enum { client, server };
 
 /// Computes the Initial secrets for a destination connection ID.
 pub fn initialSecrets(dcid: []const u8, version: u32) Error!InitialSecrets {
@@ -170,16 +188,27 @@ pub fn initialSecrets(dcid: []const u8, version: u32) Error!InitialSecrets {
 }
 
 /// Convenience: protection keys for one side of the Initial space.
-pub fn initialProtection(secrets: InitialSecrets, side: enum { client, server }) ProtectionKeys {
+pub fn initialProtection(secrets: InitialSecrets, side: InitialSide) ProtectionKeys {
+    return initialProtectionForVersion(secrets, side, 0x00000001);
+}
+
+pub fn initialProtectionForVersion(secrets: InitialSecrets, side: InitialSide, version: u32) ProtectionKeys {
     return switch (side) {
-        .client => deriveProtectionKeys(secrets.client),
-        .server => deriveProtectionKeys(secrets.server),
+        .client => deriveProtectionKeysForVersion(secrets.client, version),
+        .server => deriveProtectionKeysForVersion(secrets.server, version),
     };
 }
 
 /// Key update (RFC 9001 section 6): next application secret.
 pub fn nextApplicationSecret(current: [32]u8) [32]u8 {
-    return deriveSecret(current, "quic ku");
+    return nextApplicationSecretForVersion(current, 0x00000001);
+}
+
+pub fn nextApplicationSecretForVersion(current: [32]u8, version: u32) [32]u8 {
+    return if (version == 0x6B3343CF)
+        deriveSecret(current, "quicv2 ku")
+    else
+        deriveSecret(current, "quic ku");
 }
 
 // Tests
@@ -237,6 +266,57 @@ test "RFC 9001 A.1/A.2 initial secrets and keys (authoritative vectors)" {
     try std.testing.expectEqualSlices(u8, &wantSkey, spk.key[0..16]);
     try std.testing.expectEqualSlices(u8, &wantSiv, &spk.iv);
     try std.testing.expectEqualSlices(u8, &wantShp, spk.hp[0..16]);
+}
+
+test "RFC 9369 Appendix A.1 v2 initial and application keys" {
+    const dcid = [_]u8{ 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08 };
+    const secrets = try initialSecrets(&dcid, 0x6B3343CF);
+    const expectedClientSecret = [_]u8{
+        0x14, 0xec, 0x9d, 0x6e, 0xb9, 0xfd, 0x7a, 0xf8,
+        0x3b, 0xf5, 0xa6, 0x68, 0xbc, 0x17, 0xa7, 0xe2,
+        0x83, 0x76, 0x6a, 0xad, 0xe7, 0xec, 0xd0, 0x89,
+        0x1f, 0x70, 0xf9, 0xff, 0x7f, 0x4b, 0xf4, 0x7b,
+    };
+    try std.testing.expectEqualSlices(u8, &expectedClientSecret, &secrets.client);
+
+    const clientKeys = initialProtectionForVersion(secrets, .client, 0x6B3343CF);
+    const expectedKey = [_]u8{ 0x8b, 0x1a, 0x0b, 0xc1, 0x21, 0x28, 0x42, 0x90, 0xa2, 0x9e, 0x09, 0x71, 0xb5, 0xcd, 0x04, 0x5d };
+    const expectedIv = [_]u8{ 0x91, 0xf7, 0x3e, 0x23, 0x51, 0xd8, 0xfa, 0x91, 0x66, 0x0e, 0x90, 0x9f };
+    const expectedHp = [_]u8{ 0x45, 0xb9, 0x5e, 0x15, 0x23, 0x5d, 0x6f, 0x45, 0xa6, 0xb1, 0x9c, 0xbc, 0xb0, 0x29, 0x4b, 0xa9 };
+    try std.testing.expectEqualSlices(u8, &expectedKey, clientKeys.key[0..16]);
+    try std.testing.expectEqualSlices(u8, &expectedIv, &clientKeys.iv);
+    try std.testing.expectEqualSlices(u8, &expectedHp, clientKeys.hp[0..16]);
+
+    const appSecret = [_]u8{
+        0x9a, 0xc3, 0x12, 0xa7, 0xf8, 0x77, 0x46, 0x8e,
+        0xbe, 0x69, 0x42, 0x27, 0x48, 0xad, 0x00, 0xa1,
+        0x54, 0x43, 0xf1, 0x82, 0x03, 0xa0, 0x7d, 0x60,
+        0x60, 0xf6, 0x88, 0xf3, 0x0f, 0x21, 0x63, 0x2b,
+    };
+    const chachaKeys = deriveProtectionKeysForCipherAndVersion(appSecret, .chacha20Poly1305, 0x6B3343CF);
+    const expectedKu = [_]u8{
+        0xc6, 0x93, 0x74, 0xc4, 0x9e, 0x3d, 0x2a, 0x94,
+        0x66, 0xfa, 0x68, 0x9e, 0x49, 0xd4, 0x76, 0xdb,
+        0x5d, 0x0d, 0xfb, 0xc8, 0x7d, 0x32, 0xce, 0xea,
+        0xa6, 0x34, 0x3f, 0xd0, 0xae, 0x4c, 0x7d, 0x88,
+    };
+    try std.testing.expectEqualSlices(u8, &expectedKu, &nextApplicationSecretForVersion(appSecret, 0x6B3343CF));
+    const expectedAppKey = [_]u8{
+        0x3b, 0xfc, 0xdd, 0xd7, 0x2b, 0xcf, 0x02, 0x54,
+        0x1d, 0x7f, 0xa0, 0xdd, 0x1f, 0x5f, 0x9e, 0xee,
+        0xa8, 0x17, 0xe0, 0x9a, 0x69, 0x63, 0xa0, 0xe6,
+        0xc7, 0xdf, 0x0f, 0x9a, 0x1b, 0xab, 0x90, 0xf2,
+    };
+    const expectedAppIv = [_]u8{ 0xa6, 0xb5, 0xbc, 0x6a, 0xb7, 0xda, 0xfc, 0xe3, 0x0f, 0xff, 0xf5, 0xdd };
+    const expectedAppHp = [_]u8{
+        0xd6, 0x59, 0x76, 0x0d, 0x2b, 0xa4, 0x34, 0xa2,
+        0x26, 0xfd, 0x37, 0xb3, 0x5c, 0x69, 0xe2, 0xda,
+        0x82, 0x11, 0xd1, 0x0c, 0x4f, 0x12, 0x53, 0x87,
+        0x87, 0xd6, 0x56, 0x45, 0xd5, 0xd1, 0xb8, 0xe2,
+    };
+    try std.testing.expectEqualSlices(u8, &expectedAppKey, &chachaKeys.key);
+    try std.testing.expectEqualSlices(u8, &expectedAppIv, &chachaKeys.iv);
+    try std.testing.expectEqualSlices(u8, &expectedAppHp, &chachaKeys.hp);
 }
 
 /// Retry Integrity Tag (RFC 9001 Section 5.8, RFC 9369 Section 3.3.1).
