@@ -9,7 +9,7 @@ Demonstrates building typed REST APIs in HTTPX with automatic JSON schema valida
 //!
 //! Demonstrates the whole explicit surface:
 //!
-//! * lowercase verb registration - `server.post("/users", .{ .handler, ... })`
+//! * lowercase verb registration — `server.post("/users", .{ .handler, … })`
 //! * `httpx.router.Result(T)` struct-literal responses: `.status` (default
 //!   `200 OK`), `.body`, `.headers`, `.mediaType`
 //! * Single-document JSON media types on input (standard and any valid `+json` type)
@@ -250,11 +250,11 @@ pub fn main() !void {
 
 ```text
 === HTTPX typed REST + OpenAPI demo ===
-listening on http://127.0.0.1:PORT
-  OpenAPI: http://127.0.0.1:PORT/openapi.json
-  Swagger: http://127.0.0.1:PORT/docs
-  ReDoc:   http://127.0.0.1:PORT/redoc
-  Scalar:  http://127.0.0.1:PORT/scalar
+listening on http://127.0.0.1:<ephemeral-port>
+  OpenAPI: http://127.0.0.1:<ephemeral-port>/openapi.json
+  Swagger: http://127.0.0.1:<ephemeral-port>/docs
+  ReDoc:   http://127.0.0.1:<ephemeral-port>/redoc
+  Scalar:  http://127.0.0.1:<ephemeral-port>/scalar
 POST /users -> 201 {"id":101,"name":"Example Developer","email":"dev@example.com"}
 GET /users/42 -> id=42 name=hari
 PUT /users/42 (vnd.api+json) -> 202 {"user-name":"hari","@contact":"hari@example.com"}
@@ -264,6 +264,8 @@ GET /raw/health -> 200 {"status":"ok"}
 GET /openapi.json -> 200 (2467 bytes, quoted key documented: true)
 === demo completed ===
 ```
+
+The port is selected by the operating system and is the same for all four URLs.
 
 Actual port numbers and timings vary with environment allocation.
 

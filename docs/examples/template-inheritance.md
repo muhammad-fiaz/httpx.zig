@@ -13,6 +13,7 @@ fn inheritanceHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response
         .title = "HTTPX Inheritance Demo",
         .heading = "Template Inheritance Works!",
         .description = "This page extends base.html and overrides the content block dynamically.",
+        .zigVersion = std.fmt.comptimePrint("{f}", .{@import("builtin").zig_version}),
     });
 }
 
@@ -59,8 +60,42 @@ pub fn main() !void {
 ## Expected Output
 
 ```text
-Inherited template rendered with overridden content blocks.
+Inheritance Template Server listening on http://127.0.0.1:<ephemeral-port>
+GET / -> Status 200, Length 968 bytes
+Rendered HTML:
+<!DOCTYPE html>
+<html>
+<head>
+  <title>HTTPX Inheritance Demo</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; padding: 2rem; margin: 0; }
+    header { border-bottom: 1px solid #334155; padding: 1rem 0; margin-bottom: 2rem; }
+    header h2 { margin: 0; color: #38bdf8; }
+    footer { border-top: 1px solid #334155; padding-top: 1rem; margin-top: 2rem; color: #94a3b8; font-size: 0.9rem; }
+    .card { background: #1e293b; padding: 1.5rem; border-radius: 8px; border: 1px solid #334155; }
+  </style>
+</head>
+<body>
+  <header>
+    <h2>HTTPX Web Framework</h2>
+  </header>
+  <main>
+    
+<div class="card">
+  <h1>Template Inheritance Works!</h1>
+  <p>This page extends base.html and overrides the content block dynamically.</p>
+  <p>Status: <span style="color: #4ade80;">Active</span></p>
+</div>
+  </main>
+  <footer>
+    <p>Powered by HTTPX &amp; Zig <version from this Zig build></p>
+  </footer>
+</body>
+</html>
 ```
+
+The output uses CRLF line endings. The port and Zig version depend on the
+environment; placeholders above indicate those two values.
 
 Actual port numbers and timings vary with environment allocation.
 

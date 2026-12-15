@@ -6,6 +6,16 @@ termination masks, a thread-safe telemetry hook, and a multi-server process.
 ```zig
 //! Custom per-server signal policy with application hooks.
 //!
+//! Demonstrates the enterprise setup: every server owns its own termination
+//! policy, every hook receives events from normal execution context, and the
+//! process-wide handler is installed once and shared.
+//!
+//! Build with:
+//!   zig build example-custom-signals
+//!
+//! Run with (real process signals):
+//!   zig build run-custom-signals
+//!
 //! Press Ctrl+C once to drain both servers, twice to expedite.
 
 const std = @import("std");
@@ -30,7 +40,7 @@ fn observe(event: httpx.server.SignalEvent, context: ?*anyopaque) void {
         },
     }
 
-    // Normal thread context: logging and metrics are safe here.
+    // This is normal thread context: logging and metrics are safe here.
     std.log.info("signal kind={s} count={d}", .{ @tagName(event.kind), event.count });
 }
 
@@ -54,7 +64,9 @@ pub fn main() !void {
     });
     defer api.deinit();
 
-    // Background worker: only SIGTERM and Windows shutdown drain it.
+    // Background worker: only SIGTERM and Windows shutdown drain it. Ctrl+C
+    // belongs to the API server so an operator can interrupt one tier without
+    // touching the other.
     var worker = try httpx.Server.init(allocator, io, .{
         .host = "127.0.0.1",
         .port = 9090,
@@ -77,11 +89,13 @@ pub fn main() !void {
     };
     const workerThread = try std.Thread.spawn(.{}, WorkerThread.run, .{&worker});
 
-    // Both servers subscribe to one process-wide backend. Each receives only
-    // the kinds its mask enables.
+    // Both servers subscribe to the same process-wide manager. The OS handler
+    // is installed only once; each server receives only the kinds its mask
+    // enables.
     api.run();
 
-    // `run()` returned after a signal requested shutdown. Drain the worker too.
+    // `run()` returned because a signal requested shutdown. Give the worker a
+    // bounded opportunity to finish its in-flight requests too.
     worker.shutdown();
     workerThread.join();
 

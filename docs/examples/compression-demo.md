@@ -48,7 +48,7 @@ pub fn main() !void {
     };
     defer response.deinit();
 
-    std.debug.print("Status: {d}\n", .{response.status});
+    std.debug.print("GET /gzip -> Status: {d}\n", .{response.status});
     std.debug.print("Body length: {d}\n", .{response.body.len});
 }
 ```
@@ -56,8 +56,8 @@ pub fn main() !void {
 ## Expected Output
 
 ```text
-Status: 200
-Body length: 1234
+GET /gzip -> Status: 200
+Body length: 66
 ```
 
 The status reflects the live endpoint and the body length varies with the decoded response payload.

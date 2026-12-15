@@ -4,8 +4,7 @@ Local UDP send/receive round trip over loopback with
 `httpx.udp.Socket`.
 
 ```zig
-//! Local UDP send/receive round trip over loopback with
-//! `httpx.udp.Socket`.
+//! Local UDP send/receive round trip over loopback with `httpx.udp`.
 //!
 //! Run with:
 //!   zig build run-udp-local

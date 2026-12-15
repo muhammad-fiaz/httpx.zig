@@ -40,6 +40,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+      - name: Verify documented example source
+        run: python scripts/check_example_docs.py
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:

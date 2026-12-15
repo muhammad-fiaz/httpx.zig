@@ -56,7 +56,7 @@ pub fn main() !void {
     });
     defer response.deinit();
 
-    std.debug.print("Status: {d}\n", .{response.status});
+    std.debug.print("GET /headers -> Status: {d}\n", .{response.status});
     std.debug.print("Body: {s}\n", .{response.body});
 }
 ```
@@ -64,9 +64,11 @@ pub fn main() !void {
 ## Expected Output
 
 ```text
-Status: 200
-Body: {"headers":{"Authorization":"Bearer my-token","X-Custom":"my-value","Host":"httpbun.com"}}
+GET /headers -> Status: 200
+Body: {"headers":{"Host":"127.0.0.1:<ephemeral-port>","Authorization":"Bearer my-token","xCustom":"my-value","User-Agent":"httpx/0.2.6","Accept-Encoding":"zstd, br, gzip, deflate"}}
 ```
+
+`<ephemeral-port>` stands for the operating-system-selected local port.
 
 The status reflects the live endpoint and the echoed body varies with the server's response shape.
 

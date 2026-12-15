@@ -48,7 +48,7 @@ pub fn main() !void {
             continue;
         };
         defer response.deinit();
-        std.debug.print("Status: {d}\n", .{response.status});
+        std.debug.print("GET /get (with retries) -> Status: {d}\n", .{response.status});
         return;
     }
     std.debug.print("All retries exhausted\n", .{});
@@ -58,7 +58,7 @@ pub fn main() !void {
 ## Expected Output
 
 ```text
-Status: 200
+GET /get (with retries) -> Status: 200
 ```
 
 On transient failure the loop instead prints `Attempt 1 failed: <ErrorName>` lines (and sleeps 1000 ms between attempts), ending with `All retries exhausted` if all 3 attempts fail. Status codes and error names vary with network conditions.

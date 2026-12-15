@@ -45,7 +45,7 @@ pub fn main() !void {
     };
     defer response.deinit();
 
-    std.debug.print("Status: {d}\n", .{response.status});
+    std.debug.print("GET /get (via proxy) -> Status: {d}\n", .{response.status});
     std.debug.print("Body length: {d}\n", .{response.body.len});
 }
 ```
@@ -53,8 +53,8 @@ pub fn main() !void {
 ## Expected Output
 
 ```text
-Status: 200
-Body length: 1234
+GET /get (via proxy) -> Status: 200
+Body length: 31
 ```
 
 The status code and body length depend on the remote server's response; on proxy failure the program prints `Proxy request failed: <ErrorName>` and returns instead.
