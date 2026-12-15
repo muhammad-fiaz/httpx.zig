@@ -141,6 +141,25 @@ enabled. A streamed `BodySource` is replayed only when it supplies a working
 reset callback; otherwise the first response or transport error is returned
 without retrying. This applies even when retrying an unsafe method is enabled.
 
+The same retry settings can be overridden for one buffered or streaming
+request. Omitted fields and typed `null` values inherit the client setting;
+request values replace the corresponding setting:
+
+```zig
+var res = try client.get(url, .{
+    .maxRetries = 2,
+    .retryMs = 250,
+    .retryStatusCodes = &.{ 502, 503 },
+});
+defer res.deinit();
+```
+
+Per-request `maxRetries` is limited to 100. Streaming requests retry only
+before returning the response stream; failures while the caller reads an
+already returned stream cannot be replayed.
+Values above the retry limit fail with `error.InvalidRequestOptions` before
+opening a connection.
+
 HTTPS requests verify the server certificate against system trust roots by
 default, including when `tls` is omitted or null. TLS truncation is rejected
 unless explicitly enabled with `TlsOptions.allowTruncation`; set

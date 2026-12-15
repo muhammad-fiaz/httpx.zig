@@ -404,6 +404,33 @@ fn requestProtocolFlag(opts: anytype, comptime field: []const u8) ?bool {
     @compileError("protocol flags must be bool or ?bool");
 }
 
+/// Resolves a request-level value against the client-wide default.
+/// Generic option literals may use concrete values or typed optionals.
+fn requestOverrideOr(opts: anytype, comptime field: []const u8, default: anytype) @TypeOf(default) {
+    if (comptime !@hasField(@TypeOf(opts), field)) return default;
+    const value = @field(opts, field);
+    if (comptime @typeInfo(@TypeOf(value)) == .optional) return value orelse default;
+    return value;
+}
+
+const RetryPolicy = struct {
+    maxRetries: u32,
+    delayMs: u64,
+    statusCodes: []const u16,
+    unsafeMethods: bool,
+};
+
+fn resolveRetryPolicy(config: Config, opts: anytype) Error!RetryPolicy {
+    const maxRetries = requestOverrideOr(opts, "maxRetries", config.maxRetries);
+    if (maxRetries > 100) return Error.InvalidRequestOptions;
+    return .{
+        .maxRetries = maxRetries,
+        .delayMs = requestOverrideOr(opts, "retryMs", config.retryMs),
+        .statusCodes = requestOverrideOr(opts, "retryStatusCodes", config.retryStatusCodes),
+        .unsafeMethods = requestOverrideOr(opts, "retryUnsafeMethods", config.retryUnsafeMethods),
+    };
+}
+
 /// Nested protocol-engine tuning.
 const ProtocolsSchema = z.objectOf(.{
     .http3 = z.withDefault(Http3OptionsSchema, .{}),
@@ -433,34 +460,41 @@ pub const DnsCacheOptions = DnsCacheOptionsSchema.Value;
 /// single, compile-time source of truth for the *names* and documented
 /// defaults, and [`validateRequestOptions`] rejects misspelled or unknown
 /// fields at build time — there is no runtime string allowlist.
-pub const RequestOptionsSchema = z.objectOf(.{
-    .method = z.optional(z.enumType(Method, .{})),
-    .headers = z.optional(z.array(req.HeaderSchema, .{})),
-    .query = z.optional(z.array(req.HeaderSchema, .{})),
-    .body = z.optional(typedSchema(BodySource)),
-    .json = z.optional(typedSchema(std.json.Value)),
-    .form = z.optional(z.array(req.HeaderSchema, .{})),
-    .text = z.optional(z.string(.{})),
-    .contentType = z.optional(z.string(.{ .min = 1 })),
-    .multipart = z.optional(MultipartOptionsSchema),
-    .followRedirects = z.optional(z.boolean(.{})),
-    .maxRedirects = z.optional(z.integer(u8, .{})),
-    .allowLfLineEndings = z.optional(z.boolean(.{})),
-    .httpVersion = z.optional(z.enumType(HttpVersion, .{})),
-    .http10 = z.optional(z.boolean(.{})),
-    .http11 = z.optional(z.boolean(.{})),
-    .http2 = z.optional(z.boolean(.{})),
-    .http3 = z.optional(z.boolean(.{})),
-    .tls = z.optional(req.TlsOptionsSchema),
-    .cookie = z.optional(z.string(.{})),
-    .basicAuth = z.optional(z.string(.{})),
-    .bearerAuth = z.optional(z.string(.{})),
-    .timeoutMs = z.optional(z.integer(u64, .{})),
-    .maxResponseSize = z.optional(z.integer(usize, .{})),
-    .proxy = z.optional(z.string(.{ .min = 1 })),
-    .earlyData = z.optional(req.EarlyDataOptionsSchema),
-    .cancel = z.optional(typedSchema(*const std.atomic.Value(bool))),
-}, .{});
+pub const RequestOptionsSchema = blk: {
+    @setEvalBranchQuota(10_000);
+    break :blk z.objectOf(.{
+        .method = z.optional(z.enumType(Method, .{})),
+        .headers = z.optional(z.array(req.HeaderSchema, .{})),
+        .query = z.optional(z.array(req.HeaderSchema, .{})),
+        .body = z.optional(typedSchema(BodySource)),
+        .json = z.optional(typedSchema(std.json.Value)),
+        .form = z.optional(z.array(req.HeaderSchema, .{})),
+        .text = z.optional(z.string(.{})),
+        .contentType = z.optional(z.string(.{ .min = 1 })),
+        .multipart = z.optional(MultipartOptionsSchema),
+        .followRedirects = z.optional(z.boolean(.{})),
+        .maxRedirects = z.optional(z.integer(u8, .{})),
+        .allowLfLineEndings = z.optional(z.boolean(.{})),
+        .httpVersion = z.optional(z.enumType(HttpVersion, .{})),
+        .http10 = z.optional(z.boolean(.{})),
+        .http11 = z.optional(z.boolean(.{})),
+        .http2 = z.optional(z.boolean(.{})),
+        .http3 = z.optional(z.boolean(.{})),
+        .tls = z.optional(req.TlsOptionsSchema),
+        .cookie = z.optional(z.string(.{})),
+        .basicAuth = z.optional(z.string(.{})),
+        .bearerAuth = z.optional(z.string(.{})),
+        .timeoutMs = z.optional(z.integer(u64, .{})),
+        .maxResponseSize = z.optional(z.integer(usize, .{})),
+        .maxRetries = z.optional(z.integer(u32, .{ .max = 100 })),
+        .retryMs = z.optional(z.integer(u64, .{})),
+        .retryStatusCodes = z.optional(z.array(z.integer(u16, .{}), .{})),
+        .retryUnsafeMethods = z.optional(z.boolean(.{})),
+        .proxy = z.optional(z.string(.{ .min = 1 })),
+        .earlyData = z.optional(req.EarlyDataOptionsSchema),
+        .cancel = z.optional(typedSchema(*const std.atomic.Value(bool))),
+    }, .{});
+};
 pub const RequestOptions = RequestOptionsSchema.Value;
 
 /// Canonical multipart request-option shape. Every member is optional so the
@@ -1653,34 +1687,29 @@ pub const Client = struct {
     }
 
     fn doRequestStream(self: *Client, method: Method, urlOverride: []const u8, opts: anytype) Error!ResponseStream {
-        return self.doRequestInner(true, method, urlOverride, opts);
-    }
-
-    fn doRequestWithOverride(self: *Client, method: Method, urlOverride: []const u8, opts: anytype) Error!Response {
         if (!self.configValid) return error.InvalidConfig;
-        var attempt: u32 = 0;
-        const maxAttempts = @as(u64, self.config.maxRetries) + 1;
-        // RFC 9110 Section 9.2.2: only idempotent methods may be replayed
-        // automatically. POST/PATCH/CONNECT need an explicit opt-in.
-        const methodCanReplay = self.config.retryUnsafeMethods or switch (method) {
+        const retry = try resolveRetryPolicy(self.config, opts);
+        const maxAttempts = @as(u64, retry.maxRetries) + 1;
+        const methodCanReplay = retry.unsafeMethods or switch (method) {
             .GET, .HEAD, .OPTIONS, .TRACE, .PUT, .DELETE => true,
             .POST, .PATCH, .CONNECT => false,
         };
         const canReplay = methodCanReplay and requestBodyCanReplay(opts);
+        var attempt: u32 = 0;
         while (@as(u64, attempt) < maxAttempts) : (attempt += 1) {
             if (requestCancelled(opts)) return Error.Cancelled;
-            var result = self.doRequestInner(false, method, urlOverride, opts) catch |err| {
+            var result = self.doRequestInner(true, method, urlOverride, opts) catch |err| {
                 const retryNumber = @as(u64, attempt) + 1;
                 if (err == Error.Cancelled or requestCancelled(opts)) return Error.Cancelled;
                 if (!canReplay or !retryableRequestError(err) or retryNumber >= maxAttempts) return err;
                 if (!resetRequestBody(opts)) return err;
-                if (!waitRetryDelay(self.io, retryDelayMs(self.config.retryMs, retryNumber), extractCancel(opts))) return Error.Cancelled;
+                if (!waitRetryDelay(self.io, retryDelayMs(retry.delayMs, retryNumber), extractCancel(opts))) return Error.Cancelled;
                 continue;
             };
             const retryNumber = @as(u64, attempt) + 1;
-            if (canReplay and self.config.maxRetries > 0 and retryNumber < maxAttempts) {
+            if (canReplay and retry.maxRetries > 0 and retryNumber < maxAttempts) {
                 var shouldRetry = false;
-                for (self.config.retryStatusCodes) |code| {
+                for (retry.statusCodes) |code| {
                     if (result.status == code) {
                         shouldRetry = true;
                         break;
@@ -1694,7 +1723,56 @@ pub const Client = struct {
                     else
                         null;
                     result.deinit();
-                    const delayMs = retryAfterMs orelse retryDelayMs(self.config.retryMs, retryNumber);
+                    const delayMs = retryAfterMs orelse retryDelayMs(retry.delayMs, retryNumber);
+                    if (!waitRetryDelay(self.io, delayMs, extractCancel(opts))) return Error.Cancelled;
+                    continue;
+                }
+            }
+            return result;
+        }
+        unreachable;
+    }
+
+    fn doRequestWithOverride(self: *Client, method: Method, urlOverride: []const u8, opts: anytype) Error!Response {
+        if (!self.configValid) return error.InvalidConfig;
+        const retry = try resolveRetryPolicy(self.config, opts);
+        var attempt: u32 = 0;
+        const maxAttempts = @as(u64, retry.maxRetries) + 1;
+        // RFC 9110 Section 9.2.2: only idempotent methods may be replayed
+        // automatically. POST/PATCH/CONNECT need an explicit opt-in.
+        const methodCanReplay = retry.unsafeMethods or switch (method) {
+            .GET, .HEAD, .OPTIONS, .TRACE, .PUT, .DELETE => true,
+            .POST, .PATCH, .CONNECT => false,
+        };
+        const canReplay = methodCanReplay and requestBodyCanReplay(opts);
+        while (@as(u64, attempt) < maxAttempts) : (attempt += 1) {
+            if (requestCancelled(opts)) return Error.Cancelled;
+            var result = self.doRequestInner(false, method, urlOverride, opts) catch |err| {
+                const retryNumber = @as(u64, attempt) + 1;
+                if (err == Error.Cancelled or requestCancelled(opts)) return Error.Cancelled;
+                if (!canReplay or !retryableRequestError(err) or retryNumber >= maxAttempts) return err;
+                if (!resetRequestBody(opts)) return err;
+                if (!waitRetryDelay(self.io, retryDelayMs(retry.delayMs, retryNumber), extractCancel(opts))) return Error.Cancelled;
+                continue;
+            };
+            const retryNumber = @as(u64, attempt) + 1;
+            if (canReplay and retry.maxRetries > 0 and retryNumber < maxAttempts) {
+                var shouldRetry = false;
+                for (retry.statusCodes) |code| {
+                    if (result.status == code) {
+                        shouldRetry = true;
+                        break;
+                    }
+                }
+                if (shouldRetry) {
+                    if (requestCancelled(opts)) return result;
+                    if (!resetRequestBody(opts)) return result;
+                    const retryAfterMs = if (result.header("Retry-After")) |value|
+                        retryAfterDelayMs(value, @intCast(@max(0, std.Io.Clock.real.now(self.io).toSeconds())))
+                    else
+                        null;
+                    result.deinit();
+                    const delayMs = retryAfterMs orelse retryDelayMs(retry.delayMs, retryNumber);
                     if (!waitRetryDelay(self.io, delayMs, extractCancel(opts))) return Error.Cancelled;
                     continue;
                 }
@@ -3742,6 +3820,166 @@ test "client rejects retry counts above the configured safety limit" {
     try std.testing.expectError(Error.InvalidConfig, client.get("http://127.0.0.1/", .{}));
 }
 
+test "per-request retry options override client defaults" {
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+    var listener = try tcp.Listener.bind(ctx.io, 0);
+    const port = listener.localPort();
+
+    const Acceptor = struct {
+        fn run(lst: *tcp.Listener, io: std.Io, out: *?anyerror) void {
+            for (0..2) |attempt| {
+                var conn = lst.accept(io) catch |err| {
+                    out.* = err;
+                    return;
+                };
+                defer conn.close();
+                var request: [4096]u8 = undefined;
+                var used: usize = 0;
+                while (std.mem.indexOf(u8, request[0..used], "\r\n\r\n") == null) {
+                    if (used == request.len) {
+                        out.* = error.RequestTooLarge;
+                        return;
+                    }
+                    const n = conn.read(request[used..]) catch |err| {
+                        out.* = err;
+                        return;
+                    };
+                    if (n == 0) {
+                        out.* = error.UnexpectedEof;
+                        return;
+                    }
+                    used += n;
+                }
+                const response = if (attempt == 0)
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                else
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                conn.writeAll(response) catch |err| {
+                    out.* = err;
+                    return;
+                };
+            }
+            out.* = null;
+        }
+    };
+    var serverResult: ?anyerror = error.NotRun;
+    const thread = try std.Thread.spawn(.{}, Acceptor.run, .{ &listener, ctx.io, &serverResult });
+    var joined = false;
+    defer {
+        listener.close(ctx.io);
+        if (!joined) thread.join();
+    }
+
+    var client = Client.init(a, ctx.io, .{
+        .maxRetries = 0,
+        .retryMs = 50,
+        .retryStatusCodes = &.{502},
+    });
+    errdefer client.deinit();
+    var urlBuf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/retry", .{port});
+    var response = try client.get(url, .{
+        .httpVersion = .http11,
+        .timeoutMs = 2_000,
+        .maxRetries = 1,
+        .retryMs = 0,
+        .retryStatusCodes = &.{503},
+    });
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u16, 200), response.status);
+    try std.testing.expectEqualStrings("ok", response.body);
+
+    client.deinit();
+    thread.join();
+    joined = true;
+    try std.testing.expect(serverResult == null);
+}
+
+test "client rejects per-request retry counts above the safety limit" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var client = Client.init(a, io, .{});
+    defer client.deinit();
+    try std.testing.expectError(Error.InvalidRequestOptions, client.get("http://127.0.0.1:1/", .{ .maxRetries = 101 }));
+}
+
+test "per-request retry options apply to streaming responses before handoff" {
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+    var listener = try tcp.Listener.bind(ctx.io, 0);
+    const port = listener.localPort();
+
+    const Acceptor = struct {
+        fn run(lst: *tcp.Listener, io: std.Io, out: *?anyerror) void {
+            for (0..2) |attempt| {
+                var conn = lst.accept(io) catch |err| {
+                    out.* = err;
+                    return;
+                };
+                defer conn.close();
+                var request: [4096]u8 = undefined;
+                var used: usize = 0;
+                while (std.mem.indexOf(u8, request[0..used], "\r\n\r\n") == null) {
+                    if (used == request.len) {
+                        out.* = error.RequestTooLarge;
+                        return;
+                    }
+                    const n = conn.read(request[used..]) catch |err| {
+                        out.* = err;
+                        return;
+                    };
+                    if (n == 0) {
+                        out.* = error.UnexpectedEof;
+                        return;
+                    }
+                    used += n;
+                }
+                const response = if (attempt == 0)
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                else
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                conn.writeAll(response) catch |err| {
+                    out.* = err;
+                    return;
+                };
+            }
+            out.* = null;
+        }
+    };
+    var serverResult: ?anyerror = error.NotRun;
+    const thread = try std.Thread.spawn(.{}, Acceptor.run, .{ &listener, ctx.io, &serverResult });
+    var joined = false;
+    defer {
+        listener.close(ctx.io);
+        if (!joined) thread.join();
+    }
+
+    var client = Client.init(a, ctx.io, .{ .maxRetries = 0 });
+    errdefer client.deinit();
+    var urlBuf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/retry-stream", .{port});
+    var response = try client.requestStream(url, .{
+        .httpVersion = .http11,
+        .maxRetries = 1,
+        .retryMs = 0,
+        .retryStatusCodes = &.{503},
+    });
+    errdefer response.deinit();
+    try std.testing.expectEqual(@as(u16, 200), response.status);
+    const body = try response.readAllAlloc(16);
+    defer a.free(body);
+    try std.testing.expectEqualStrings("ok", body);
+
+    response.deinit();
+    client.deinit();
+    thread.join();
+    joined = true;
+    try std.testing.expect(serverResult == null);
+}
+
 test "client retries a configured transient response for an idempotent request" {
     const a = std.testing.allocator;
     var ctx = try tcp.IoContext.init(a);
@@ -3880,11 +4118,11 @@ test "retryUnsafeMethods does not replay a non-resettable request body" {
         .contentLength = "payload".len,
     };
 
-    var client = Client.init(a, ctx.io, .{ .maxRetries = 1, .retryMs = 0, .retryUnsafeMethods = true });
+    var client = Client.init(a, ctx.io, .{ .maxRetries = 1, .retryMs = 0, .retryUnsafeMethods = false });
     errdefer client.deinit();
     var urlBuf: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/upload", .{port});
-    var response = try client.post(url, .{ .body = bodySource, .httpVersion = .http11, .timeoutMs = 2_000 });
+    var response = try client.post(url, .{ .body = bodySource, .httpVersion = .http11, .timeoutMs = 2_000, .retryUnsafeMethods = true });
     defer response.deinit();
     try std.testing.expectEqual(@as(u16, 503), response.status);
     try std.testing.expect(serverResult == null);

@@ -465,6 +465,8 @@ pub const Error = error{
     InvalidRequestBody,
     /// The client configuration failed schema validation.
     InvalidConfig,
+    /// A per-request option failed validation.
+    InvalidRequestOptions,
     /// A `.json` payload could not be encoded by its schema.
     InvalidJsonBody,
     /// GraphQL variables were not valid JSON.
