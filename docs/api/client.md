@@ -108,7 +108,7 @@ const apiKey = envStore.get("MY_API_KEY");
 | `followRedirects` | `bool` | `true` | Whether to automatically follow redirects. |
 | `maxRedirects` | `u8` | `10` | Maximum redirects to follow per request. |
 | `maxRetries` | `u32` | `0` | Retry attempts for failed requests (`0` = disabled; maximum `100`). |
-| `retryMs` | `u64` | `1000` | Base delay between retries in milliseconds; each scheduled delay is capped at 60 seconds. |
+| `retryMs` | `u64` | `1000` | Initial exponential-backoff delay in milliseconds; each scheduled delay is capped at 60 seconds. |
 | `retryStatusCodes` | `[]const u16` | `&.{ 502, 503, 504 }` | Status codes that trigger a retry. |
 | `retryUnsafeMethods` | `bool` | `false` | Also retry POST, PATCH, and CONNECT; leave false unless the server deduplicates. |
 | `earlyData` | `EarlyDataOptions` | `{}` | Default 0-RTT early-data settings. |
@@ -128,6 +128,10 @@ const apiKey = envStore.get("MY_API_KEY");
 
 If you do not set a field, the implicit default value is used. `.{}` is the safe default.
 
+Retries are limited to connection, DNS, timeout, read, and write failures and
+the configured response statuses. Invalid URLs, certificate failures, and
+protocol errors are returned immediately. Delays grow exponentially from
+`retryMs`, up to 60 seconds, and are checked for cancellation every 25 ms.
 Retries are restricted to idempotent methods unless `retryUnsafeMethods` is
 enabled. A streamed `BodySource` is replayed only when it supplies a working
 reset callback; otherwise the first response or transport error is returned

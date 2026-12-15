@@ -158,8 +158,36 @@ pub const Config = ConfigSchema.Value;
 const maxRetryDelayMs: u64 = 60_000;
 
 fn retryDelayMs(baseMs: u64, retryNumber: u64) u64 {
-    const scaled = std.math.mul(u64, baseMs, retryNumber) catch std.math.maxInt(u64);
-    return @min(scaled, maxRetryDelayMs);
+    var delay = @min(baseMs, maxRetryDelayMs);
+    var exponent = retryNumber -| 1;
+    while (exponent > 0 and delay < maxRetryDelayMs) : (exponent -= 1) {
+        delay = @min(std.math.mul(u64, delay, 2) catch maxRetryDelayMs, maxRetryDelayMs);
+    }
+    return delay;
+}
+
+fn retryableRequestError(err: Error) bool {
+    return switch (err) {
+        error.ConnectFailed, error.DnsFailed, error.Timeout, error.ReadFailed, error.WriteFailed => true,
+        else => false,
+    };
+}
+
+fn waitRetryDelay(io: std.Io, delayMs: u64, cancel: ?*const std.atomic.Value(bool)) bool {
+    var remaining = delayMs;
+    while (remaining > 0) {
+        if (cancel) |flag| if (flag.load(.acquire)) return false;
+        const quantum = @min(remaining, 25);
+        clock.sleepMillis(io, quantum);
+        remaining -= quantum;
+    }
+    if (cancel) |flag| return !flag.load(.acquire);
+    return true;
+}
+
+fn requestCancelled(opts: anytype) bool {
+    if (extractCancel(opts)) |flag| return flag.load(.acquire);
+    return false;
 }
 
 /// Resolves protocol aliases while preserving explicit per-request false
@@ -1492,11 +1520,13 @@ pub const Client = struct {
         };
         const canReplay = methodCanReplay and requestBodyCanReplay(opts);
         while (@as(u64, attempt) < maxAttempts) : (attempt += 1) {
+            if (requestCancelled(opts)) return Error.Cancelled;
             var result = self.doRequestInner(false, method, urlOverride, opts) catch |err| {
                 const retryNumber = @as(u64, attempt) + 1;
-                if (!canReplay or retryNumber >= maxAttempts) return err;
+                if (err == Error.Cancelled or requestCancelled(opts)) return Error.Cancelled;
+                if (!canReplay or !retryableRequestError(err) or retryNumber >= maxAttempts) return err;
                 if (!resetRequestBody(opts)) return err;
-                clock.sleepMillis(self.io, retryDelayMs(self.config.retryMs, retryNumber));
+                if (!waitRetryDelay(self.io, retryDelayMs(self.config.retryMs, retryNumber), extractCancel(opts))) return Error.Cancelled;
                 continue;
             };
             const retryNumber = @as(u64, attempt) + 1;
@@ -1509,9 +1539,10 @@ pub const Client = struct {
                     }
                 }
                 if (shouldRetry) {
+                    if (requestCancelled(opts)) return result;
                     if (!resetRequestBody(opts)) return result;
                     result.deinit();
-                    clock.sleepMillis(self.io, retryDelayMs(self.config.retryMs, retryNumber));
+                    if (!waitRetryDelay(self.io, retryDelayMs(self.config.retryMs, retryNumber), extractCancel(opts))) return Error.Cancelled;
                     continue;
                 }
             }
@@ -3510,9 +3541,25 @@ test "per-request protocol flags override client defaults including false" {
 }
 
 test "retry delay is bounded without overflowing" {
+    try std.testing.expectEqual(@as(u64, 100), retryDelayMs(100, 1));
     try std.testing.expectEqual(@as(u64, 200), retryDelayMs(100, 2));
+    try std.testing.expectEqual(@as(u64, 400), retryDelayMs(100, 3));
     try std.testing.expectEqual(maxRetryDelayMs, retryDelayMs(maxRetryDelayMs, 100));
     try std.testing.expectEqual(maxRetryDelayMs, retryDelayMs(std.math.maxInt(u64), 2));
+}
+
+test "retry policy excludes permanent client errors and respects cancellation" {
+    try std.testing.expect(retryableRequestError(Error.ConnectFailed));
+    try std.testing.expect(retryableRequestError(Error.Timeout));
+    try std.testing.expect(retryableRequestError(Error.ReadFailed));
+    try std.testing.expect(!retryableRequestError(Error.InvalidUrl));
+    try std.testing.expect(!retryableRequestError(Error.CertificateHostMismatch));
+    try std.testing.expect(!retryableRequestError(Error.Cancelled));
+
+    var cancelled = std.atomic.Value(bool).init(true);
+    try std.testing.expect(!waitRetryDelay(std.Io.Threaded.global_single_threaded.io(), 25, &cancelled));
+    cancelled.store(false, .release);
+    try std.testing.expect(waitRetryDelay(std.Io.Threaded.global_single_threaded.io(), 0, &cancelled));
 }
 
 test "client rejects retry counts above the configured safety limit" {
