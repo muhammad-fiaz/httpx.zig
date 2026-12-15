@@ -2176,6 +2176,15 @@ pub const Client = struct {
         // Request protocol selections, including explicit false aliases,
         // override the client defaults before falling back to auto.
         const reqHttpVersion = resolveHttpVersion(self.config, opts);
+        const reqBodySource = if (multipartBody) |*b| b.source() else extractBodySource(opts);
+        if (reqHttpVersion == .http10) {
+            if (reqBodySource) |source| {
+                // HTTP/1.0 has no chunked transfer coding. An unknown-length
+                // producer cannot be delimited without closing the connection
+                // before the response, so reject it before opening a socket.
+                if (source.contentLength == null) return Error.InvalidRequestOptions;
+            }
+        }
 
         const reqTls: ?req.TlsOptions = blk: {
             if (!@hasField(@TypeOf(opts), "tls")) {
@@ -2292,7 +2301,7 @@ pub const Client = struct {
             .timeoutMs = reqTimeout,
             .maxResponseSize = reqMaxSize,
             .proxy = reqProxy,
-            .bodySource = if (multipartBody) |*b| b.source() else extractBodySource(opts),
+            .bodySource = reqBodySource,
             .cancel = extractCancel(opts),
             .quic = self.config.protocols.http3.quic,
         };
@@ -3833,6 +3842,30 @@ test "client get over mtls presents certificate through high-level api" {
     try std.testing.expectEqual(@as(u16, 200), res.status);
     try std.testing.expectEqualStrings("mutual-high-level", res.body);
     try std.testing.expectEqual(HttpVersion.http10, res.version);
+}
+
+test "HTTP/1.0 rejects request streams without a known content length before dialing" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var client = Client.init(a, io, .{});
+    defer client.deinit();
+
+    const EmptyProducer = struct {
+        fn read(_: *anyopaque, _: []u8) anyerror!usize {
+            return 0;
+        }
+    };
+    var producerContext: u8 = 0;
+    var producer = CallbackReader{
+        .ctx = &producerContext,
+        .readCb = EmptyProducer.read,
+    };
+    const body = producer.source();
+
+    try std.testing.expectError(Error.InvalidRequestOptions, client.post("http://127.0.0.1:1/", .{
+        .httpVersion = .http10,
+        .body = body,
+    }));
 }
 
 test "client resolve literal IP and hostname" {

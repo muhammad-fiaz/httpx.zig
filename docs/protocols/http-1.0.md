@@ -54,8 +54,10 @@ version.
 ## Limits
 
 HTTP/1.0 does not provide chunked uploads, pipelining, or protocol-level
-compression negotiation. Use HTTP/1.1 or later when those features are
-required.
+compression negotiation. Streaming request bodies therefore need a known
+content length; the client rejects an unknown-length source before connecting
+instead of sending an ambiguous request. Use HTTP/1.1 or later for chunked or
+unknown-length uploads.
 
 ## Related
 
