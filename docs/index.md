@@ -47,66 +47,66 @@ features:
 
 ## Latest Benchmark Snapshot
 
-Benchmark target: `x86_64-windows`, `ReleaseFast` (measured 2026-11-08, httpx v0.2.4, Zig 0.17.0).
+Benchmark target: `x86_64-windows`, `ReleaseFast` (measured 2026-12-15, httpx v0.2.6, Zig 0.17.1). Results are from `zig build bench`; timings vary by machine and run.
 
 | Benchmark | Category | Avg Latency | Throughput |
 | :--- | :--- | :---: | :---: |
-| `headers_parse` | Core Operations | 221.49 ns/op | **4514882 ops/sec** |
-| `uri_parse` | Core Operations | 68.36 ns/op | **14629208 ops/sec** |
-| `status_lookup` | Core Operations | 2.35 ns/op | **426368322 ops/sec** |
-| `method_lookup` | Core Operations | 14.10 ns/op | **70926462 ops/sec** |
-| `http1_request_head` | Core Operations | 20.30 ns/op | **49253077 ops/sec** |
-| `http1_header_block` | Core Operations | 193.31 ns/op | **5173027 ops/sec** |
-| `authority_parse` | Core Operations | 11.01 ns/op | **90813324 ops/sec** |
-| `percent_decode` | Core Operations | 30.32 ns/op | **32984902 ops/sec** |
-| `percent_encode` | Core Operations | 22.21 ns/op | **45022331 ops/sec** |
-| `cookie_param_iter` | Core Operations | 78.80 ns/op | **12689936 ops/sec** |
-| `token_list_scan` | Core Operations | 28.72 ns/op | **34819911 ops/sec** |
-| `query_param_lookup` | Core Operations | 39.31 ns/op | **25440178 ops/sec** |
-| `router_static_match` | Routing | 286.30 ns/op | **3492798 ops/sec** |
-| `router_param_match` | Routing | 331.05 ns/op | **3020703 ops/sec** |
-| `router_dispatch` | Routing | 283.97 ns/op | **3521482 ops/sec** |
-| `router_typed_match` | Routing | 328.54 ns/op | **3043773 ops/sec** |
-| `router_miss_404` | Routing | 460.00 ns/op | **2173910 ops/sec** |
-| `router_reverse` | Routing | 59.07 ns/op | **16928035 ops/sec** |
-| `json_stringify` | Serialization | 190.77 ns/op | **5241977 ops/sec** |
-| `json_parse` | Serialization | 279.62 ns/op | **3576328 ops/sec** |
-| `basic_auth_encode` | Security | 24.54 ns/op | **40753615 ops/sec** |
-| `basic_auth_decode` | Security | 13.80 ns/op | **72442770 ops/sec** |
-| `bearer_token_parse` | Security | 1.06 ns/op | **947292637 ops/sec** |
-| `gzip_compress` | Compression | 15.46 us/op | **64674 ops/sec** |
-| `gzip_decompress` | Compression | 4.26 us/op | **234965 ops/sec** |
-| `deflate_compress` | Compression | 14.10 us/op | **70932 ops/sec** |
-| `deflate_decompress` | Compression | 4.30 us/op | **232776 ops/sec** |
-| `html_parse` | Parsing | 12.00 us/op | **83305 ops/sec** |
-| `html_parse_large` | Parsing | 20.50 ms/op | **48 pages/sec** |
-| `template_parse` | Parsing | 2.49 us/op | **401097 ops/sec** |
-| `template_render` | Parsing | 1.40 us/op | **716827 ops/sec** |
-| `template_incremental` | Parsing | 44.49 us/op | **22475 ops/sec** |
-| `json_feed_parse` | Parsing | 3.35 us/op | **298141 ops/sec** |
-| `live_reload_inject` | Parsing | 224.73 ns/op | **4449817 ops/sec** |
-| `watcher_scan` | Watcher | 650.99 us/op | **1536 ops/sec** |
-| `watcher_deps` | Watcher | 3.41 us/op | **292948 ops/sec** |
-| `static_safe_join` | Static Files | 92.25 ns/op | **10839673 ops/sec** |
-| `spa_fallback_policy` | SPA | 94.22 ns/op | **10613590 ops/sec** |
-| `worker_pool_submit` | Concurrency | 211.88 ns/op | **4719654 ops/sec** |
-| `concurrency_queue` | Concurrency | 23.03 ns/op | **43413329 ops/sec** |
-| `dns_cache_hit` | DNS | 87.81 ns/op | **11387939 ops/sec** |
-| `h2_frame_header` | Protocols | 2.32 ns/op | **431721142 ops/sec** |
-| `hpack_int_encode` | Protocols | 3.37 ns/op | **296837199 ops/sec** |
-| `hpack_int_decode` | Protocols | 8.76 ns/op | **114207791 ops/sec** |
-| `qpack_int_encode` | Protocols | 3.39 ns/op | **295036599 ops/sec** |
-| `qpack_int_decode` | Protocols | 2.15 ns/op | **464634355 ops/sec** |
-| `h3_frame_header` | Protocols | 2.40 ns/op | **416396009 ops/sec** |
-| `h3_varint_encode` | Protocols | 3.15 ns/op | **317430086 ops/sec** |
-| `h3_varint_decode` | Protocols | 2.96 ns/op | **338002271 ops/sec** |
-| `tls_record_seal` | TLS | 1.09 us/op | **919299 ops/sec** |
-| `tls_cert_parse` | TLS | 993.24 ns/op | **1006806 ops/sec** |
-| `client_server_get` | Network | 80.86 us/op | **12366 req/sec** |
-| `h2_pooled_get` | Network | 51.48 us/op | **19423 req/sec** |
-| `h3_get` | Network | 203.15 ms/op | **4 req/sec** |
-| `tls_full_handshake` | TLS | 3.42 ms/op | **292 ops/sec** |
-| `tls_resumed_handshake` | TLS | 2.78 ms/op | **359 ops/sec** |
+| `headers_parse` | Core Operations | 223.98 ns/op | **4464734 ops/sec** |
+| `uri_parse` | Core Operations | 60.42 ns/op | **16550372 ops/sec** |
+| `status_lookup` | Core Operations | 9.72 ns/op | **102861080 ops/sec** |
+| `method_lookup` | Core Operations | 14.11 ns/op | **70877800 ops/sec** |
+| `http1_request_head` | Core Operations | 19.69 ns/op | **50777917 ops/sec** |
+| `http1_header_block` | Core Operations | 199.77 ns/op | **5005646 ops/sec** |
+| `authority_parse` | Core Operations | 13.19 ns/op | **75797139 ops/sec** |
+| `percent_decode` | Core Operations | 34.90 ns/op | **28650339 ops/sec** |
+| `percent_encode` | Core Operations | 21.71 ns/op | **46069998 ops/sec** |
+| `cookie_param_iter` | Core Operations | 89.45 ns/op | **11179417 ops/sec** |
+| `token_list_scan` | Core Operations | 28.57 ns/op | **35004139 ops/sec** |
+| `query_param_lookup` | Core Operations | 38.79 ns/op | **25781900 ops/sec** |
+| `router_static_match` | Routing | 256.03 ns/op | **3905760 ops/sec** |
+| `router_param_match` | Routing | 314.17 ns/op | **3183019 ops/sec** |
+| `router_dispatch` | Routing | 264.87 ns/op | **3775389 ops/sec** |
+| `router_typed_match` | Routing | 320.00 ns/op | **3124993 ops/sec** |
+| `router_miss_404` | Routing | 429.57 ns/op | **2327886 ops/sec** |
+| `router_reverse` | Routing | 59.15 ns/op | **16905913 ops/sec** |
+| `json_stringify` | Serialization | 186.52 ns/op | **5361303 ops/sec** |
+| `json_parse` | Serialization | 271.29 ns/op | **3686137 ops/sec** |
+| `basic_auth_encode` | Security | 23.74 ns/op | **42121934 ops/sec** |
+| `basic_auth_decode` | Security | 13.79 ns/op | **72513161 ops/sec** |
+| `bearer_token_parse` | Security | 1.11 ns/op | **903203663 ops/sec** |
+| `gzip_compress` | Compression | 17.67 us/op | **56597 ops/sec** |
+| `gzip_decompress` | Compression | 5.11 us/op | **195758 ops/sec** |
+| `deflate_compress` | Compression | 15.44 us/op | **64769 ops/sec** |
+| `deflate_decompress` | Compression | 5.02 us/op | **199211 ops/sec** |
+| `html_parse` | Parsing | 1.64 us/op | **610206 ops/sec** |
+| `html_parse_large` | Parsing | 2.61 ms/op | **382 pages/sec** |
+| `template_parse` | Parsing | 481.56 ns/op | **2076584 ops/sec** |
+| `template_render` | Parsing | 1.45 us/op | **691453 ops/sec** |
+| `template_incremental` | Parsing | 4.32 us/op | **231373 ops/sec** |
+| `json_feed_parse` | Parsing | 3.32 us/op | **300917 ops/sec** |
+| `live_reload_inject` | Parsing | 245.29 ns/op | **4076779 ops/sec** |
+| `watcher_scan` | Watcher | 726.99 us/op | **1375 ops/sec** |
+| `watcher_deps` | Watcher | 3.19 us/op | **313097 ops/sec** |
+| `static_safe_join` | Static Files | 167.49 ns/op | **5970555 ops/sec** |
+| `spa_fallback_policy` | SPA | 109.18 ns/op | **9158791 ops/sec** |
+| `worker_pool_submit` | Concurrency | 186.44 ns/op | **5363690 ops/sec** |
+| `concurrency_queue` | Concurrency | 21.41 ns/op | **46715001 ops/sec** |
+| `dns_cache_hit` | DNS | 89.19 ns/op | **11211692 ops/sec** |
+| `h2_frame_header` | Protocols | 2.29 ns/op | **436583992 ops/sec** |
+| `hpack_int_encode` | Protocols | 4.17 ns/op | **239758131 ops/sec** |
+| `hpack_int_decode` | Protocols | 8.92 ns/op | **112073448 ops/sec** |
+| `qpack_int_encode` | Protocols | 4.07 ns/op | **245982490 ops/sec** |
+| `qpack_int_decode` | Protocols | 2.91 ns/op | **343335851 ops/sec** |
+| `h3_frame_header` | Protocols | 2.60 ns/op | **385024102 ops/sec** |
+| `h3_varint_encode` | Protocols | 3.87 ns/op | **258405945 ops/sec** |
+| `h3_varint_decode` | Protocols | 3.65 ns/op | **273743857 ops/sec** |
+| `tls_record_seal` | TLS | 1.11 us/op | **902133 ops/sec** |
+| `tls_cert_parse` | TLS | 1.05 us/op | **947873 ops/sec** |
+| `client_server_get` | Network | 66.08 us/op | **15134 req/sec** |
+| `h2_pooled_get` | Network | 51.85 us/op | **19286 req/sec** |
+| `h3_get` | Network | 203.09 ms/op | **4 req/sec** |
+| `tls_full_handshake` | TLS | 3.45 ms/op | **289 ops/sec** |
+| `tls_resumed_handshake` | TLS | 2.84 ms/op | **352 ops/sec** |
 
 
 Detailed methodology and analysis: [Benchmarks Reference](/reference/benchmarks).
