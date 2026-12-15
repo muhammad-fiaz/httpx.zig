@@ -155,6 +155,72 @@ const ConfigSchema = z.objectOf(.{
 }, .{});
 pub const Config = ConfigSchema.Value;
 
+/// Resolves protocol aliases while preserving explicit per-request false
+/// values as overrides of client-wide protocol defaults.
+fn resolveHttpVersion(config: Config, opts: anytype) HttpVersion {
+    if (@hasField(@TypeOf(opts), "httpVersion")) {
+        const raw = opts.httpVersion;
+        if (@TypeOf(raw) == @TypeOf(null)) {
+            // Forwarded absence inherits the client default.
+        } else if (@typeInfo(@TypeOf(raw)) == .optional) {
+            if (raw) |v| return normalizeHttpVersion(v);
+        } else {
+            return normalizeHttpVersion(raw);
+        }
+    }
+
+    // A true per-request alias selects that protocol directly, matching the
+    // documented precedence of request options over client configuration.
+    if (requestProtocolFlag(opts, "http10") orelse false) return .http10;
+    if (requestProtocolFlag(opts, "http11") orelse false) return .http11;
+    if (requestProtocolFlag(opts, "http2") orelse false) return .http2;
+    if (requestProtocolFlag(opts, "http3") orelse false) return .http3;
+
+    const hasRequestOverride =
+        requestProtocolFlag(opts, "http10") != null or
+        requestProtocolFlag(opts, "http11") != null or
+        requestProtocolFlag(opts, "http2") != null or
+        requestProtocolFlag(opts, "http3") != null;
+
+    if (hasRequestOverride) {
+        const http10 = requestProtocolFlag(opts, "http10") orelse config.http10;
+        const http11 = requestProtocolFlag(opts, "http11") orelse config.http11;
+        const http2 = requestProtocolFlag(opts, "http2") orelse config.http2;
+        const http3 = requestProtocolFlag(opts, "http3") orelse config.http3;
+        if (config.httpVersion) |configured| {
+            const selectedDisabled = switch (configured) {
+                .http10 => requestProtocolFlag(opts, "http10") == false,
+                .http11 => requestProtocolFlag(opts, "http11") == false,
+                .http2 => requestProtocolFlag(opts, "http2") == false,
+                .http3 => requestProtocolFlag(opts, "http3") == false,
+                .auto => false,
+            };
+            if (!selectedDisabled) return configured;
+        }
+        if (http2) return .http2;
+        if (http3) return .http3;
+        if (!http11 and http10) return .http10;
+        return .auto;
+    }
+
+    if (config.httpVersion) |v| return v;
+    if (config.http2) return .http2;
+    if (config.http3) return .http3;
+    if (!config.http11 and config.http10) return .http10;
+    return .auto;
+}
+
+fn requestProtocolFlag(opts: anytype, comptime field: []const u8) ?bool {
+    if (!@hasField(@TypeOf(opts), field)) return null;
+    const value = @field(opts, field);
+    const T = @TypeOf(value);
+    if (T == bool) return value;
+    if (comptime @typeInfo(T) == .optional) {
+        if (@typeInfo(T).optional.child == bool) return value;
+    }
+    @compileError("protocol flags must be bool or ?bool");
+}
+
 /// Nested protocol-engine tuning.
 const ProtocolsSchema = z.objectOf(.{
     .http3 = z.withDefault(Http3OptionsSchema, .{}),
@@ -1734,47 +1800,9 @@ pub const Client = struct {
             }
         }
 
-        // Resolve httpVersion with hierarchy: per-request (.httpVersion / .http2 / .http3) > client default > auto
-        const reqHttpVersion: HttpVersion = blk: {
-            if (@hasField(@TypeOf(opts), "httpVersion")) {
-                const raw = opts.httpVersion;
-                if (@TypeOf(raw) == @TypeOf(null)) {
-                    // Forwarded absence: fall through to client defaults below.
-                } else {
-                    const HVType = @TypeOf(raw);
-                    if (comptime @typeInfo(HVType) == .optional) {
-                        if (raw) |v| break :blk normalizeHttpVersion(v);
-                    } else {
-                        break :blk normalizeHttpVersion(raw);
-                    }
-                }
-            }
-            if (@hasField(@TypeOf(opts), "http10")) {
-                const v = opts.http10;
-                if (@TypeOf(v) == bool and v) break :blk .http10;
-                if (@typeInfo(@TypeOf(v)) == .optional and v != null and v.?) break :blk .http10;
-            }
-            if (@hasField(@TypeOf(opts), "http11")) {
-                const v = opts.http11;
-                if (@TypeOf(v) == bool and v) break :blk .http11;
-                if (@typeInfo(@TypeOf(v)) == .optional and v != null and v.?) break :blk .http11;
-            }
-            if (@hasField(@TypeOf(opts), "http2")) {
-                const v = opts.http2;
-                if (@TypeOf(v) == bool and v) break :blk .http2;
-                if (@typeInfo(@TypeOf(v)) == .optional and v != null and v.?) break :blk .http2;
-            }
-            if (@hasField(@TypeOf(opts), "http3")) {
-                const v = opts.http3;
-                if (@TypeOf(v) == bool and v) break :blk .http3;
-                if (@typeInfo(@TypeOf(v)) == .optional and v != null and v.?) break :blk .http3;
-            }
-            if (self.config.httpVersion) |v| break :blk v;
-            if (self.config.http2) break :blk .http2;
-            if (self.config.http3) break :blk .http3;
-            if (!self.config.http11 and self.config.http10) break :blk .http10;
-            break :blk .auto;
-        };
+        // Request protocol selections, including explicit false aliases,
+        // override the client defaults before falling back to auto.
+        const reqHttpVersion = resolveHttpVersion(self.config, opts);
 
         const reqTls: ?req.TlsOptions = blk: {
             if (!@hasField(@TypeOf(opts), "tls")) {
@@ -3432,6 +3460,29 @@ test "client camelCase config options and request options" {
         .httpVersion = .http11,
     });
     try std.testing.expectError(Error.ConnectFailed, res3);
+}
+
+test "per-request protocol flags override client defaults including false" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var h3Client = Client.init(a, io, .{ .httpVersion = .http3 });
+    defer h3Client.deinit();
+    try std.testing.expectEqual(HttpVersion.http3, resolveHttpVersion(h3Client.config, .{}));
+    try std.testing.expectEqual(HttpVersion.auto, resolveHttpVersion(h3Client.config, .{ .http3 = false }));
+    try std.testing.expectEqual(HttpVersion.http2, resolveHttpVersion(h3Client.config, .{ .http2 = true }));
+    try std.testing.expectEqual(HttpVersion.http3, resolveHttpVersion(h3Client.config, .{ .http2 = false }));
+    try std.testing.expectEqual(HttpVersion.auto, resolveHttpVersion(h3Client.config, .{ .httpVersion = .auto }));
+
+    var h2Client = Client.init(a, io, .{ .http2 = true });
+    defer h2Client.deinit();
+    try std.testing.expectEqual(HttpVersion.http2, resolveHttpVersion(h2Client.config, .{}));
+    try std.testing.expectEqual(HttpVersion.auto, resolveHttpVersion(h2Client.config, .{ .http2 = false }));
+
+    const noOverride: ?bool = null;
+    var h3AliasClient = Client.init(a, io, .{ .http3 = true });
+    defer h3AliasClient.deinit();
+    try std.testing.expectEqual(HttpVersion.http3, resolveHttpVersion(h3AliasClient.config, .{ .http3 = noOverride }));
 }
 
 test "normalizeMethod enum and string literals" {

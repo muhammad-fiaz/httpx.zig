@@ -346,6 +346,12 @@ optional fields fall back to client-level defaults.
 | `earlyData` | inline `.{}` | `{}` | Per-request 0-RTT early-data settings (`.enabled`, `.allowUnsafeMethods`). |
 | `cancel` | `*const std.atomic.Value(bool)` | `null` | Cooperative cancellation flag. |
 
+For protocol aliases, a non-null per-request flag overrides that flag in the
+client configuration. Setting a flag to `false` disables that protocol for
+the request and lets the remaining client protocol preferences apply; if no
+version is selected, the request uses `.auto`. A non-null `httpVersion` takes
+precedence over the aliases, while `null` inherits the client defaults.
+
 Pass request fields directly to the operation:
 
 ```zig
