@@ -277,11 +277,13 @@ omitted builder retry values inherit the client configuration.
 `Client.batch` accepts protocol selection (`httpVersion`, `http10`, `http11`,
 `http2`, or `http3`), TLS settings, and the four retry policy options. Each
 `BatchRequest` contains its method, URL, optional body, headers, and optional
-per-request TLS settings. Requests with a TLS policy that differs from the
-batch policy use the regular request path; compatible same-origin HTTP/2 or
-HTTP/3 requests can be multiplexed when retries are disabled. Batches with
-retries enabled use the regular per-request path so each result honors the
-retry and replay rules.
+per-request TLS settings. Batch-level TLS fields override only the specified
+client defaults; omitted or null fields inherit. A per-request TLS value
+selects that request's TLS policy. Requests with a TLS policy that differs
+from the batch policy use the regular request path; compatible same-origin
+HTTP/2 or HTTP/3 requests can be multiplexed when retries are disabled. Batches
+with retries enabled use the regular per-request path so each result honors
+the retry and replay rules.
 
 ### Cookie Jar API
 

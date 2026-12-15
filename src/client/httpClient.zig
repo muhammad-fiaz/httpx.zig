@@ -409,8 +409,27 @@ fn requestProtocolFlag(opts: anytype, comptime field: []const u8) ?bool {
 fn requestOverrideOr(opts: anytype, comptime field: []const u8, default: anytype) @TypeOf(default) {
     if (comptime !@hasField(@TypeOf(opts), field)) return default;
     const value = @field(opts, field);
+    if (comptime @TypeOf(value) == @TypeOf(null)) return default;
     if (comptime @typeInfo(@TypeOf(value)) == .optional) return value orelse default;
     return value;
+}
+
+fn mergeTlsOptions(base: req.TlsOptions, override: anytype) req.TlsOptions {
+    const T = @TypeOf(override);
+    if (T == @TypeOf(null)) return base;
+    if (comptime @typeInfo(T) == .optional) {
+        if (override) |value| return mergeTlsOptions(base, value);
+        return base;
+    }
+    if (@typeInfo(T) != .@"struct") @compileError("TLS overrides must be a struct or optional struct");
+    return .{
+        .verify = requestOverrideOr(override, "verify", base.verify),
+        .caBundle = requestOverrideOr(override, "caBundle", base.caBundle),
+        .caPem = requestOverrideOr(override, "caPem", base.caPem),
+        .clientCertPem = requestOverrideOr(override, "clientCertPem", base.clientCertPem),
+        .clientKeyPem = requestOverrideOr(override, "clientKeyPem", base.clientKeyPem),
+        .allowTruncation = requestOverrideOr(override, "allowTruncation", base.allowTruncation),
+    };
 }
 
 fn optionOrNull(opts: anytype, comptime field: []const u8, comptime T: type) ?T {
@@ -1000,7 +1019,10 @@ pub const Client = struct {
         const batchVersion = resolveHttpVersion(self.config, opts);
         const wantH2 = batchVersion == .http2;
         const wantH3 = batchVersion == .http3;
-        const batchTls = requestOverrideOr(opts, "tls", self.config.tls orelse req.TlsOptions{});
+        const batchTls = if (@hasField(@TypeOf(opts), "tls"))
+            mergeTlsOptions(self.config.tls orelse req.TlsOptions{}, opts.tls)
+        else
+            self.config.tls orelse req.TlsOptions{};
         var sameTls = true;
         for (requests) |r| {
             if (r.tls) |itemTls| {
@@ -3221,6 +3243,7 @@ test "batch retries each result using per-batch retry policy" {
     };
     const results = try client.batch(&requests, .{
         .httpVersion = .http11,
+        .tls = .{ .verify = .caBundle },
         .maxRetries = 1,
         .retryMs = 0,
         .retryStatusCodes = &.{503},
@@ -3866,6 +3889,24 @@ test "HTTP/1.0 rejects request streams without a known content length before dia
         .httpVersion = .http10,
         .body = body,
     }));
+}
+
+test "batch TLS overrides inherit omitted and null fields" {
+    const base = req.TlsOptions{
+        .verify = .none,
+        .caPem = "base-ca",
+        .clientCertPem = "client-cert",
+        .clientKeyPem = "client-key",
+        .allowTruncation = true,
+    };
+    const merged = mergeTlsOptions(base, .{ .caPem = "request-ca" });
+    try std.testing.expect(merged.verify == .none);
+    try std.testing.expectEqualStrings("request-ca", merged.caPem.?);
+    try std.testing.expectEqualStrings("client-cert", merged.clientCertPem.?);
+    try std.testing.expect(merged.allowTruncation);
+
+    const inheritedNull = mergeTlsOptions(base, .{ .caPem = @as(?[]const u8, null) });
+    try std.testing.expectEqualStrings("base-ca", inheritedNull.caPem.?);
 }
 
 test "client resolve literal IP and hostname" {
