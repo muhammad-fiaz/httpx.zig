@@ -267,6 +267,11 @@ All methods are URL-first (`url`, then options):
 
 Request option names are checked at compile time; misspelled top-level options
 are compile errors. Put custom names in `.headers` or `.query` maps.
+`graphql` forwards supported transport, cancellation, redirect, response-size,
+and retry options while retaining its generated JSON body and default JSON
+headers unless caller headers replace them. The fluent builder exposes
+`maxRetries`, `retryMs`, `retryStatusCodes`, and `retryUnsafeMethods` setters;
+omitted builder retry values inherit the client configuration.
 
 ### Cookie Jar API
 

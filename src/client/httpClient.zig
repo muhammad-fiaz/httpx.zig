@@ -413,6 +413,13 @@ fn requestOverrideOr(opts: anytype, comptime field: []const u8, default: anytype
     return value;
 }
 
+fn optionOrNull(opts: anytype, comptime field: []const u8, comptime T: type) ?T {
+    if (comptime !@hasField(@TypeOf(opts), field)) return null;
+    const value = @field(opts, field);
+    if (comptime @typeInfo(@TypeOf(value)) == .optional) return value;
+    return value;
+}
+
 const RetryPolicy = struct {
     maxRetries: u32,
     delayMs: u64,
@@ -1307,11 +1314,28 @@ pub const Client = struct {
         return self.doRequestWithOverride(.POST, url, .{
             .body = payloadJson,
             .headers = if (@hasField(@TypeOf(opts), "headers")) opts.headers else @as([]const req.Header, &gqlHeaders),
+            .query = optionOrNull(opts, "query", []const req.Header),
+            .followRedirects = optionOrNull(opts, "followRedirects", bool),
+            .maxRedirects = optionOrNull(opts, "maxRedirects", u8),
+            .allowLfLineEndings = optionOrNull(opts, "allowLfLineEndings", bool),
             .timeoutMs = timeout,
+            .maxResponseSize = optionOrNull(opts, "maxResponseSize", usize),
             .bearerAuth = bearer,
+            .basicAuth = optionOrNull(opts, "basicAuth", []const u8),
+            .cookie = optionOrNull(opts, "cookie", []const u8),
             .tls = if (@hasField(@TypeOf(opts), "tls")) opts.tls else null,
-            .proxy = if (@hasField(@TypeOf(opts), "proxy")) opts.proxy else null,
-            .httpVersion = if (@hasField(@TypeOf(opts), "httpVersion")) opts.httpVersion else null,
+            .proxy = optionOrNull(opts, "proxy", []const u8),
+            .httpVersion = optionOrNull(opts, "httpVersion", HttpVersion),
+            .http10 = optionOrNull(opts, "http10", bool),
+            .http11 = optionOrNull(opts, "http11", bool),
+            .http2 = optionOrNull(opts, "http2", bool),
+            .http3 = optionOrNull(opts, "http3", bool),
+            .earlyData = if (@hasField(@TypeOf(opts), "earlyData")) opts.earlyData else null,
+            .cancel = optionOrNull(opts, "cancel", *const std.atomic.Value(bool)),
+            .maxRetries = optionOrNull(opts, "maxRetries", u32),
+            .retryMs = optionOrNull(opts, "retryMs", u64),
+            .retryStatusCodes = optionOrNull(opts, "retryStatusCodes", []const u16),
+            .retryUnsafeMethods = optionOrNull(opts, "retryUnsafeMethods", bool),
         });
     }
 
@@ -1333,6 +1357,10 @@ pub const Client = struct {
         bodyBytes: ?[]const u8 = null,
         jsonAllocated: ?[]u8 = null,
         timeoutMsValue: ?u64 = null,
+        maxRetriesValue: ?u32 = null,
+        retryMsValue: ?u64 = null,
+        retryStatusCodesValue: ?[]const u16 = null,
+        retryUnsafeMethodsValue: ?bool = null,
         bearerAuthValue: ?[]const u8 = null,
         basicAuthValue: ?[]const u8 = null,
         cancelValue: ?*const std.atomic.Value(bool) = null,
@@ -1378,6 +1406,30 @@ pub const Client = struct {
         /// Sets the per-request timeout in milliseconds.
         pub fn timeoutMs(self: *RequestBuilder, ms: u64) *RequestBuilder {
             self.timeoutMsValue = ms;
+            return self;
+        }
+
+        /// Sets the maximum number of retries for this request (0 through 100).
+        pub fn maxRetries(self: *RequestBuilder, count: u32) *RequestBuilder {
+            self.maxRetriesValue = count;
+            return self;
+        }
+
+        /// Sets the initial retry delay in milliseconds for this request.
+        pub fn retryMs(self: *RequestBuilder, ms: u64) *RequestBuilder {
+            self.retryMsValue = ms;
+            return self;
+        }
+
+        /// Sets response status codes that trigger retries for this request.
+        pub fn retryStatusCodes(self: *RequestBuilder, codes: []const u16) *RequestBuilder {
+            self.retryStatusCodesValue = codes;
+            return self;
+        }
+
+        /// Allows retries for POST, PATCH, and CONNECT when the body can replay.
+        pub fn retryUnsafeMethods(self: *RequestBuilder, allow: bool) *RequestBuilder {
+            self.retryUnsafeMethodsValue = allow;
             return self;
         }
 
@@ -1439,6 +1491,10 @@ pub const Client = struct {
                 .query = self.queryList.items,
                 .body = self.bodyBytes orelse "",
                 .timeoutMs = self.timeoutMsValue,
+                .maxRetries = self.maxRetriesValue,
+                .retryMs = self.retryMsValue,
+                .retryStatusCodes = self.retryStatusCodesValue,
+                .retryUnsafeMethods = self.retryUnsafeMethodsValue,
                 .bearerAuth = self.bearerAuthValue,
                 .basicAuth = self.basicAuthValue,
                 .cancel = self.cancelValue,
@@ -1452,6 +1508,10 @@ pub const Client = struct {
                 .query = self.queryList.items,
                 .body = self.bodyBytes orelse "",
                 .timeoutMs = self.timeoutMsValue,
+                .maxRetries = self.maxRetriesValue,
+                .retryMs = self.retryMsValue,
+                .retryStatusCodes = self.retryStatusCodesValue,
+                .retryUnsafeMethods = self.retryUnsafeMethodsValue,
                 .bearerAuth = self.bearerAuthValue,
                 .basicAuth = self.basicAuthValue,
                 .cancel = self.cancelValue,
@@ -2196,7 +2256,7 @@ pub const Client = struct {
                 }
                 break :blk self.config.earlyData;
             },
-            .allowLfLineEndings = if (@hasField(@TypeOf(opts), "allowLfLineEndings")) opts.allowLfLineEndings else self.config.allowLfLineEndings,
+            .allowLfLineEndings = requestOverrideOr(opts, "allowLfLineEndings", self.config.allowLfLineEndings),
             .httpVersion = reqHttpVersion,
             .tls = reqTls,
             .cookie = reqCookie,
@@ -3973,6 +4033,90 @@ test "per-request retry options apply to streaming responses before handoff" {
     defer a.free(body);
     try std.testing.expectEqualStrings("ok", body);
 
+    response.deinit();
+    client.deinit();
+    thread.join();
+    joined = true;
+    try std.testing.expect(serverResult == null);
+}
+
+test "GraphQL forwards all supported per-request transport and retry options" {
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+    var listener = try tcp.Listener.bind(ctx.io, 0);
+    const port = listener.localPort();
+
+    const Acceptor = struct {
+        fn run(lst: *tcp.Listener, io: std.Io, out: *?anyerror) void {
+            for (0..4) |attempt| {
+                var conn = lst.accept(io) catch |err| {
+                    out.* = err;
+                    return;
+                };
+                defer conn.close();
+                var request: [4096]u8 = undefined;
+                var used: usize = 0;
+                while (std.mem.indexOf(u8, request[0..used], "\r\n\r\n") == null) {
+                    if (used == request.len) {
+                        out.* = error.RequestTooLarge;
+                        return;
+                    }
+                    const n = conn.read(request[used..]) catch |err| {
+                        out.* = err;
+                        return;
+                    };
+                    if (n == 0) {
+                        out.* = error.UnexpectedEof;
+                        return;
+                    }
+                    used += n;
+                }
+                const response = if (attempt % 2 == 0)
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                else
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                conn.writeAll(response) catch |err| {
+                    out.* = err;
+                    return;
+                };
+            }
+            out.* = null;
+        }
+    };
+    var serverResult: ?anyerror = error.NotRun;
+    const thread = try std.Thread.spawn(.{}, Acceptor.run, .{ &listener, ctx.io, &serverResult });
+    var joined = false;
+    defer {
+        listener.close(ctx.io);
+        if (!joined) thread.join();
+    }
+
+    var client = Client.init(a, ctx.io, .{ .maxRetries = 0, .retryUnsafeMethods = false });
+    errdefer client.deinit();
+    var urlBuf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/graphql", .{port});
+    var response = try client.graphql(url, "query { ping }", null, .{
+        .httpVersion = .http11,
+        .timeoutMs = 2_000,
+        .maxRetries = 1,
+        .retryMs = 0,
+        .retryStatusCodes = &.{503},
+        .retryUnsafeMethods = true,
+    });
+    errdefer response.deinit();
+    try std.testing.expectEqual(@as(u16, 200), response.status);
+    try std.testing.expectEqualStrings("{}", response.body);
+
+    var builder = client.builder(.GET, url);
+    errdefer builder.deinit();
+    _ = builder.maxRetries(1).retryMs(0).retryStatusCodes(&.{503});
+    var builderResponse = try builder.send();
+    errdefer builderResponse.deinit();
+    try std.testing.expectEqual(@as(u16, 200), builderResponse.status);
+
+    builderResponse.deinit();
+    builder.deinit();
     response.deinit();
     client.deinit();
     thread.join();
