@@ -108,12 +108,14 @@ fn indexHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
 }
 
 fn statusHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    const uptimeMs: u64 = @intCast(@max(1, httpx.clock.monotonicMillis(ctx.io)));
     return ctx.json(.{
         .status = "online",
         .engine = "httpx.zig",
-        .protocols = [_][]const u8{ "HTTP/1.1", "HTTP/2", "HTTP/3", "QUIC", "TLS 1.2", "TLS 1.3" },
-        .version = if (currentVersion.load(.acquire) == 1) "1.0.0" else "2.0.0-reloaded",
-        .uptimeMs = 42000,
+        .protocols = [_][]const u8{ "HTTP/1.1", "HTTP/2", "HTTP/3", "QUIC", "TLS 1.3" },
+        .version = httpx.version,
+        .reloadGeneration = currentVersion.load(.acquire),
+        .uptimeMs = uptimeMs,
         .hotReloadActive = true,
     });
 }
@@ -198,12 +200,14 @@ pub fn main() !void {
 ## Expected Output
 
 ```text
-Listening on http://127.0.0.1:54321
-GET /api/status -> status=200, body={"status":"online","engine":"httpx.zig","protocols":["HTTP/1.1","HTTP/2","HTTP/3","QUIC","TLS 1.2","TLS 1.3"],"version":"1.0.0","uptimeMs":42000,"hotReloadActive":true}
+Listening on http://127.0.0.1:<ephemeral-port>
+GET /api/status -> status=200, body={"status":"online","engine":"httpx.zig","protocols":["HTTP/1.1","HTTP/2","HTTP/3","QUIC","TLS 1.3"],"version":"0.2.6","reloadGeneration":1,"uptimeMs":<elapsed-milliseconds>,"hotReloadActive":true}
 POST /api/trigger-reload -> status=200
-GET /api/status (reloaded) -> status=200, body={"status":"online","engine":"httpx.zig","protocols":["HTTP/1.1","HTTP/2","HTTP/3","QUIC","TLS 1.2","TLS 1.3"],"version":"2.0.0-reloaded","uptimeMs":42000,"hotReloadActive":true}
+GET /api/status (reloaded) -> status=200, body={"status":"online","engine":"httpx.zig","protocols":["HTTP/1.1","HTTP/2","HTTP/3","QUIC","TLS 1.3"],"version":"0.2.6","reloadGeneration":2,"uptimeMs":<elapsed-milliseconds>,"hotReloadActive":true}
 Browser demo server verification completed successfully.
 ```
+
+The port and elapsed-millisecond values vary between runs.
 
 The port is ephemeral so it varies on every run; response bodies show the representative JSON payload shape.
 

@@ -6,6 +6,10 @@ independent servers in one process subscribe to the same process-wide backend.
 ```zig
 //! Cross-platform signal handling and graceful shutdown.
 //!
+//! With the default configuration Ctrl+C (Windows, Linux, macOS) and SIGTERM
+//! (POSIX) stop the server gracefully: acceptance stops, active requests are
+//! allowed to finish, and a second signal escalates to immediate shutdown.
+//!
 //! Build with: `zig build example-server-signals`
 
 const std = @import("std");
@@ -25,14 +29,20 @@ pub fn main() !void {
     });
     defer primary.deinit();
 
-    // Independent second server. Process-wide termination reaches every
-    // server whose signal mask matches.
+    // Independent second server in the same process. Process-wide termination
+    // reaches every server whose signal mask matches.
     var metrics = try httpx.Server.init(allocator, io, .{
         .host = "127.0.0.1",
         .port = 9090,
         .signals = .{ .drainMs = 5_000 },
     });
     defer metrics.deinit();
+
+    // Applications that own signals disable the integration:
+    //
+    //   .signals = .{ .enabled = false }
+    //
+    // and call `server.shutdown()` or `server.stop()` themselves.
 
     const MetricsThread = struct {
         fn run(server: *httpx.Server) void {
@@ -43,7 +53,8 @@ pub fn main() !void {
 
     primary.run();
 
-    // Both servers drained independently; join the second tier.
+    // Both servers received the same process-wide event and drained their own
+    // in-flight requests. Join the second tier before leaving main.
     metrics.shutdown();
     metricsThread.join();
 }

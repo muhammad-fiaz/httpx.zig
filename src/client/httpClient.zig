@@ -141,7 +141,7 @@ const ConfigSchema = z.objectOf(.{
     .tls = z.optional(req.TlsOptionsSchema),
     .timeoutMs = z.optional(z.integer(u64, .{})),
     .maxResponseSize = z.optional(z.integer(usize, .{})),
-    .maxRetries = z.withDefault(z.integer(u32, .{}), 0),
+    .maxRetries = z.withDefault(z.integer(u32, .{ .max = 100 }), 0),
     .retryMs = z.withDefault(z.integer(u64, .{}), 1000),
     .retryStatusCodes = z.withDefault(z.array(z.integer(u16, .{}), .{}), &.{ 502, 503, 504 }),
     .retryUnsafeMethods = z.withDefault(z.boolean(.{}), false),
@@ -154,6 +154,308 @@ const ConfigSchema = z.objectOf(.{
     .protocols = z.withDefault(ProtocolsSchema, .{}),
 }, .{});
 pub const Config = ConfigSchema.Value;
+
+const maxRetryDelayMs: u64 = 60_000;
+
+fn retryDelayMs(baseMs: u64, retryNumber: u64) u64 {
+    var delay = @min(baseMs, maxRetryDelayMs);
+    var exponent = retryNumber -| 1;
+    while (exponent > 0 and delay < maxRetryDelayMs) : (exponent -= 1) {
+        delay = @min(std.math.mul(u64, delay, 2) catch maxRetryDelayMs, maxRetryDelayMs);
+    }
+    return delay;
+}
+
+fn shortWeekday(value: []const u8) ?u3 {
+    if (std.mem.eql(u8, value, "Mon")) return 1;
+    if (std.mem.eql(u8, value, "Tue")) return 2;
+    if (std.mem.eql(u8, value, "Wed")) return 3;
+    if (std.mem.eql(u8, value, "Thu")) return 4;
+    if (std.mem.eql(u8, value, "Fri")) return 5;
+    if (std.mem.eql(u8, value, "Sat")) return 6;
+    if (std.mem.eql(u8, value, "Sun")) return 7;
+    return null;
+}
+
+fn fullWeekday(value: []const u8) ?u3 {
+    if (std.mem.eql(u8, value, "Monday")) return 1;
+    if (std.mem.eql(u8, value, "Tuesday")) return 2;
+    if (std.mem.eql(u8, value, "Wednesday")) return 3;
+    if (std.mem.eql(u8, value, "Thursday")) return 4;
+    if (std.mem.eql(u8, value, "Friday")) return 5;
+    if (std.mem.eql(u8, value, "Saturday")) return 6;
+    if (std.mem.eql(u8, value, "Sunday")) return 7;
+    return null;
+}
+
+fn httpMonth(value: []const u8) ?u4 {
+    if (std.mem.eql(u8, value, "Jan")) return 1;
+    if (std.mem.eql(u8, value, "Feb")) return 2;
+    if (std.mem.eql(u8, value, "Mar")) return 3;
+    if (std.mem.eql(u8, value, "Apr")) return 4;
+    if (std.mem.eql(u8, value, "May")) return 5;
+    if (std.mem.eql(u8, value, "Jun")) return 6;
+    if (std.mem.eql(u8, value, "Jul")) return 7;
+    if (std.mem.eql(u8, value, "Aug")) return 8;
+    if (std.mem.eql(u8, value, "Sep")) return 9;
+    if (std.mem.eql(u8, value, "Oct")) return 10;
+    if (std.mem.eql(u8, value, "Nov")) return 11;
+    if (std.mem.eql(u8, value, "Dec")) return 12;
+    return null;
+}
+
+fn httpDateSeconds(weekday: u3, day: u8, month: u4, year: u16, hour: u8, minute: u8, second: u8) ?u64 {
+    if (day == 0 or hour > 23 or minute > 59 or second > 60) return null;
+    const month_enum: std.time.epoch.Month = @fromBackingInt(@intCast(month));
+    if (day > std.time.epoch.getDaysInMonth(year, month_enum)) return null;
+
+    var days: i64 = 0;
+    if (year >= std.time.epoch.epoch_year) {
+        var y: u16 = std.time.epoch.epoch_year;
+        while (y < year) : (y += 1) days += std.time.epoch.getDaysInYear(y);
+    } else {
+        var y = year;
+        while (y < std.time.epoch.epoch_year) : (y += 1) days -= std.time.epoch.getDaysInYear(y);
+    }
+    var m: u4 = 1;
+    while (m < month) : (m += 1) days += std.time.epoch.getDaysInMonth(year, @fromBackingInt(@intCast(m)));
+    days += day - 1;
+
+    // 1970-01-01 was Thursday. A mismatched weekday is not a valid HTTP-date.
+    const actual_weekday: u3 = @intCast(@mod(days + 3, 7) + 1);
+    if (weekday != actual_weekday) return null;
+    if (days < 0) return 0;
+    const seconds = @as(u64, @intCast(days)) * std.time.epoch.secs_per_day + @as(u64, hour) * 3600 + @as(u64, minute) * 60 + second;
+    return seconds;
+}
+
+fn parseHttpTime(value: []const u8) ?struct { hour: u8, minute: u8, second: u8 } {
+    if (value.len != 8 or value[2] != ':' or value[5] != ':') return null;
+    return .{
+        .hour = std.fmt.parseInt(u8, value[0..2], 10) catch return null,
+        .minute = std.fmt.parseInt(u8, value[3..5], 10) catch return null,
+        .second = std.fmt.parseInt(u8, value[6..8], 10) catch return null,
+    };
+}
+
+fn parseHttpDateSeconds(value: []const u8, nowSeconds: u64) ?u64 {
+    if (value.len == 29 and value[3] == ',' and value[4] == ' ' and value[7] == ' ' and
+        value[11] == ' ' and value[16] == ' ' and value[25] == ' ' and std.mem.eql(u8, value[26..29], "GMT"))
+    {
+        const weekday = shortWeekday(value[0..3]) orelse return null;
+        const day = std.fmt.parseInt(u8, value[5..7], 10) catch return null;
+        const month = httpMonth(value[8..11]) orelse return null;
+        const year = std.fmt.parseInt(u16, value[12..16], 10) catch return null;
+        const time = parseHttpTime(value[17..25]) orelse return null;
+        return httpDateSeconds(weekday, day, month, year, time.hour, time.minute, time.second);
+    }
+
+    if (std.mem.indexOfScalar(u8, value, ',')) |comma| {
+        const weekday = fullWeekday(value[0..comma]) orelse return null;
+        const start = comma + 2;
+        if (comma + 1 >= value.len or value[comma + 1] != ' ' or value.len != start + 22) return null;
+        const day = std.fmt.parseInt(u8, value[start .. start + 2], 10) catch return null;
+        if (value[start + 2] != '-' or value[start + 6] != '-' or value[start + 9] != ' ' or
+            value[start + 18] != ' ' or !std.mem.eql(u8, value[start + 19 .. start + 22], "GMT")) return null;
+        const month = httpMonth(value[start + 3 .. start + 6]) orelse return null;
+        const short_year = std.fmt.parseInt(u8, value[start + 7 .. start + 9], 10) catch return null;
+        const time = parseHttpTime(value[start + 10 .. start + 18]) orelse return null;
+        const now_epoch = std.time.epoch.EpochSeconds{ .secs = nowSeconds };
+        const now_year_day = now_epoch.getEpochDay().calculateYearDay();
+        const now_year = now_year_day.year;
+        var year: u32 = (now_year / 100) * 100 + short_year;
+        const now_month_day = now_year_day.calculateMonthDay();
+        const now_day = @as(u8, @intCast(now_month_day.day_index)) + 1;
+        const now_time = now_epoch.getDaySeconds();
+        const now_hour: u8 = @intCast(now_time.getHoursIntoDay());
+        const now_minute: u8 = @intCast(now_time.getMinutesIntoHour());
+        const now_second: u8 = @intCast(now_time.getSecondsIntoMinute());
+        const later_in_year = month > now_month_day.month.numeric() or
+            (month == now_month_day.month.numeric() and
+                (day > now_day or
+                    (day == now_day and
+                        (time.hour > now_hour or
+                            (time.hour == now_hour and
+                                (time.minute > now_minute or
+                                    (time.minute == now_minute and time.second > now_second)))))));
+        const more_than_fifty_years_ahead = year > @as(u32, now_year) + 50 or
+            (year == @as(u32, now_year) + 50 and later_in_year);
+        if (more_than_fifty_years_ahead) year -= 100;
+        if (year > std.math.maxInt(u16)) return null;
+        return httpDateSeconds(weekday, day, month, @intCast(year), time.hour, time.minute, time.second);
+    }
+
+    if (value.len == 24 and value[3] == ' ' and value[7] == ' ' and value[10] == ' ' and value[19] == ' ') {
+        const weekday = shortWeekday(value[0..3]) orelse return null;
+        const month = httpMonth(value[4..7]) orelse return null;
+        const day = if (value[8] == ' ')
+            std.fmt.parseInt(u8, value[9..10], 10) catch return null
+        else
+            std.fmt.parseInt(u8, value[8..10], 10) catch return null;
+        const time = parseHttpTime(value[11..19]) orelse return null;
+        const year = std.fmt.parseInt(u16, value[20..24], 10) catch return null;
+        return httpDateSeconds(weekday, day, month, year, time.hour, time.minute, time.second);
+    }
+    return null;
+}
+
+fn retryAfterDelayMs(value: []const u8, nowSeconds: u64) ?u64 {
+    if (value.len == 0) return null;
+    var deltaSeconds: u64 = undefined;
+    if (std.ascii.isDigit(value[0])) {
+        deltaSeconds = std.fmt.parseInt(u64, value, 10) catch return null;
+    } else if (std.ascii.isWhitespace(value[0])) {
+        return null;
+    } else {
+        const targetSeconds = parseHttpDateSeconds(value, nowSeconds) orelse return null;
+        deltaSeconds = targetSeconds -| nowSeconds;
+    }
+    const delayMs = std.math.mul(u64, deltaSeconds, 1000) catch maxRetryDelayMs;
+    return @min(delayMs, maxRetryDelayMs);
+}
+
+fn retryableRequestError(err: Error) bool {
+    return switch (err) {
+        error.ConnectFailed, error.DnsFailed, error.Timeout, error.ReadFailed, error.WriteFailed => true,
+        else => false,
+    };
+}
+
+fn waitRetryDelay(io: std.Io, delayMs: u64, cancel: ?*const std.atomic.Value(bool)) bool {
+    var remaining = delayMs;
+    while (remaining > 0) {
+        if (cancel) |flag| if (flag.load(.acquire)) return false;
+        const quantum = @min(remaining, 25);
+        clock.sleepMillis(io, quantum);
+        remaining -= quantum;
+    }
+    if (cancel) |flag| return !flag.load(.acquire);
+    return true;
+}
+
+fn requestCancelled(opts: anytype) bool {
+    if (extractCancel(opts)) |flag| return flag.load(.acquire);
+    return false;
+}
+
+/// Resolves protocol aliases while preserving explicit per-request false
+/// values as overrides of client-wide protocol defaults.
+fn resolveHttpVersion(config: Config, opts: anytype) HttpVersion {
+    if (@hasField(@TypeOf(opts), "httpVersion")) {
+        const raw = opts.httpVersion;
+        if (@TypeOf(raw) == @TypeOf(null)) {
+            // Forwarded absence inherits the client default.
+        } else if (@typeInfo(@TypeOf(raw)) == .optional) {
+            if (raw) |v| return normalizeHttpVersion(v);
+        } else {
+            return normalizeHttpVersion(raw);
+        }
+    }
+
+    // A true per-request alias selects that protocol directly, matching the
+    // documented precedence of request options over client configuration.
+    if (requestProtocolFlag(opts, "http10") orelse false) return .http10;
+    if (requestProtocolFlag(opts, "http11") orelse false) return .http11;
+    if (requestProtocolFlag(opts, "http2") orelse false) return .http2;
+    if (requestProtocolFlag(opts, "http3") orelse false) return .http3;
+
+    const hasRequestOverride =
+        requestProtocolFlag(opts, "http10") != null or
+        requestProtocolFlag(opts, "http11") != null or
+        requestProtocolFlag(opts, "http2") != null or
+        requestProtocolFlag(opts, "http3") != null;
+
+    if (hasRequestOverride) {
+        const http10 = requestProtocolFlag(opts, "http10") orelse config.http10;
+        const http11 = requestProtocolFlag(opts, "http11") orelse config.http11;
+        const http2 = requestProtocolFlag(opts, "http2") orelse config.http2;
+        const http3 = requestProtocolFlag(opts, "http3") orelse config.http3;
+        if (config.httpVersion) |configured| {
+            const selectedDisabled = switch (configured) {
+                .http10 => requestProtocolFlag(opts, "http10") == false,
+                .http11 => requestProtocolFlag(opts, "http11") == false,
+                .http2 => requestProtocolFlag(opts, "http2") == false,
+                .http3 => requestProtocolFlag(opts, "http3") == false,
+                .auto => false,
+            };
+            if (!selectedDisabled) return configured;
+        }
+        if (http2) return .http2;
+        if (http3) return .http3;
+        if (!http11 and http10) return .http10;
+        return .auto;
+    }
+
+    if (config.httpVersion) |v| return v;
+    if (config.http2) return .http2;
+    if (config.http3) return .http3;
+    if (!config.http11 and config.http10) return .http10;
+    return .auto;
+}
+
+fn requestProtocolFlag(opts: anytype, comptime field: []const u8) ?bool {
+    if (!@hasField(@TypeOf(opts), field)) return null;
+    const value = @field(opts, field);
+    const T = @TypeOf(value);
+    if (T == bool) return value;
+    if (comptime @typeInfo(T) == .optional) {
+        if (@typeInfo(T).optional.child == bool) return value;
+    }
+    @compileError("protocol flags must be bool or ?bool");
+}
+
+/// Resolves a request-level value against the client-wide default.
+/// Generic option literals may use concrete values or typed optionals.
+fn requestOverrideOr(opts: anytype, comptime field: []const u8, default: anytype) @TypeOf(default) {
+    if (comptime !@hasField(@TypeOf(opts), field)) return default;
+    const value = @field(opts, field);
+    if (comptime @TypeOf(value) == @TypeOf(null)) return default;
+    if (comptime @typeInfo(@TypeOf(value)) == .optional) return value orelse default;
+    return value;
+}
+
+fn mergeTlsOptions(base: req.TlsOptions, override: anytype) req.TlsOptions {
+    const T = @TypeOf(override);
+    if (T == @TypeOf(null)) return base;
+    if (comptime @typeInfo(T) == .optional) {
+        if (override) |value| return mergeTlsOptions(base, value);
+        return base;
+    }
+    if (@typeInfo(T) != .@"struct") @compileError("TLS overrides must be a struct or optional struct");
+    return .{
+        .verify = requestOverrideOr(override, "verify", base.verify),
+        .caBundle = requestOverrideOr(override, "caBundle", base.caBundle),
+        .caPem = requestOverrideOr(override, "caPem", base.caPem),
+        .clientCertPem = requestOverrideOr(override, "clientCertPem", base.clientCertPem),
+        .clientKeyPem = requestOverrideOr(override, "clientKeyPem", base.clientKeyPem),
+        .allowTruncation = requestOverrideOr(override, "allowTruncation", base.allowTruncation),
+    };
+}
+
+fn optionOrNull(opts: anytype, comptime field: []const u8, comptime T: type) ?T {
+    if (comptime !@hasField(@TypeOf(opts), field)) return null;
+    const value = @field(opts, field);
+    if (comptime @typeInfo(@TypeOf(value)) == .optional) return value;
+    return value;
+}
+
+const RetryPolicy = struct {
+    maxRetries: u32,
+    delayMs: u64,
+    statusCodes: []const u16,
+    unsafeMethods: bool,
+};
+
+fn resolveRetryPolicy(config: Config, opts: anytype) Error!RetryPolicy {
+    const maxRetries = requestOverrideOr(opts, "maxRetries", config.maxRetries);
+    if (maxRetries > 100) return Error.InvalidRequestOptions;
+    return .{
+        .maxRetries = maxRetries,
+        .delayMs = requestOverrideOr(opts, "retryMs", config.retryMs),
+        .statusCodes = requestOverrideOr(opts, "retryStatusCodes", config.retryStatusCodes),
+        .unsafeMethods = requestOverrideOr(opts, "retryUnsafeMethods", config.retryUnsafeMethods),
+    };
+}
 
 /// Nested protocol-engine tuning.
 const ProtocolsSchema = z.objectOf(.{
@@ -184,34 +486,41 @@ pub const DnsCacheOptions = DnsCacheOptionsSchema.Value;
 /// single, compile-time source of truth for the *names* and documented
 /// defaults, and [`validateRequestOptions`] rejects misspelled or unknown
 /// fields at build time — there is no runtime string allowlist.
-pub const RequestOptionsSchema = z.objectOf(.{
-    .method = z.optional(z.enumType(Method, .{})),
-    .headers = z.optional(z.array(req.HeaderSchema, .{})),
-    .query = z.optional(z.array(req.HeaderSchema, .{})),
-    .body = z.optional(typedSchema(BodySource)),
-    .json = z.optional(typedSchema(std.json.Value)),
-    .form = z.optional(z.array(req.HeaderSchema, .{})),
-    .text = z.optional(z.string(.{})),
-    .contentType = z.optional(z.string(.{ .min = 1 })),
-    .multipart = z.optional(MultipartOptionsSchema),
-    .followRedirects = z.optional(z.boolean(.{})),
-    .maxRedirects = z.optional(z.integer(u8, .{})),
-    .allowLfLineEndings = z.optional(z.boolean(.{})),
-    .httpVersion = z.optional(z.enumType(HttpVersion, .{})),
-    .http10 = z.optional(z.boolean(.{})),
-    .http11 = z.optional(z.boolean(.{})),
-    .http2 = z.optional(z.boolean(.{})),
-    .http3 = z.optional(z.boolean(.{})),
-    .tls = z.optional(req.TlsOptionsSchema),
-    .cookie = z.optional(z.string(.{})),
-    .basicAuth = z.optional(z.string(.{})),
-    .bearerAuth = z.optional(z.string(.{})),
-    .timeoutMs = z.optional(z.integer(u64, .{})),
-    .maxResponseSize = z.optional(z.integer(usize, .{})),
-    .proxy = z.optional(z.string(.{ .min = 1 })),
-    .earlyData = z.optional(req.EarlyDataOptionsSchema),
-    .cancel = z.optional(typedSchema(*const std.atomic.Value(bool))),
-}, .{});
+pub const RequestOptionsSchema = blk: {
+    @setEvalBranchQuota(10_000);
+    break :blk z.objectOf(.{
+        .method = z.optional(z.enumType(Method, .{})),
+        .headers = z.optional(z.array(req.HeaderSchema, .{})),
+        .query = z.optional(z.array(req.HeaderSchema, .{})),
+        .body = z.optional(typedSchema(BodySource)),
+        .json = z.optional(typedSchema(std.json.Value)),
+        .form = z.optional(z.array(req.HeaderSchema, .{})),
+        .text = z.optional(z.string(.{})),
+        .contentType = z.optional(z.string(.{ .min = 1 })),
+        .multipart = z.optional(MultipartOptionsSchema),
+        .followRedirects = z.optional(z.boolean(.{})),
+        .maxRedirects = z.optional(z.integer(u8, .{})),
+        .allowLfLineEndings = z.optional(z.boolean(.{})),
+        .httpVersion = z.optional(z.enumType(HttpVersion, .{})),
+        .http10 = z.optional(z.boolean(.{})),
+        .http11 = z.optional(z.boolean(.{})),
+        .http2 = z.optional(z.boolean(.{})),
+        .http3 = z.optional(z.boolean(.{})),
+        .tls = z.optional(req.TlsOptionsSchema),
+        .cookie = z.optional(z.string(.{})),
+        .basicAuth = z.optional(z.string(.{})),
+        .bearerAuth = z.optional(z.string(.{})),
+        .timeoutMs = z.optional(z.integer(u64, .{})),
+        .maxResponseSize = z.optional(z.integer(usize, .{})),
+        .maxRetries = z.optional(z.integer(u32, .{ .max = 100 })),
+        .retryMs = z.optional(z.integer(u64, .{})),
+        .retryStatusCodes = z.optional(z.array(z.integer(u16, .{}), .{})),
+        .retryUnsafeMethods = z.optional(z.boolean(.{})),
+        .proxy = z.optional(z.string(.{ .min = 1 })),
+        .earlyData = z.optional(req.EarlyDataOptionsSchema),
+        .cancel = z.optional(typedSchema(*const std.atomic.Value(bool))),
+    }, .{});
+};
 pub const RequestOptions = RequestOptionsSchema.Value;
 
 /// Canonical multipart request-option shape. Every member is optional so the
@@ -355,6 +664,18 @@ fn extractBodySource(opts: anytype) ?req.BodySource {
         if (comptime @typeInfo(T) == .optional and @typeInfo(T).optional.child == req.BodySource) return v;
     }
     return null;
+}
+
+fn requestBodyCanReplay(opts: anytype) bool {
+    const source = extractBodySource(opts) orelse return true;
+    return source.canReset();
+}
+
+fn resetRequestBody(opts: anytype) bool {
+    const source = extractBodySource(opts) orelse return true;
+    if (!source.canReset()) return false;
+    source.reset() catch return false;
+    return true;
 }
 
 fn extractCancel(opts: anytype) ?*const std.atomic.Value(bool) {
@@ -635,7 +956,32 @@ pub const Client = struct {
         url: []const u8,
         body: ?[]const u8 = null,
         headers: []const req.Header = &.{},
+        tls: ?req.TlsOptions = null,
     };
+
+    const BatchOptionsSchema = z.objectOf(.{
+        .httpVersion = z.optional(z.enumType(HttpVersion, .{})),
+        .http10 = z.optional(z.boolean(.{})),
+        .http11 = z.optional(z.boolean(.{})),
+        .http2 = z.optional(z.boolean(.{})),
+        .http3 = z.optional(z.boolean(.{})),
+        .tls = z.optional(req.TlsOptionsSchema),
+        .maxRetries = z.optional(z.integer(u32, .{ .max = 100 })),
+        .retryMs = z.optional(z.integer(u64, .{})),
+        .retryStatusCodes = z.optional(z.array(z.integer(u16, .{}), .{})),
+        .retryUnsafeMethods = z.optional(z.boolean(.{})),
+    }, .{});
+    pub const BatchOptions = BatchOptionsSchema.Value;
+
+    fn validateBatchOptions(comptime Options: type) void {
+        if (@typeInfo(Options) != .@"struct") @compileError("batch options must be a struct literal");
+        inline for (@typeInfo(Options).@"struct".field_names) |name| {
+            if (comptime !@hasField(BatchOptions, name)) {
+                @compileError("unknown client batch option `." ++ name ++ "`; available options are " ++ @typeName(BatchOptions));
+            }
+        }
+        if (@hasField(Options, "tls")) validateNestedOptions("TLS", @FieldType(Options, "tls"), req.TlsOptions);
+    }
 
     pub const BatchResult = union(enum) {
         ok: Response,
@@ -655,6 +1001,9 @@ pub const Client = struct {
     /// through `self.request`. Caller owns the returned slice and must call
     /// `deinit()` on each `.ok` result and free the slice with `client.allocator`.
     pub fn batch(self: *Client, requests: []const BatchRequest, opts: anytype) Error![]BatchResult {
+        validateBatchOptions(@TypeOf(opts));
+        if (!self.configValid) return Error.InvalidConfig;
+        const retry = try resolveRetryPolicy(self.config, opts);
         const results = self.allocator.alloc(BatchResult, requests.len) catch return Error.OutOfMemory;
         if (requests.len == 0) return results;
 
@@ -664,43 +1013,31 @@ pub const Client = struct {
             self.allocator.free(results);
         }
 
-        // Check if we can multiplex all requests over a single HTTP/2 connection.
-        const wantH2 = blk: {
-            if (@hasField(@TypeOf(opts), "httpVersion")) {
-                const v = opts.httpVersion;
-                if (@typeInfo(@TypeOf(v)) == .optional) break :blk v != null and v.? == .http2;
-                break :blk v == .http2;
+        // Retry-enabled batches use the standard request path so each result
+        // gets the same replay, cancellation, and Retry-After behavior as a
+        // standalone call. The multiplexed path remains available otherwise.
+        const batchVersion = resolveHttpVersion(self.config, opts);
+        const wantH2 = batchVersion == .http2;
+        const wantH3 = batchVersion == .http3;
+        const batchTls = if (@hasField(@TypeOf(opts), "tls"))
+            mergeTlsOptions(self.config.tls orelse req.TlsOptions{}, opts.tls)
+        else
+            self.config.tls orelse req.TlsOptions{};
+        var sameTls = true;
+        for (requests) |r| {
+            if (r.tls) |itemTls| {
+                if (!std.meta.eql(itemTls, batchTls)) sameTls = false;
             }
-            if (@hasField(@TypeOf(opts), "http2")) {
-                const v = opts.http2;
-                if (@typeInfo(@TypeOf(v)) == .bool) break :blk v;
-                if (@typeInfo(@TypeOf(v)) == .optional) break :blk v != null and v.?;
-            }
-            break :blk self.config.httpVersion == .http2 or self.config.http2;
-        };
+        }
 
-        const wantH3 = blk: {
-            if (@hasField(@TypeOf(opts), "httpVersion")) {
-                const v = opts.httpVersion;
-                if (@typeInfo(@TypeOf(v)) == .optional) break :blk v != null and v.? == .http3;
-                break :blk v == .http3;
-            }
-            if (@hasField(@TypeOf(opts), "http3")) {
-                const v = opts.http3;
-                if (@typeInfo(@TypeOf(v)) == .bool) break :blk v;
-                if (@typeInfo(@TypeOf(v)) == .optional) break :blk v != null and v.?;
-            }
-            break :blk self.config.httpVersion == .http3 or self.config.http3;
-        };
-
-        if (wantH3 and requests.len > 1) {
-            if (try self.tryBatchHttp3Multiplex(requests, results)) {
+        if (retry.maxRetries == 0 and sameTls and wantH3 and requests.len > 1) {
+            if (try self.tryBatchHttp3Multiplex(requests, results, batchTls)) {
                 return results;
             }
         }
 
-        if (wantH2 and requests.len > 1) {
-            if (try self.tryBatchHttp2Multiplex(requests, results)) {
+        if (retry.maxRetries == 0 and sameTls and wantH2 and requests.len > 1) {
+            if (try self.tryBatchHttp2Multiplex(requests, results, batchTls)) {
                 return results;
             }
         }
@@ -709,7 +1046,12 @@ pub const Client = struct {
             const res = self.doRequestWithOverride(r.method, r.url, .{
                 .body = r.body,
                 .headers = r.headers,
-                .httpVersion = if (wantH3) HttpVersion.http3 else if (wantH2) HttpVersion.http2 else HttpVersion.auto,
+                .tls = if (r.tls) |itemTls| itemTls else batchTls,
+                .httpVersion = batchVersion,
+                .maxRetries = retry.maxRetries,
+                .retryMs = retry.delayMs,
+                .retryStatusCodes = retry.statusCodes,
+                .retryUnsafeMethods = retry.unsafeMethods,
             });
             results[i] = if (res) |ok| .{ .ok = ok } else |e| .{ .err = e };
             completed += 1;
@@ -717,7 +1059,7 @@ pub const Client = struct {
         return results;
     }
 
-    fn tryBatchHttp3Multiplex(self: *Client, requests: []const BatchRequest, results: []BatchResult) Error!bool {
+    fn tryBatchHttp3Multiplex(self: *Client, requests: []const BatchRequest, results: []BatchResult, tlsOpts: req.TlsOptions) Error!bool {
         const uriMod = @import("../common/uri.zig");
         const h3t = @import("../protocols/http3/transport.zig");
 
@@ -733,7 +1075,6 @@ pub const Client = struct {
             if (uriMod.effectivePort(&u) != port) return false;
         }
 
-        const tlsOpts = self.config.tls orelse req.TlsOptions{};
         const policy = req.sessionPolicyFingerprint(tlsOpts);
         const timeoutMs: u64 = self.config.timeoutMs orelse 30_000;
 
@@ -744,8 +1085,9 @@ pub const Client = struct {
             break :blk h3t.PooledConn.connect(
                 self.allocator,
                 self.io,
-                dst.toStd(null),
                 firstUri.host,
+                port,
+                dst.toStd(null),
                 .{
                     .verify = tlsOpts.verify,
                     .caPem = tlsOpts.caPem,
@@ -780,18 +1122,28 @@ pub const Client = struct {
                 u.path;
             defer if (u.query.len > 0) self.allocator.free(path);
 
-            const sid = pc.client.startRequest(
+            const sid = pc.client.startRequestStreaming(
                 r.method.toString(),
-                path,
+                "https",
                 authority,
+                path,
                 r.headers,
-                r.body,
+                if (r.body) |body| blk: {
+                    var reader = req.SliceReader.init(body);
+                    break :blk reader.source();
+                } else null,
                 &pc.pump,
                 pc.dest,
                 timeoutMs,
-            ) catch {
+                @min(self.config.maxResponseSize orelse req.maxResponseBodySize, req.maxResponseBodySize),
+            ) catch |err| {
                 sids[i] = null;
-                results[i] = .{ .err = Error.ProtocolViolation };
+                results[i] = .{ .err = switch (err) {
+                    error.OutOfMemory => Error.OutOfMemory,
+                    error.ResponseTooLarge => Error.ResponseTooLarge,
+                    error.Timeout => Error.Timeout,
+                    else => Error.ProtocolViolation,
+                } };
                 continue;
             };
             sids[i] = sid;
@@ -827,7 +1179,7 @@ pub const Client = struct {
         return true;
     }
 
-    fn tryBatchHttp2Multiplex(self: *Client, requests: []const BatchRequest, results: []BatchResult) Error!bool {
+    fn tryBatchHttp2Multiplex(self: *Client, requests: []const BatchRequest, results: []BatchResult, tlsOpts: req.TlsOptions) Error!bool {
         const uriMod = @import("../common/uri.zig");
         const h2t = @import("../protocols/http2/transport.zig");
 
@@ -856,7 +1208,6 @@ pub const Client = struct {
                 };
             }
             const tlsClientMod = @import("../protocols/tls/tlsClient.zig");
-            const tlsOpts = self.config.tls orelse req.TlsOptions{};
             var tlsOwner = tlsClientMod.Client.init(self.allocator, self.io, .{}) catch return false;
             defer tlsOwner.deinit();
             const box = self.allocator.create(h2t.TlsBox) catch return Error.OutOfMemory;
@@ -1012,11 +1363,28 @@ pub const Client = struct {
         return self.doRequestWithOverride(.POST, url, .{
             .body = payloadJson,
             .headers = if (@hasField(@TypeOf(opts), "headers")) opts.headers else @as([]const req.Header, &gqlHeaders),
+            .query = optionOrNull(opts, "query", []const req.Header),
+            .followRedirects = optionOrNull(opts, "followRedirects", bool),
+            .maxRedirects = optionOrNull(opts, "maxRedirects", u8),
+            .allowLfLineEndings = optionOrNull(opts, "allowLfLineEndings", bool),
             .timeoutMs = timeout,
+            .maxResponseSize = optionOrNull(opts, "maxResponseSize", usize),
             .bearerAuth = bearer,
+            .basicAuth = optionOrNull(opts, "basicAuth", []const u8),
+            .cookie = optionOrNull(opts, "cookie", []const u8),
             .tls = if (@hasField(@TypeOf(opts), "tls")) opts.tls else null,
-            .proxy = if (@hasField(@TypeOf(opts), "proxy")) opts.proxy else null,
-            .httpVersion = if (@hasField(@TypeOf(opts), "httpVersion")) opts.httpVersion else null,
+            .proxy = optionOrNull(opts, "proxy", []const u8),
+            .httpVersion = optionOrNull(opts, "httpVersion", HttpVersion),
+            .http10 = optionOrNull(opts, "http10", bool),
+            .http11 = optionOrNull(opts, "http11", bool),
+            .http2 = optionOrNull(opts, "http2", bool),
+            .http3 = optionOrNull(opts, "http3", bool),
+            .earlyData = if (@hasField(@TypeOf(opts), "earlyData")) opts.earlyData else null,
+            .cancel = optionOrNull(opts, "cancel", *const std.atomic.Value(bool)),
+            .maxRetries = optionOrNull(opts, "maxRetries", u32),
+            .retryMs = optionOrNull(opts, "retryMs", u64),
+            .retryStatusCodes = optionOrNull(opts, "retryStatusCodes", []const u16),
+            .retryUnsafeMethods = optionOrNull(opts, "retryUnsafeMethods", bool),
         });
     }
 
@@ -1038,6 +1406,10 @@ pub const Client = struct {
         bodyBytes: ?[]const u8 = null,
         jsonAllocated: ?[]u8 = null,
         timeoutMsValue: ?u64 = null,
+        maxRetriesValue: ?u32 = null,
+        retryMsValue: ?u64 = null,
+        retryStatusCodesValue: ?[]const u16 = null,
+        retryUnsafeMethodsValue: ?bool = null,
         bearerAuthValue: ?[]const u8 = null,
         basicAuthValue: ?[]const u8 = null,
         cancelValue: ?*const std.atomic.Value(bool) = null,
@@ -1083,6 +1455,30 @@ pub const Client = struct {
         /// Sets the per-request timeout in milliseconds.
         pub fn timeoutMs(self: *RequestBuilder, ms: u64) *RequestBuilder {
             self.timeoutMsValue = ms;
+            return self;
+        }
+
+        /// Sets the maximum number of retries for this request (0 through 100).
+        pub fn maxRetries(self: *RequestBuilder, count: u32) *RequestBuilder {
+            self.maxRetriesValue = count;
+            return self;
+        }
+
+        /// Sets the initial retry delay in milliseconds for this request.
+        pub fn retryMs(self: *RequestBuilder, ms: u64) *RequestBuilder {
+            self.retryMsValue = ms;
+            return self;
+        }
+
+        /// Sets response status codes that trigger retries for this request.
+        pub fn retryStatusCodes(self: *RequestBuilder, codes: []const u16) *RequestBuilder {
+            self.retryStatusCodesValue = codes;
+            return self;
+        }
+
+        /// Allows retries for POST, PATCH, and CONNECT when the body can replay.
+        pub fn retryUnsafeMethods(self: *RequestBuilder, allow: bool) *RequestBuilder {
+            self.retryUnsafeMethodsValue = allow;
             return self;
         }
 
@@ -1144,6 +1540,10 @@ pub const Client = struct {
                 .query = self.queryList.items,
                 .body = self.bodyBytes orelse "",
                 .timeoutMs = self.timeoutMsValue,
+                .maxRetries = self.maxRetriesValue,
+                .retryMs = self.retryMsValue,
+                .retryStatusCodes = self.retryStatusCodesValue,
+                .retryUnsafeMethods = self.retryUnsafeMethodsValue,
                 .bearerAuth = self.bearerAuthValue,
                 .basicAuth = self.basicAuthValue,
                 .cancel = self.cancelValue,
@@ -1157,6 +1557,10 @@ pub const Client = struct {
                 .query = self.queryList.items,
                 .body = self.bodyBytes orelse "",
                 .timeoutMs = self.timeoutMsValue,
+                .maxRetries = self.maxRetriesValue,
+                .retryMs = self.retryMsValue,
+                .retryStatusCodes = self.retryStatusCodesValue,
+                .retryUnsafeMethods = self.retryUnsafeMethodsValue,
                 .bearerAuth = self.bearerAuthValue,
                 .basicAuth = self.basicAuthValue,
                 .cancel = self.cancelValue,
@@ -1220,7 +1624,7 @@ pub const Client = struct {
     /// Example:
     /// ```zig
     /// const r = client.checkConnectivity(.{ .timeoutMs = 2000 });
-    /// if (r.isOnline()) std.debug.print("online via {s} ({?d}ms)\n", .{ r.endpointStr(), r.latencyMs });
+    /// if (r.isOnline()) std.debug.print("online via {s} ({?d}ms)\r\n", .{ r.endpointStr(), r.latencyMs });
     /// ```
     pub fn checkConnectivity(self: *Client, opts: ConnectivityOptions) ConnectivityResult {
         return connectivity.check(self.io, opts);
@@ -1250,7 +1654,7 @@ pub const Client = struct {
     ///   var addresses = try client.resolve("httpbun.com", .{});
     ///   defer addresses.deinit();
     ///   for (addresses.items) |addr| {
-    ///       std.debug.print("Resolved: {f}\n", .{addr});
+    ///       std.debug.print("Resolved: {f}\r\n", .{addr});
     ///   }
     ///
     /// IPv4-only:
@@ -1392,36 +1796,93 @@ pub const Client = struct {
     }
 
     fn doRequestStream(self: *Client, method: Method, urlOverride: []const u8, opts: anytype) Error!ResponseStream {
-        return self.doRequestInner(true, method, urlOverride, opts);
-    }
-
-    fn doRequestWithOverride(self: *Client, method: Method, urlOverride: []const u8, opts: anytype) Error!Response {
         if (!self.configValid) return error.InvalidConfig;
-        var attempt: u32 = 0;
-        const maxAttempts = self.config.maxRetries + 1;
-        // RFC 9110 Section 9.2.2: only idempotent methods may be replayed
-        // automatically. POST/PATCH/CONNECT need an explicit opt-in.
-        const canReplay = self.config.retryUnsafeMethods or switch (method) {
+        const retry = try resolveRetryPolicy(self.config, opts);
+        const maxAttempts = @as(u64, retry.maxRetries) + 1;
+        const methodCanReplay = retry.unsafeMethods or switch (method) {
             .GET, .HEAD, .OPTIONS, .TRACE, .PUT, .DELETE => true,
             .POST, .PATCH, .CONNECT => false,
         };
-        while (attempt < maxAttempts) : (attempt += 1) {
-            var result = self.doRequestInner(false, method, urlOverride, opts) catch |err| {
-                if (!canReplay or attempt + 1 >= maxAttempts) return err;
-                clock.sleepMillis(self.io, self.config.retryMs * (attempt + 1));
+        const canReplay = methodCanReplay and requestBodyCanReplay(opts);
+        var attempt: u32 = 0;
+        while (@as(u64, attempt) < maxAttempts) : (attempt += 1) {
+            if (requestCancelled(opts)) return Error.Cancelled;
+            var result = self.doRequestInner(true, method, urlOverride, opts) catch |err| {
+                const retryNumber = @as(u64, attempt) + 1;
+                if (err == Error.Cancelled or requestCancelled(opts)) return Error.Cancelled;
+                if (!canReplay or !retryableRequestError(err) or retryNumber >= maxAttempts) return err;
+                if (!resetRequestBody(opts)) return err;
+                if (!waitRetryDelay(self.io, retryDelayMs(retry.delayMs, retryNumber), extractCancel(opts))) return Error.Cancelled;
                 continue;
             };
-            if (canReplay and self.config.maxRetries > 0 and attempt + 1 < maxAttempts) {
+            const retryNumber = @as(u64, attempt) + 1;
+            if (canReplay and retry.maxRetries > 0 and retryNumber < maxAttempts) {
                 var shouldRetry = false;
-                for (self.config.retryStatusCodes) |code| {
+                for (retry.statusCodes) |code| {
                     if (result.status == code) {
                         shouldRetry = true;
                         break;
                     }
                 }
                 if (shouldRetry) {
+                    if (requestCancelled(opts)) return result;
+                    if (!resetRequestBody(opts)) return result;
+                    const retryAfterMs = if (result.header("Retry-After")) |value|
+                        retryAfterDelayMs(value, @intCast(@max(0, std.Io.Clock.real.now(self.io).toSeconds())))
+                    else
+                        null;
                     result.deinit();
-                    clock.sleepMillis(self.io, self.config.retryMs * (attempt + 1));
+                    const delayMs = retryAfterMs orelse retryDelayMs(retry.delayMs, retryNumber);
+                    if (!waitRetryDelay(self.io, delayMs, extractCancel(opts))) return Error.Cancelled;
+                    continue;
+                }
+            }
+            return result;
+        }
+        unreachable;
+    }
+
+    fn doRequestWithOverride(self: *Client, method: Method, urlOverride: []const u8, opts: anytype) Error!Response {
+        if (!self.configValid) return error.InvalidConfig;
+        const retry = try resolveRetryPolicy(self.config, opts);
+        var attempt: u32 = 0;
+        const maxAttempts = @as(u64, retry.maxRetries) + 1;
+        // RFC 9110 Section 9.2.2: only idempotent methods may be replayed
+        // automatically. POST/PATCH/CONNECT need an explicit opt-in.
+        const methodCanReplay = retry.unsafeMethods or switch (method) {
+            .GET, .HEAD, .OPTIONS, .TRACE, .PUT, .DELETE => true,
+            .POST, .PATCH, .CONNECT => false,
+        };
+        const canReplay = methodCanReplay and requestBodyCanReplay(opts);
+        while (@as(u64, attempt) < maxAttempts) : (attempt += 1) {
+            if (requestCancelled(opts)) return Error.Cancelled;
+            var result = self.doRequestInner(false, method, urlOverride, opts) catch |err| {
+                const retryNumber = @as(u64, attempt) + 1;
+                if (err == Error.Cancelled or requestCancelled(opts)) return Error.Cancelled;
+                if (!canReplay or !retryableRequestError(err) or retryNumber >= maxAttempts) return err;
+                if (!resetRequestBody(opts)) return err;
+                if (!waitRetryDelay(self.io, retryDelayMs(retry.delayMs, retryNumber), extractCancel(opts))) return Error.Cancelled;
+                continue;
+            };
+            const retryNumber = @as(u64, attempt) + 1;
+            if (canReplay and retry.maxRetries > 0 and retryNumber < maxAttempts) {
+                var shouldRetry = false;
+                for (retry.statusCodes) |code| {
+                    if (result.status == code) {
+                        shouldRetry = true;
+                        break;
+                    }
+                }
+                if (shouldRetry) {
+                    if (requestCancelled(opts)) return result;
+                    if (!resetRequestBody(opts)) return result;
+                    const retryAfterMs = if (result.header("Retry-After")) |value|
+                        retryAfterDelayMs(value, @intCast(@max(0, std.Io.Clock.real.now(self.io).toSeconds())))
+                    else
+                        null;
+                    result.deinit();
+                    const delayMs = retryAfterMs orelse retryDelayMs(retry.delayMs, retryNumber);
+                    if (!waitRetryDelay(self.io, delayMs, extractCancel(opts))) return Error.Cancelled;
                     continue;
                 }
             }
@@ -1734,47 +2195,18 @@ pub const Client = struct {
             }
         }
 
-        // Resolve httpVersion with hierarchy: per-request (.httpVersion / .http2 / .http3) > client default > auto
-        const reqHttpVersion: HttpVersion = blk: {
-            if (@hasField(@TypeOf(opts), "httpVersion")) {
-                const raw = opts.httpVersion;
-                if (@TypeOf(raw) == @TypeOf(null)) {
-                    // Forwarded absence: fall through to client defaults below.
-                } else {
-                    const HVType = @TypeOf(raw);
-                    if (comptime @typeInfo(HVType) == .optional) {
-                        if (raw) |v| break :blk normalizeHttpVersion(v);
-                    } else {
-                        break :blk normalizeHttpVersion(raw);
-                    }
-                }
+        // Request protocol selections, including explicit false aliases,
+        // override the client defaults before falling back to auto.
+        const reqHttpVersion = resolveHttpVersion(self.config, opts);
+        const reqBodySource = if (multipartBody) |*b| b.source() else extractBodySource(opts);
+        if (reqHttpVersion == .http10) {
+            if (reqBodySource) |source| {
+                // HTTP/1.0 has no chunked transfer coding. An unknown-length
+                // producer cannot be delimited without closing the connection
+                // before the response, so reject it before opening a socket.
+                if (source.contentLength == null) return Error.InvalidRequestOptions;
             }
-            if (@hasField(@TypeOf(opts), "http10")) {
-                const v = opts.http10;
-                if (@TypeOf(v) == bool and v) break :blk .http10;
-                if (@typeInfo(@TypeOf(v)) == .optional and v != null and v.?) break :blk .http10;
-            }
-            if (@hasField(@TypeOf(opts), "http11")) {
-                const v = opts.http11;
-                if (@TypeOf(v) == bool and v) break :blk .http11;
-                if (@typeInfo(@TypeOf(v)) == .optional and v != null and v.?) break :blk .http11;
-            }
-            if (@hasField(@TypeOf(opts), "http2")) {
-                const v = opts.http2;
-                if (@TypeOf(v) == bool and v) break :blk .http2;
-                if (@typeInfo(@TypeOf(v)) == .optional and v != null and v.?) break :blk .http2;
-            }
-            if (@hasField(@TypeOf(opts), "http3")) {
-                const v = opts.http3;
-                if (@TypeOf(v) == bool and v) break :blk .http3;
-                if (@typeInfo(@TypeOf(v)) == .optional and v != null and v.?) break :blk .http3;
-            }
-            if (self.config.httpVersion) |v| break :blk v;
-            if (self.config.http2) break :blk .http2;
-            if (self.config.http3) break :blk .http3;
-            if (!self.config.http11 and self.config.http10) break :blk .http10;
-            break :blk .auto;
-        };
+        }
 
         const reqTls: ?req.TlsOptions = blk: {
             if (!@hasField(@TypeOf(opts), "tls")) {
@@ -1882,7 +2314,7 @@ pub const Client = struct {
                 }
                 break :blk self.config.earlyData;
             },
-            .allowLfLineEndings = if (@hasField(@TypeOf(opts), "allowLfLineEndings")) opts.allowLfLineEndings else self.config.allowLfLineEndings,
+            .allowLfLineEndings = requestOverrideOr(opts, "allowLfLineEndings", self.config.allowLfLineEndings),
             .httpVersion = reqHttpVersion,
             .tls = reqTls,
             .cookie = reqCookie,
@@ -1891,7 +2323,7 @@ pub const Client = struct {
             .timeoutMs = reqTimeout,
             .maxResponseSize = reqMaxSize,
             .proxy = reqProxy,
-            .bodySource = if (multipartBody) |*b| b.source() else extractBodySource(opts),
+            .bodySource = reqBodySource,
             .cancel = extractCancel(opts),
             .quic = self.config.protocols.http3.quic,
         };
@@ -2749,6 +3181,96 @@ test "client multiplexes concurrent HTTP/2 requests in batch over one connection
     try std.testing.expectEqual(@as(usize, 1), client.pool.parkedCount());
 }
 
+test "batch retries each result using per-batch retry policy" {
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+    var listener = try tcp.Listener.bind(ctx.io, 0);
+    const port = listener.localPort();
+
+    const Acceptor = struct {
+        fn run(lst: *tcp.Listener, io: std.Io, out: *?anyerror) void {
+            for (0..3) |attempt| {
+                var conn = lst.accept(io) catch |err| {
+                    out.* = err;
+                    return;
+                };
+                defer conn.close();
+                var request: [4096]u8 = undefined;
+                var used: usize = 0;
+                while (std.mem.indexOf(u8, request[0..used], "\r\n\r\n") == null) {
+                    if (used == request.len) {
+                        out.* = error.RequestTooLarge;
+                        return;
+                    }
+                    const n = conn.read(request[used..]) catch |err| {
+                        out.* = err;
+                        return;
+                    };
+                    if (n == 0) {
+                        out.* = error.UnexpectedEof;
+                        return;
+                    }
+                    used += n;
+                }
+                const response = if (attempt == 0)
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                else
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                conn.writeAll(response) catch |err| {
+                    out.* = err;
+                    return;
+                };
+            }
+            out.* = null;
+        }
+    };
+    var serverResult: ?anyerror = error.NotRun;
+    const thread = try std.Thread.spawn(.{}, Acceptor.run, .{ &listener, ctx.io, &serverResult });
+    var joined = false;
+    defer {
+        listener.close(ctx.io);
+        if (!joined) thread.join();
+    }
+
+    var client = Client.init(a, ctx.io, .{});
+    errdefer client.deinit();
+    var urlBuf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/batch", .{port});
+    const requests = [_]Client.BatchRequest{
+        .{ .url = url },
+        .{ .url = url },
+    };
+    const results = try client.batch(&requests, .{
+        .httpVersion = .http11,
+        .tls = .{ .verify = .caBundle },
+        .maxRetries = 1,
+        .retryMs = 0,
+        .retryStatusCodes = &.{503},
+    });
+    errdefer {
+        for (results) |*result| result.deinit();
+        a.free(results);
+    }
+    try std.testing.expectEqual(@as(usize, 2), results.len);
+    for (results) |*result| {
+        switch (result.*) {
+            .ok => |response| {
+                try std.testing.expectEqual(@as(u16, 200), response.status);
+                try std.testing.expectEqualStrings("ok", response.body);
+            },
+            .err => |err| return err,
+        }
+    }
+
+    for (results) |*result| result.deinit();
+    a.free(results);
+    client.deinit();
+    thread.join();
+    joined = true;
+    try std.testing.expect(serverResult == null);
+}
+
 test "client enforces configured response size on h2c" {
     const a = std.testing.allocator;
     const IoContext = tcp.IoContext;
@@ -3203,7 +3725,7 @@ test "client get over http3 serves loopback over real udp" {
     // Explicit teardown (no defer join): the server exits on its own
     // after three requests, so join-then-assert is exact. errdefer covers
     // failures (server times out internally and exits by itself).
-    var client = Client.init(a, ctx.io, .{});
+    var client = Client.init(a, ctx.io, .{ .tls = .{ .verify = .caBundle, .caPem = certPem } });
     errdefer client.deinit();
 
     var urlBuf: [64]u8 = undefined;
@@ -3244,7 +3766,7 @@ test "client get over http3 serves loopback over real udp" {
     // doomed handshake aborts as soon as the driver rejects the chain).
     const bad = client.get(url, .{
         .httpVersion = .http3,
-        .tls = .{ .verify = .caBundle, .caPem = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----" },
+        .tls = .{ .verify = .caBundle, .caPem = "-----BEGIN CERTIFICATE-----\r\nAAAA\r\n-----END CERTIFICATE-----" },
         .timeoutMs = 15_000,
     });
     try std.testing.expectError(Error.TlsCertificateNotVerified, bad);
@@ -3252,7 +3774,7 @@ test "client get over http3 serves loopback over real udp" {
     client.deinit();
     th.join();
     serverJoined = true;
-    // Server side: two clean serves, then the quiet-abort timeout.
+    // Server side: three clean serves, then the quiet-abort timeout.
     try std.testing.expect(result == null);
 }
 
@@ -3309,7 +3831,7 @@ test "client get over mtls presents certificate through high-level api" {
             }
             const body = "mutual-high-level";
             var respBuf: [256]u8 = undefined;
-            const resp = std.fmt.bufPrint(&respBuf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch {
+            const resp = std.fmt.bufPrint(&respBuf, "HTTP/1.0 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch {
                 out.* = error.NoSpace;
                 return;
             };
@@ -3317,7 +3839,7 @@ test "client get over mtls presents certificate through high-level api" {
                 out.* = e;
                 return;
             };
-            out.* = null;
+            out.* = if (tlsConn.alpn == .@"http/1.0") null else error.AlpnNegotiationFailed;
         }
     };
     var result: ?anyerror = error.NotRun;
@@ -3330,6 +3852,7 @@ test "client get over mtls presents certificate through high-level api" {
     var urlBuf: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&urlBuf, "https://127.0.0.1:{d}/", .{port});
     var res = try client.get(url, .{
+        .httpVersion = .http10,
         .tls = .{
             .verify = .caBundle,
             .caPem = certPem,
@@ -3341,6 +3864,49 @@ test "client get over mtls presents certificate through high-level api" {
     defer res.deinit();
     try std.testing.expectEqual(@as(u16, 200), res.status);
     try std.testing.expectEqualStrings("mutual-high-level", res.body);
+    try std.testing.expectEqual(HttpVersion.http10, res.version);
+}
+
+test "HTTP/1.0 rejects request streams without a known content length before dialing" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var client = Client.init(a, io, .{});
+    defer client.deinit();
+
+    const EmptyProducer = struct {
+        fn read(_: *anyopaque, _: []u8) anyerror!usize {
+            return 0;
+        }
+    };
+    var producerContext: u8 = 0;
+    var producer = CallbackReader{
+        .ctx = &producerContext,
+        .readCb = EmptyProducer.read,
+    };
+    const body = producer.source();
+
+    try std.testing.expectError(Error.InvalidRequestOptions, client.post("http://127.0.0.1:1/", .{
+        .httpVersion = .http10,
+        .body = body,
+    }));
+}
+
+test "batch TLS overrides inherit omitted and null fields" {
+    const base = req.TlsOptions{
+        .verify = .none,
+        .caPem = "base-ca",
+        .clientCertPem = "client-cert",
+        .clientKeyPem = "client-key",
+        .allowTruncation = true,
+    };
+    const merged = mergeTlsOptions(base, .{ .caPem = "request-ca" });
+    try std.testing.expect(merged.verify == .none);
+    try std.testing.expectEqualStrings("request-ca", merged.caPem.?);
+    try std.testing.expectEqualStrings("client-cert", merged.clientCertPem.?);
+    try std.testing.expect(merged.allowTruncation);
+
+    const inheritedNull = mergeTlsOptions(base, .{ .caPem = @as(?[]const u8, null) });
+    try std.testing.expectEqualStrings("base-ca", inheritedNull.caPem.?);
 }
 
 test "client resolve literal IP and hostname" {
@@ -3432,6 +3998,474 @@ test "client camelCase config options and request options" {
         .httpVersion = .http11,
     });
     try std.testing.expectError(Error.ConnectFailed, res3);
+}
+
+test "per-request protocol flags override client defaults including false" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var h3Client = Client.init(a, io, .{ .httpVersion = .http3 });
+    defer h3Client.deinit();
+    try std.testing.expectEqual(HttpVersion.http3, resolveHttpVersion(h3Client.config, .{}));
+    try std.testing.expectEqual(HttpVersion.auto, resolveHttpVersion(h3Client.config, .{ .http3 = false }));
+    try std.testing.expectEqual(HttpVersion.http2, resolveHttpVersion(h3Client.config, .{ .http2 = true }));
+    try std.testing.expectEqual(HttpVersion.http3, resolveHttpVersion(h3Client.config, .{ .http2 = false }));
+    try std.testing.expectEqual(HttpVersion.auto, resolveHttpVersion(h3Client.config, .{ .httpVersion = .auto }));
+
+    var h2Client = Client.init(a, io, .{ .http2 = true });
+    defer h2Client.deinit();
+    try std.testing.expectEqual(HttpVersion.http2, resolveHttpVersion(h2Client.config, .{}));
+    try std.testing.expectEqual(HttpVersion.auto, resolveHttpVersion(h2Client.config, .{ .http2 = false }));
+
+    const noOverride: ?bool = null;
+    var h3AliasClient = Client.init(a, io, .{ .http3 = true });
+    defer h3AliasClient.deinit();
+    try std.testing.expectEqual(HttpVersion.http3, resolveHttpVersion(h3AliasClient.config, .{ .http3 = noOverride }));
+}
+
+test "retry delay is bounded without overflowing" {
+    try std.testing.expectEqual(@as(u64, 100), retryDelayMs(100, 1));
+    try std.testing.expectEqual(@as(u64, 200), retryDelayMs(100, 2));
+    try std.testing.expectEqual(@as(u64, 400), retryDelayMs(100, 3));
+    try std.testing.expectEqual(maxRetryDelayMs, retryDelayMs(maxRetryDelayMs, 100));
+    try std.testing.expectEqual(maxRetryDelayMs, retryDelayMs(std.math.maxInt(u64), 2));
+}
+
+test "Retry-After accepts all HTTP-date forms and delta-seconds within the delay cap" {
+    try std.testing.expectEqual(maxRetryDelayMs, retryAfterDelayMs("999999", 100).?);
+    try std.testing.expectEqual(@as(u64, 3000), retryAfterDelayMs("3", 100).?);
+    try std.testing.expect(retryAfterDelayMs("18446744073709551616", 100) == null);
+    try std.testing.expect(retryAfterDelayMs(" 3", 100) == null);
+    try std.testing.expectEqual(@as(u64, 0), retryAfterDelayMs("Sun, 06 Nov 1994 08:49:37 GMT", 784111777).?);
+    try std.testing.expectEqual(@as(u64, 0), retryAfterDelayMs("Sun, 06 Nov 1994 08:49:37 GMT", 784111778).?);
+    try std.testing.expectEqual(@as(u64, 1000), retryAfterDelayMs("Sun, 06 Nov 1994 08:49:37 GMT", 784111776).?);
+    try std.testing.expectEqual(@as(u64, 1000), retryAfterDelayMs("Sunday, 06-Nov-94 08:49:37 GMT", 784111776).?);
+    try std.testing.expectEqual(@as(u64, 1000), retryAfterDelayMs("Sun Nov  6 08:49:37 1994", 784111776).?);
+    try std.testing.expectEqual(@as(u64, 0), retryAfterDelayMs("Sunday, 06-Nov-94 08:49:37 GMT", 1_798_000_000).?);
+    try std.testing.expectEqual(@as(u64, 23_000), retryAfterDelayMs("Sun, 06 Nov 1994 08:49:60 GMT", 784111777).?);
+    try std.testing.expect(retryAfterDelayMs("Mon, 06 Nov 1994 08:49:37 GMT", 0) == null);
+    try std.testing.expect(retryAfterDelayMs("Sun, 31 Feb 1994 08:49:37 GMT", 0) == null);
+    try std.testing.expect(retryAfterDelayMs("Monday, 06-Nov-94 08:49:37 GMT", 0) == null);
+    try std.testing.expect(retryAfterDelayMs("Sun Nov 31 08:49:37 1994", 0) == null);
+    try std.testing.expect(retryAfterDelayMs("not a date", 0) == null);
+}
+
+test "retry policy excludes permanent client errors and respects cancellation" {
+    try std.testing.expect(retryableRequestError(Error.ConnectFailed));
+    try std.testing.expect(retryableRequestError(Error.Timeout));
+    try std.testing.expect(retryableRequestError(Error.ReadFailed));
+    try std.testing.expect(!retryableRequestError(Error.InvalidUrl));
+    try std.testing.expect(!retryableRequestError(Error.CertificateHostMismatch));
+    try std.testing.expect(!retryableRequestError(Error.Cancelled));
+
+    var cancelled = std.atomic.Value(bool).init(true);
+    try std.testing.expect(!waitRetryDelay(std.Io.Threaded.global_single_threaded.io(), 25, &cancelled));
+    cancelled.store(false, .release);
+    try std.testing.expect(waitRetryDelay(std.Io.Threaded.global_single_threaded.io(), 0, &cancelled));
+}
+
+test "client rejects retry counts above the configured safety limit" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var client = Client.init(a, io, .{ .maxRetries = 101 });
+    defer client.deinit();
+    try std.testing.expectError(Error.InvalidConfig, client.get("http://127.0.0.1/", .{}));
+}
+
+test "per-request retry options override client defaults" {
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+    var listener = try tcp.Listener.bind(ctx.io, 0);
+    const port = listener.localPort();
+
+    const Acceptor = struct {
+        fn run(lst: *tcp.Listener, io: std.Io, out: *?anyerror) void {
+            for (0..2) |attempt| {
+                var conn = lst.accept(io) catch |err| {
+                    out.* = err;
+                    return;
+                };
+                defer conn.close();
+                var request: [4096]u8 = undefined;
+                var used: usize = 0;
+                while (std.mem.indexOf(u8, request[0..used], "\r\n\r\n") == null) {
+                    if (used == request.len) {
+                        out.* = error.RequestTooLarge;
+                        return;
+                    }
+                    const n = conn.read(request[used..]) catch |err| {
+                        out.* = err;
+                        return;
+                    };
+                    if (n == 0) {
+                        out.* = error.UnexpectedEof;
+                        return;
+                    }
+                    used += n;
+                }
+                const response = if (attempt == 0)
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                else
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                conn.writeAll(response) catch |err| {
+                    out.* = err;
+                    return;
+                };
+            }
+            out.* = null;
+        }
+    };
+    var serverResult: ?anyerror = error.NotRun;
+    const thread = try std.Thread.spawn(.{}, Acceptor.run, .{ &listener, ctx.io, &serverResult });
+    var joined = false;
+    defer {
+        listener.close(ctx.io);
+        if (!joined) thread.join();
+    }
+
+    var client = Client.init(a, ctx.io, .{
+        .maxRetries = 0,
+        .retryMs = 50,
+        .retryStatusCodes = &.{502},
+    });
+    errdefer client.deinit();
+    var urlBuf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/retry", .{port});
+    var response = try client.get(url, .{
+        .httpVersion = .http11,
+        .timeoutMs = 2_000,
+        .maxRetries = 1,
+        .retryMs = 0,
+        .retryStatusCodes = &.{503},
+    });
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u16, 200), response.status);
+    try std.testing.expectEqualStrings("ok", response.body);
+
+    client.deinit();
+    thread.join();
+    joined = true;
+    try std.testing.expect(serverResult == null);
+}
+
+test "client rejects per-request retry counts above the safety limit" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var client = Client.init(a, io, .{});
+    defer client.deinit();
+    try std.testing.expectError(Error.InvalidRequestOptions, client.get("http://127.0.0.1:1/", .{ .maxRetries = 101 }));
+}
+
+test "per-request retry options apply to streaming responses before handoff" {
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+    var listener = try tcp.Listener.bind(ctx.io, 0);
+    const port = listener.localPort();
+
+    const Acceptor = struct {
+        fn run(lst: *tcp.Listener, io: std.Io, out: *?anyerror) void {
+            for (0..2) |attempt| {
+                var conn = lst.accept(io) catch |err| {
+                    out.* = err;
+                    return;
+                };
+                defer conn.close();
+                var request: [4096]u8 = undefined;
+                var used: usize = 0;
+                while (std.mem.indexOf(u8, request[0..used], "\r\n\r\n") == null) {
+                    if (used == request.len) {
+                        out.* = error.RequestTooLarge;
+                        return;
+                    }
+                    const n = conn.read(request[used..]) catch |err| {
+                        out.* = err;
+                        return;
+                    };
+                    if (n == 0) {
+                        out.* = error.UnexpectedEof;
+                        return;
+                    }
+                    used += n;
+                }
+                const response = if (attempt == 0)
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                else
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                conn.writeAll(response) catch |err| {
+                    out.* = err;
+                    return;
+                };
+            }
+            out.* = null;
+        }
+    };
+    var serverResult: ?anyerror = error.NotRun;
+    const thread = try std.Thread.spawn(.{}, Acceptor.run, .{ &listener, ctx.io, &serverResult });
+    var joined = false;
+    defer {
+        listener.close(ctx.io);
+        if (!joined) thread.join();
+    }
+
+    var client = Client.init(a, ctx.io, .{ .maxRetries = 0 });
+    errdefer client.deinit();
+    var urlBuf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/retry-stream", .{port});
+    var response = try client.requestStream(url, .{
+        .httpVersion = .http11,
+        .maxRetries = 1,
+        .retryMs = 0,
+        .retryStatusCodes = &.{503},
+    });
+    errdefer response.deinit();
+    try std.testing.expectEqual(@as(u16, 200), response.status);
+    const body = try response.readAllAlloc(16);
+    defer a.free(body);
+    try std.testing.expectEqualStrings("ok", body);
+
+    response.deinit();
+    client.deinit();
+    thread.join();
+    joined = true;
+    try std.testing.expect(serverResult == null);
+}
+
+test "GraphQL forwards all supported per-request transport and retry options" {
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+    var listener = try tcp.Listener.bind(ctx.io, 0);
+    const port = listener.localPort();
+
+    const Acceptor = struct {
+        fn run(lst: *tcp.Listener, io: std.Io, out: *?anyerror) void {
+            for (0..4) |attempt| {
+                var conn = lst.accept(io) catch |err| {
+                    out.* = err;
+                    return;
+                };
+                defer conn.close();
+                var request: [4096]u8 = undefined;
+                var used: usize = 0;
+                while (std.mem.indexOf(u8, request[0..used], "\r\n\r\n") == null) {
+                    if (used == request.len) {
+                        out.* = error.RequestTooLarge;
+                        return;
+                    }
+                    const n = conn.read(request[used..]) catch |err| {
+                        out.* = err;
+                        return;
+                    };
+                    if (n == 0) {
+                        out.* = error.UnexpectedEof;
+                        return;
+                    }
+                    used += n;
+                }
+                const response = if (attempt % 2 == 0)
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                else
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                conn.writeAll(response) catch |err| {
+                    out.* = err;
+                    return;
+                };
+            }
+            out.* = null;
+        }
+    };
+    var serverResult: ?anyerror = error.NotRun;
+    const thread = try std.Thread.spawn(.{}, Acceptor.run, .{ &listener, ctx.io, &serverResult });
+    var joined = false;
+    defer {
+        listener.close(ctx.io);
+        if (!joined) thread.join();
+    }
+
+    var client = Client.init(a, ctx.io, .{ .maxRetries = 0, .retryUnsafeMethods = false });
+    errdefer client.deinit();
+    var urlBuf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/graphql", .{port});
+    var response = try client.graphql(url, "query { ping }", null, .{
+        .httpVersion = .http11,
+        .timeoutMs = 2_000,
+        .maxRetries = 1,
+        .retryMs = 0,
+        .retryStatusCodes = &.{503},
+        .retryUnsafeMethods = true,
+    });
+    errdefer response.deinit();
+    try std.testing.expectEqual(@as(u16, 200), response.status);
+    try std.testing.expectEqualStrings("{}", response.body);
+
+    var builder = client.builder(.GET, url);
+    errdefer builder.deinit();
+    _ = builder.maxRetries(1).retryMs(0).retryStatusCodes(&.{503});
+    var builderResponse = try builder.send();
+    errdefer builderResponse.deinit();
+    try std.testing.expectEqual(@as(u16, 200), builderResponse.status);
+
+    builderResponse.deinit();
+    builder.deinit();
+    response.deinit();
+    client.deinit();
+    thread.join();
+    joined = true;
+    try std.testing.expect(serverResult == null);
+}
+
+test "client retries a configured transient response for an idempotent request" {
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+    var listener = try tcp.Listener.bind(ctx.io, 0);
+    const port = listener.localPort();
+
+    const Acceptor = struct {
+        fn run(lst: *tcp.Listener, io: std.Io, out: *?anyerror) void {
+            for (0..2) |attempt| {
+                var conn = lst.accept(io) catch |err| {
+                    out.* = err;
+                    return;
+                };
+                defer conn.close();
+
+                var request: [4096]u8 = undefined;
+                var used: usize = 0;
+                while (std.mem.indexOf(u8, request[0..used], "\r\n\r\n") == null) {
+                    if (used == request.len) {
+                        out.* = error.RequestTooLarge;
+                        return;
+                    }
+                    const n = conn.read(request[used..]) catch |err| {
+                        out.* = err;
+                        return;
+                    };
+                    if (n == 0) {
+                        out.* = error.UnexpectedEof;
+                        return;
+                    }
+                    used += n;
+                }
+
+                const response = if (attempt == 0)
+                    "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                else
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                conn.writeAll(response) catch |err| {
+                    out.* = err;
+                    return;
+                };
+            }
+            out.* = null;
+        }
+    };
+    var serverResult: ?anyerror = error.NotRun;
+    const thread = try std.Thread.spawn(.{}, Acceptor.run, .{ &listener, ctx.io, &serverResult });
+    var joined = false;
+    defer {
+        listener.close(ctx.io);
+        if (!joined) thread.join();
+    }
+
+    var client = Client.init(a, ctx.io, .{ .maxRetries = 1, .retryMs = 0 });
+    errdefer client.deinit();
+    var urlBuf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/retry", .{port});
+    const retryStartedAt = clock.monotonicMillis(ctx.io);
+    var response = try client.get(url, .{ .httpVersion = .http11, .timeoutMs = 2_000 });
+    const retryElapsedMs = clock.monotonicMillis(ctx.io) - retryStartedAt;
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u16, 200), response.status);
+    try std.testing.expectEqualStrings("ok", response.body);
+    // Retry-After takes precedence over a zero configured exponential delay.
+    try std.testing.expect(retryElapsedMs >= 800);
+
+    client.deinit();
+    thread.join();
+    joined = true;
+    try std.testing.expect(serverResult == null);
+}
+
+test "retryUnsafeMethods does not replay a non-resettable request body" {
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+    var listener = try tcp.Listener.bind(ctx.io, 0);
+    const port = listener.localPort();
+
+    const Acceptor = struct {
+        fn run(lst: *tcp.Listener, io: std.Io, out: *?anyerror) void {
+            var conn = lst.accept(io) catch |err| {
+                out.* = err;
+                return;
+            };
+            defer conn.close();
+
+            var request: [4096]u8 = undefined;
+            var used: usize = 0;
+            while (std.mem.indexOf(u8, request[0..used], "payload") == null) {
+                if (used == request.len) {
+                    out.* = error.RequestTooLarge;
+                    return;
+                }
+                const n = conn.read(request[used..]) catch |err| {
+                    out.* = err;
+                    return;
+                };
+                if (n == 0) {
+                    out.* = error.UnexpectedEof;
+                    return;
+                }
+                used += n;
+            }
+            conn.writeAll("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") catch |err| {
+                out.* = err;
+                return;
+            };
+            out.* = null;
+        }
+    };
+    var serverResult: ?anyerror = error.NotRun;
+    const thread = try std.Thread.spawn(.{}, Acceptor.run, .{ &listener, ctx.io, &serverResult });
+    var joined = false;
+    defer {
+        listener.close(ctx.io);
+        if (!joined) thread.join();
+    }
+
+    const Producer = struct {
+        fn read(ptr: *anyopaque, buf: []u8) anyerror!usize {
+            const pos: *usize = @ptrCast(@alignCast(ptr));
+            const body = "payload";
+            if (pos.* >= body.len) return 0;
+            const n = @min(buf.len, body.len - pos.*);
+            @memcpy(buf[0..n], body[pos.* .. pos.* + n]);
+            pos.* += n;
+            return n;
+        }
+    };
+    var bodyPosition: usize = 0;
+    const bodySource: req.BodySource = .{
+        .ptr = &bodyPosition,
+        .readFn = Producer.read,
+        .contentLength = "payload".len,
+    };
+
+    var client = Client.init(a, ctx.io, .{ .maxRetries = 1, .retryMs = 0, .retryUnsafeMethods = false });
+    errdefer client.deinit();
+    var urlBuf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/upload", .{port});
+    var response = try client.post(url, .{ .body = bodySource, .httpVersion = .http11, .timeoutMs = 2_000, .retryUnsafeMethods = true });
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u16, 503), response.status);
+    try std.testing.expect(serverResult == null);
+
+    client.deinit();
+    thread.join();
+    joined = true;
 }
 
 test "normalizeMethod enum and string literals" {

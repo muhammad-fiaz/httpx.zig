@@ -21,6 +21,12 @@ its own TLS 1.3 handshake paths**, including:
 - **Custom record-layer encryption/decryption**
 :::
 
+The ordinary HTTPS/1.1 client uses `std.crypto.tls`, which negotiates TLS
+1.2 or TLS 1.3 according to the peer and the Zig standard library. The high-
+level API does not pin a specific version. The native `httpx.tls.Client` and
+`httpx.tls.Server` are TLS 1.3 paths; HTTP/2 over TLS, mTLS, resumption, and
+ALPN use the native client. The native server is TLS 1.3 only.
+
 ## Supported Features
 
 | Feature | TLS 1.2 (std transport) | TLS 1.3 (native) |
@@ -56,7 +62,7 @@ tls.zig              -- Client/Server owners, Session, Certificate, TrustStore
 +-- certificate.zig  -- X.509 parsing (+ structural DER guard)
 +-- verify.zig       -- chain/hostname verification
 +-- trustStore.zig  -- system + custom trust anchors
-+-- config.zig       -- shared enums (versions, client-auth modes)
++-- config.zig       -- shared client-auth mode
 +-- alpn.zig         -- ALPN protocol negotiation
 +-- key.zig          -- private key parsing (zeroed after use)
 +-- errors.zig       -- Unified TLS error set and alert conversion
@@ -227,14 +233,21 @@ subsequent records.
 
 ## ALPN Negotiation
 
-The ALPN module provides protocol negotiation between client and server:
+The ALPN module exposes the protocol identifiers and wire-name conversion
+helpers. `Protocol.fromWire` parses a protocol identifier, and `wireName`
+returns its wire spelling:
 
 ```zig
-// Protocol detection
-try std.testing.expect(alpn.isHttp2("h2"));
-try std.testing.expect(alpn.isHttp3("h3"));
-try std.testing.expect(alpn.isHttp1x("http/1.1"));
+const protocol = httpx.tls.alpn.Protocol.fromWire("h2") orelse
+    return error.UnknownAlpnProtocol;
+if (protocol == .h2) {
+    std.debug.print("Selected protocol: {s}\n", .{protocol.wireName()});
+}
 ```
+
+The native TLS server connection exposes the negotiated identifier through
+`Connection.alpn`. The high-level HTTP client reports the selected HTTP
+version on its response.
 
 ## Certificate Verification
 

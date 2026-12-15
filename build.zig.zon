@@ -1,16 +1,16 @@
 .{
     .fingerprint = 0xa924bc2e7af6a8f2,
     .name = .httpx,
-    .version = "0.2.5",
+    .version = "0.2.6",
     .minimum_zig_version = "0.17.0",
     .dependencies = .{
         .zstd = .{
-            .url = "https://github.com/muhammad-fiaz/zstd.zig/archive/refs/tags/0.0.5.tar.gz",
-            .hash = "zstd-0.0.5-biH4jJKuEQCetrZbOjd3uTyQdcMT8BGkkV1HF0jgujkH",
+            .url = "https://github.com/muhammad-fiaz/zstd.zig/archive/refs/tags/0.0.6.tar.gz",
+            .hash = "zstd-0.0.6-biH4jLpcEgDeRVH6L2nBSqhlukH3kq2NvEKi2PElUgZN",
         },
         .brotli = .{
-            .url = "https://github.com/muhammad-fiaz/brotli.zig/archive/refs/tags/0.0.7.tar.gz",
-            .hash = "brotli-0.0.7-utAAyDzxFgD1JsnjXq6SV1uXaRIOqxZBAHIsc-W1Hb46",
+            .url = "https://github.com/muhammad-fiaz/brotli.zig/archive/refs/tags/0.0.8.tar.gz",
+            .hash = "brotli-0.0.8-utAAyGSOGAD_9meryz_oJZ31ydduZP-NjTj8OL-lhOVT",
         },
         .loaders = .{
             .url = "https://github.com/muhammad-fiaz/loaders.zig/archive/refs/tags/0.0.7.tar.gz",

@@ -33,9 +33,7 @@ pub fn main() !void {
     const thread = try server.start();
     defer thread.join();
 
-    var client = httpx.Client.init(allocator, io, .{
-        .allowLfLineEndings = true,
-    });
+    var client = httpx.Client.init(allocator, io, .{});
     defer client.deinit();
 
     var urlBuf: [64]u8 = undefined;
@@ -47,17 +45,15 @@ pub fn main() !void {
     });
     defer response.deinit();
 
-    std.debug.print("Status: {d}\n", .{response.status});
+    std.debug.print("GET /get (HTTP/1.0) -> Status: {d}\n", .{response.status});
 }
 ```
 
 ## Expected Output
 
 ```text
-Status: 200
+GET /get (HTTP/1.0) -> Status: 200
 ```
-
-Status code varies with the remote endpoint and network (200 on success).
 
 ## How to Run
 

@@ -21,16 +21,13 @@ pub fn has(key: []const u8) bool {
 /// Fetches an environment variable from process/terminal and parses it as integer `T`.
 /// Returns `null` if the variable is not set or cannot be parsed.
 pub fn getInt(comptime T: type, key: []const u8) ?T {
-    const val = get(key) orelse return null;
-    const trimmed = std.mem.trim(u8, val, " \t\r\n");
-    return std.fmt.parseInt(T, trimmed, 10) catch null;
+    return envMod.runtime.getInt(T, key);
 }
 
 /// Fetches an environment variable from process/terminal and parses it as boolean.
 /// Supports true/1/yes/on and false/0/no/off (case-insensitive).
 pub fn getBool(key: []const u8) ?bool {
-    const val = get(key) orelse return null;
-    return parseBool(val);
+    return envMod.runtime.getBool(key);
 }
 
 /// Parses a boolean string value (true/1/yes/on vs false/0/no/off).

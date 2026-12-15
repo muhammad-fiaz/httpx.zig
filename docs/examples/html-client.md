@@ -61,7 +61,7 @@ pub fn main() !void {
     var response = try client.get(url, .{});
     defer response.deinit();
 
-    std.debug.print("Status: {d}\n", .{response.status});
+    std.debug.print("GET / -> Status: {d}\n", .{response.status});
     std.debug.print("Content-Type: {s}\n\n", .{response.contentType()});
 
     // Parse HTML directly from response
@@ -86,10 +86,16 @@ pub fn main() !void {
 ## Expected Output
 
 ```text
-Status: 200
-Page Title: Example Domain
-Headings found: 1
-Links found: 1
+GET / -> Status: 200
+Content-Type: text/html; charset=utf-8
+
+Document Title: 'Httpx HTML Client Test'
+Body Text Sample:
+Httpx HTML Client Test Welcome to Local HTML Test Testing parsing end-to-end. About Us Documentation
+
+Links (2):
+  - href: /about, text: 'About Us'
+  - href: /docs, text: 'Documentation'
 ```
 
 Actual port numbers and timings vary with environment allocation.

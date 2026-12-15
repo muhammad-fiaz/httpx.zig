@@ -43,7 +43,7 @@ pub fn main() !void {
     var response = try client.get(url, .{});
     defer response.deinit();
 
-    std.debug.print("Status: {d}\n", .{response.status});
+    std.debug.print("GET /get -> Status: {d}\n", .{response.status});
     std.debug.print("Body: {s}\n", .{response.bytes()});
 }
 ```
@@ -51,11 +51,12 @@ pub fn main() !void {
 ## Expected Output
 
 ```text
-Status: 200
-Body: {"args":{},"headers":{"Host":"httpbun.com"},"url":"https://httpbun.com/get"}
+GET /get -> Status: 200
+Body: {"url":"http://127.0.0.1/get","origin":"127.0.0.1"}
 ```
 
-The status code is the numeric HTTP status and the body is the raw response text; both vary with the target URL and network conditions.
+The program starts a loopback server on an ephemeral port, so both lines are
+deterministic and require no external service.
 
 ## Run
 

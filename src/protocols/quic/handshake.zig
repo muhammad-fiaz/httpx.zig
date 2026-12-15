@@ -790,12 +790,12 @@ pub fn serve(cfg: ServeConfig) !void {
 const hsTestCertPem = @embedFile("../tls/testdata/localhostCert.pem");
 const hsTestKeyPem = @embedFile("../tls/testdata/localhostKey.pem");
 
-test "live handshake over real udp loopback establishes both ends" {
+test "QUIC v2 live handshake over real UDP loopback establishes both ends" {
     const a = std.testing.allocator;
     var ctx = try @import("../../sockets/tcp.zig").IoContext.init(a);
     defer ctx.deinit();
 
-    var cliConn = try connMod.Connection.init(a, std.Io.Threaded.global_single_threaded.io(), .{});
+    var cliConn = try connMod.Connection.init(a, std.Io.Threaded.global_single_threaded.io(), .{ .version = 0x6B3343CF });
     defer cliConn.deinit();
     var srvConn = try connMod.Connection.init(a, std.Io.Threaded.global_single_threaded.io(), .{
         .role = .server,

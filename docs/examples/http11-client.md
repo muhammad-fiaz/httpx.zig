@@ -55,7 +55,7 @@ pub fn main() !void {
     });
     defer response.deinit();
 
-    std.debug.print("Status: {d}\n", .{response.status});
+    std.debug.print("GET /get (HTTP/1.1) -> Status: {d}\n", .{response.status});
     std.debug.print("Protocol Version: {s}\n", .{@tagName(response.version)});
     if (response.header("content-type")) |ct| {
         std.debug.print("Content-Type: {s}\n", .{ct});
@@ -67,10 +67,10 @@ pub fn main() !void {
 ## Expected Output
 
 ```text
-Status: 200
+GET /get (HTTP/1.1) -> Status: 200
 Protocol Version: http11
 Content-Type: application/json
-Body length: 1234 bytes
+Body length: 53 bytes
 ```
 
 Status, Content-Type, and body length vary with the remote endpoint; version reflects the requested `.http11`.

@@ -52,10 +52,11 @@ fn sseHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
     defer writer.deinit();
     try writer.writeEvent(&.{"Connected to SSE live stream"}, .{ .event = "status", .id = 1, .retryMs = 5000 });
     try writer.writeEvent(&.{"First data packet"}, .{ .event = "message", .id = 2 });
+    const body = try ctx.allocator.dupe(u8, writer.buffered());
 
     return .{
         .status = 200,
-        .body = writer.buffered(),
+        .body = body,
         .contentType = "text/event-stream; charset=utf-8",
         .headers = try ctx.allocator.dupe(httpx.router.Header, &[_]httpx.router.Header{
             .{ .name = "Cache-Control", .value = "no-cache" },
@@ -68,7 +69,7 @@ fn sseHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
 ## Expected Output
 
 ```text
-SSE server running on http://127.0.0.1:41237
+SSE server running on http://127.0.0.1:<ephemeral-port>
 GET /events -> status=200, body=retry:5000
 id:1
 event:status
@@ -80,6 +81,8 @@ data:First data packet
 
 SSE server verification completed successfully.
 ```
+
+The port varies. The response body contains SSE line breaks between the fields shown above.
 
 Statuses, event payloads, ids, retry intervals, URLs, and ports vary with the handler logic and the ephemeral port selected at runtime.
 

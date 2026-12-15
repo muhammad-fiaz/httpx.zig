@@ -12,6 +12,7 @@ fn homeHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
     return ctx.render("index.html", .{
         .title = "HTTPX Native Templates",
         .message = "Hello from high-performance native Zig templates!",
+        .zigVersion = std.fmt.comptimePrint("{f}", .{@import("builtin").zig_version}),
     });
 }
 
@@ -62,8 +63,27 @@ pub fn main() !void {
 ## Expected Output
 
 ```text
-Template rendered successfully with context variables.
+Basic Template Server listening on http://127.0.0.1:<ephemeral-port>
+GET / -> Status 200, Length 578 bytes
+Header: Connection = close
+Header: Content-Type = text/html; charset=utf-8
+Header: Vary = Accept-Encoding
+Header: Content-Encoding = identity
+Header: Content-Length = 578
+Body bytes: { 60, 33, 68, 79, 67, 84, 89, 80, 69, 32, 104, 116, 109, 108, 62, 13 }
+Response preview:
+<!DOCTYPE html>
+<html>
+<head>
+  <title>HTTPX Native Templates</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; padding: 3rem; margin: 0; }
+    h1 { color: #38bdf8; }
+    .card { background: 
 ```
+
+This is the exact 250-byte preview (shown with line breaks for readability); the
+program's preview ends partway through the `.card` CSS rule. The port is dynamic.
 
 Actual port numbers and timings vary with environment allocation.
 

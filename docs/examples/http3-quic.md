@@ -11,8 +11,9 @@ Demonstrates http3Quic.zig using the canonical HTTPX API.
 //! 1. QUIC variable-length integer encoding (RFC 9000 Section 16)
 //! 2. QUIC frame construction (RFC 9000 Section 12.4)
 //! 3. QPACK dynamic-table encoding (RFC 9204)
-//! 4. A live HTTP/3 request through `httpx.Client` against `httpx.Server`
+//! 4. Live HTTP/3 requests through `httpx.Client` against `httpx.Server`
 //!    (QUIC + TLS 1.3 over UDP)
+//! 5. Reuse of the same client for a second request over the pooled connection
 //!
 //! Run with: `zig build run-http3-quic`
 
@@ -146,6 +147,17 @@ fn liveHttp3Demo(allocator: std.mem.Allocator, io: std.Io) !void {
     std.debug.print("4. LIVE client.get: status={d} version={s} body={s}\n", .{ res.status, @tagName(res.version), res.body });
     if (res.status != 200) return error.UnexpectedStatus;
     if (res.version != .http3) return error.UnexpectedVersion;
+
+    var reused = try client.get(url, .{
+        .httpVersion = .http3,
+        .tls = .{ .verify = .caBundle, .caPem = demoCertPem },
+        .timeoutMs = 15_000,
+    });
+    defer reused.deinit();
+
+    std.debug.print("5. Repeated client.get: status={d} version={s} body={s}\n", .{ reused.status, @tagName(reused.version), reused.body });
+    if (reused.status != 200) return error.UnexpectedStatus;
+    if (reused.version != .http3) return error.UnexpectedVersion;
 }
 ```
 
@@ -161,10 +173,12 @@ fn liveHttp3Demo(allocator: std.mem.Allocator, io: std.Io) !void {
 2. Encoded QUIC STREAM Frame (Stream 4, FIN=true) -> 34 bytes
 3. QPACK encoded 5 HTTP/3 headers into 44 bytes
 4. LIVE client.get: status=200 version=http3 body={"path":"/api/v1/resource","protocol":"HTTP/3"}
+5. Repeated client.get: status=200 version=http3 body={"path":"/api/v1/resource","protocol":"HTTP/3"}
 HTTP/3 & QUIC demonstration completed successfully.
 ```
 
 Encoded byte counts vary with header values; stream IDs follow QUIC client-initiated numbering.
+The repeated request uses the same client instance so the example also exercises HTTP/3 connection reuse.
 
 ## How to Run
 

@@ -11,7 +11,7 @@ Renders typed GraphQL queries through the full type system (`Type`, `Enum`,
 //! Demonstrates:
 //! - The full type system: objects, enums, input objects, arguments, lists
 //! - Typed resolvers with a shared `httpx.graphql.Context`
-//! - One `httpx.Server.init(allocator, io, ...)` owning the listener, router,
+//! - One `httpx.Server.init(allocator, io, …)` owning the listener, router,
 //!   and GraphQL mount
 //! - REST routes through `server.get(...)`
 //! - GraphQL mounted with `server.graphql(.{ ... })`, torn down by `deinit`
@@ -218,13 +218,15 @@ pub fn main() !void {
 ## Expected Output
 
 ```text
-GraphQL server listening on http://127.0.0.1:60716
+GraphQL server listening on http://127.0.0.1:<ephemeral-port>
 GET / -> status=200, body={"message":"Hello from httpx! Visit /graphiql, /docs, /redoc, or /scalar","status":"operational"}
 GET /api/status -> status=200, body={"server-name":"httpx","uptime-seconds":42}
 POST /graphql -> status=200, body={"data":{"me":{"id":"usr_101","name":"Example User","role":"ADMIN"},"users":[{"id":"1","name":"Alice Cooper","role":"ADMIN"}]}}
 typed me -> id=usr_101 name=Example User role=ADMIN
 GraphQL server and client verification completed successfully.
 ```
+
+The listening port is selected by the operating system.
 
 The port is ephemeral and varies on every run; body lengths vary with the payload. Only the line format above is stable.
 
