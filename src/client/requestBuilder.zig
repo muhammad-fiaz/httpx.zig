@@ -38,6 +38,7 @@ const semanticsMod = @import("../protocols/http1/semantics.zig");
 const writerMod = @import("../protocols/http1/writer.zig");
 const tlsTransport = @import("../protocols/tls/tlsTransport.zig");
 const tlsClientMod = @import("../protocols/tls/tlsClient.zig");
+const alpnMod = @import("../protocols/tls/alpn.zig");
 const http2Transport = @import("../protocols/http2/transport.zig");
 const poolNs = @import("pool/connectionPool.zig");
 const Pool = poolNs.Pool;
@@ -1745,9 +1746,9 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
             // per-request options; the connection it returns is
             // self-contained and outlives the owner. Transport selection
             // preserves the historical routing exactly: mutual TLS over
-            // HTTP/1.x uses the native transport offering http/1.1 only
-            // (anything else fails loudly, never silently downgraded);
-            // plain HTTP/1.x uses the standard transport.
+            // HTTP/1.x uses the native transport for mutual TLS and offers
+            // the selected HTTP/1.x version through ALPN; plain HTTP/1.x uses
+            // the standard transport.
             var tlsOwner = tlsClientMod.Client.init(a, io, .{}) catch |err| {
                 return mapNativeTlsError(err);
             };
@@ -1755,13 +1756,14 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
             const box = a.create(tlsClientMod.Client.Connection) catch return Error.OutOfMemory;
             errdefer a.destroy(box);
             const wantNative = opts.clientCertPem != null and resolvedVer != .http2;
+            const h1Alpn = [_]alpnMod.Protocol{if (resolvedVer == .http10) .@"http/1.0" else .@"http/1.1"};
             box.* = tlsOwner.connect(&tcpSock, hostCopy[0..hl], .{
                 .verify = opts.verify,
                 .caPem = opts.caPem,
                 .caBundle = opts.caBundle,
                 .clientCertPem = opts.clientCertPem,
                 .clientKeyPem = opts.clientKeyPem,
-                .alpn = if (wantNative) &.{.@"http/1.1"} else null,
+                .alpn = if (wantNative) &h1Alpn else null,
                 .transport = if (wantNative) .native else .std,
                 .allowTruncation = opts.allowTruncation,
             }) catch |err| {
@@ -1771,7 +1773,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
             transport = .{ .tls = box };
             if (wantNative) {
                 const negotiated = box.alpn();
-                if (negotiated != null and negotiated.? != .@"http/1.1") {
+                if (negotiated != null and negotiated.? != h1Alpn[0]) {
                     return Error.AlpnNegotiationFailed;
                 }
             }

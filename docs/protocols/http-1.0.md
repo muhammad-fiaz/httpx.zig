@@ -1,13 +1,15 @@
 # HTTP/1.0
 
-The client and server support HTTP/1.0 over TCP. HTTP/1.0 message bodies use
-`Content-Length` when present, or the connection close to mark the end of a
-response body. Chunked transfer coding is rejected for HTTP/1.0. Connections
-close by default; the client and server support the historical
+The client and server support HTTP/1.0 over TCP and HTTPS. HTTP/1.0 message
+bodies use `Content-Length` when present, or the connection close to mark the
+end of a response body. Chunked transfer coding is rejected for HTTP/1.0.
+Connections close by default; the client and server support the historical
 `Connection: keep-alive` extension when both sides request it.
 
 HTTP/1.0 does not require `Host`. The HTTPX client still sends one `Host`
 field for interoperability. The server accepts HTTP/1.0 requests without it.
+When the client uses native TLS with mutual authentication, it offers the
+selected HTTP/1.x version through ALPN, including `http/1.0`.
 
 ## Client
 

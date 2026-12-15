@@ -3799,7 +3799,7 @@ test "client get over mtls presents certificate through high-level api" {
             }
             const body = "mutual-high-level";
             var respBuf: [256]u8 = undefined;
-            const resp = std.fmt.bufPrint(&respBuf, "HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch {
+            const resp = std.fmt.bufPrint(&respBuf, "HTTP/1.0 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch {
                 out.* = error.NoSpace;
                 return;
             };
@@ -3807,7 +3807,7 @@ test "client get over mtls presents certificate through high-level api" {
                 out.* = e;
                 return;
             };
-            out.* = null;
+            out.* = if (tlsConn.alpn == .@"http/1.0") null else error.AlpnNegotiationFailed;
         }
     };
     var result: ?anyerror = error.NotRun;
@@ -3820,6 +3820,7 @@ test "client get over mtls presents certificate through high-level api" {
     var urlBuf: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&urlBuf, "https://127.0.0.1:{d}/", .{port});
     var res = try client.get(url, .{
+        .httpVersion = .http10,
         .tls = .{
             .verify = .caBundle,
             .caPem = certPem,
@@ -3831,6 +3832,7 @@ test "client get over mtls presents certificate through high-level api" {
     defer res.deinit();
     try std.testing.expectEqual(@as(u16, 200), res.status);
     try std.testing.expectEqualStrings("mutual-high-level", res.body);
+    try std.testing.expectEqual(HttpVersion.http10, res.version);
 }
 
 test "client resolve literal IP and hostname" {
