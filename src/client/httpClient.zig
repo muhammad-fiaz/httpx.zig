@@ -166,35 +166,137 @@ fn retryDelayMs(baseMs: u64, retryNumber: u64) u64 {
     return delay;
 }
 
-fn parseHttpDateSeconds(value: []const u8) ?u64 {
-    if (value.len != 29 or value[3] != ',' or value[4] != ' ' or value[7] != ' ' or
-        value[11] != ' ' or value[16] != ' ' or value[19] != ':' or value[22] != ':' or
-        value[25] != ' ' or !std.mem.eql(u8, value[26..29], "GMT")) return null;
+fn shortWeekday(value: []const u8) ?u3 {
+    if (std.mem.eql(u8, value, "Mon")) return 1;
+    if (std.mem.eql(u8, value, "Tue")) return 2;
+    if (std.mem.eql(u8, value, "Wed")) return 3;
+    if (std.mem.eql(u8, value, "Thu")) return 4;
+    if (std.mem.eql(u8, value, "Fri")) return 5;
+    if (std.mem.eql(u8, value, "Sat")) return 6;
+    if (std.mem.eql(u8, value, "Sun")) return 7;
+    return null;
+}
 
-    const weekday: u3 = if (std.mem.eql(u8, value[0..3], "Mon")) 1 else if (std.mem.eql(u8, value[0..3], "Tue")) 2 else if (std.mem.eql(u8, value[0..3], "Wed")) 3 else if (std.mem.eql(u8, value[0..3], "Thu")) 4 else if (std.mem.eql(u8, value[0..3], "Fri")) 5 else if (std.mem.eql(u8, value[0..3], "Sat")) 6 else if (std.mem.eql(u8, value[0..3], "Sun")) 7 else return null;
-    const day = std.fmt.parseInt(u8, value[5..7], 10) catch return null;
-    const month: u4 = if (std.mem.eql(u8, value[8..11], "Jan")) 1 else if (std.mem.eql(u8, value[8..11], "Feb")) 2 else if (std.mem.eql(u8, value[8..11], "Mar")) 3 else if (std.mem.eql(u8, value[8..11], "Apr")) 4 else if (std.mem.eql(u8, value[8..11], "May")) 5 else if (std.mem.eql(u8, value[8..11], "Jun")) 6 else if (std.mem.eql(u8, value[8..11], "Jul")) 7 else if (std.mem.eql(u8, value[8..11], "Aug")) 8 else if (std.mem.eql(u8, value[8..11], "Sep")) 9 else if (std.mem.eql(u8, value[8..11], "Oct")) 10 else if (std.mem.eql(u8, value[8..11], "Nov")) 11 else if (std.mem.eql(u8, value[8..11], "Dec")) 12 else return null;
-    const year = std.fmt.parseInt(u16, value[12..16], 10) catch return null;
-    const hour = std.fmt.parseInt(u8, value[17..19], 10) catch return null;
-    const minute = std.fmt.parseInt(u8, value[20..22], 10) catch return null;
-    const second = std.fmt.parseInt(u8, value[23..25], 10) catch return null;
+fn fullWeekday(value: []const u8) ?u3 {
+    if (std.mem.eql(u8, value, "Monday")) return 1;
+    if (std.mem.eql(u8, value, "Tuesday")) return 2;
+    if (std.mem.eql(u8, value, "Wednesday")) return 3;
+    if (std.mem.eql(u8, value, "Thursday")) return 4;
+    if (std.mem.eql(u8, value, "Friday")) return 5;
+    if (std.mem.eql(u8, value, "Saturday")) return 6;
+    if (std.mem.eql(u8, value, "Sunday")) return 7;
+    return null;
+}
 
-    if (day == 0 or hour > 23 or minute > 59 or second > 59) return null;
-    const monthEnum: std.time.epoch.Month = @fromBackingInt(@intCast(month));
-    if (day > std.time.epoch.getDaysInMonth(year, monthEnum)) return null;
-    if (year < std.time.epoch.epoch_year) return null;
+fn httpMonth(value: []const u8) ?u4 {
+    if (std.mem.eql(u8, value, "Jan")) return 1;
+    if (std.mem.eql(u8, value, "Feb")) return 2;
+    if (std.mem.eql(u8, value, "Mar")) return 3;
+    if (std.mem.eql(u8, value, "Apr")) return 4;
+    if (std.mem.eql(u8, value, "May")) return 5;
+    if (std.mem.eql(u8, value, "Jun")) return 6;
+    if (std.mem.eql(u8, value, "Jul")) return 7;
+    if (std.mem.eql(u8, value, "Aug")) return 8;
+    if (std.mem.eql(u8, value, "Sep")) return 9;
+    if (std.mem.eql(u8, value, "Oct")) return 10;
+    if (std.mem.eql(u8, value, "Nov")) return 11;
+    if (std.mem.eql(u8, value, "Dec")) return 12;
+    return null;
+}
 
-    var days: u64 = 0;
-    var y: u16 = std.time.epoch.epoch_year;
-    while (y < year) : (y += 1) days += std.time.epoch.getDaysInYear(y);
+fn httpDateSeconds(weekday: u3, day: u8, month: u4, year: u16, hour: u8, minute: u8, second: u8) ?u64 {
+    if (day == 0 or hour > 23 or minute > 59 or second > 60) return null;
+    const month_enum: std.time.epoch.Month = @fromBackingInt(@intCast(month));
+    if (day > std.time.epoch.getDaysInMonth(year, month_enum)) return null;
+
+    var days: i64 = 0;
+    if (year >= std.time.epoch.epoch_year) {
+        var y: u16 = std.time.epoch.epoch_year;
+        while (y < year) : (y += 1) days += std.time.epoch.getDaysInYear(y);
+    } else {
+        var y = year;
+        while (y < std.time.epoch.epoch_year) : (y += 1) days -= std.time.epoch.getDaysInYear(y);
+    }
     var m: u4 = 1;
     while (m < month) : (m += 1) days += std.time.epoch.getDaysInMonth(year, @fromBackingInt(@intCast(m)));
     days += day - 1;
-    // 1970-01-01 was Thursday. Validate that the weekday agrees with the
-    // calendar date; malformed dates must not influence the retry schedule.
-    const actualWeekday: u3 = @intCast(@mod(days + 3, 7) + 1);
-    if (weekday != actualWeekday) return null;
-    return days * std.time.epoch.secs_per_day + @as(u64, hour) * 3600 + @as(u64, minute) * 60 + second;
+
+    // 1970-01-01 was Thursday. A mismatched weekday is not a valid HTTP-date.
+    const actual_weekday: u3 = @intCast(@mod(days + 3, 7) + 1);
+    if (weekday != actual_weekday) return null;
+    if (days < 0) return 0;
+    const seconds = @as(u64, @intCast(days)) * std.time.epoch.secs_per_day + @as(u64, hour) * 3600 + @as(u64, minute) * 60 + second;
+    return seconds;
+}
+
+fn parseHttpTime(value: []const u8) ?struct { hour: u8, minute: u8, second: u8 } {
+    if (value.len != 8 or value[2] != ':' or value[5] != ':') return null;
+    return .{
+        .hour = std.fmt.parseInt(u8, value[0..2], 10) catch return null,
+        .minute = std.fmt.parseInt(u8, value[3..5], 10) catch return null,
+        .second = std.fmt.parseInt(u8, value[6..8], 10) catch return null,
+    };
+}
+
+fn parseHttpDateSeconds(value: []const u8, nowSeconds: u64) ?u64 {
+    if (value.len == 29 and value[3] == ',' and value[4] == ' ' and value[7] == ' ' and
+        value[11] == ' ' and value[16] == ' ' and value[25] == ' ' and std.mem.eql(u8, value[26..29], "GMT"))
+    {
+        const weekday = shortWeekday(value[0..3]) orelse return null;
+        const day = std.fmt.parseInt(u8, value[5..7], 10) catch return null;
+        const month = httpMonth(value[8..11]) orelse return null;
+        const year = std.fmt.parseInt(u16, value[12..16], 10) catch return null;
+        const time = parseHttpTime(value[17..25]) orelse return null;
+        return httpDateSeconds(weekday, day, month, year, time.hour, time.minute, time.second);
+    }
+
+    if (std.mem.indexOfScalar(u8, value, ',')) |comma| {
+        const weekday = fullWeekday(value[0..comma]) orelse return null;
+        const start = comma + 2;
+        if (comma + 1 >= value.len or value[comma + 1] != ' ' or value.len != start + 22) return null;
+        const day = std.fmt.parseInt(u8, value[start .. start + 2], 10) catch return null;
+        if (value[start + 2] != '-' or value[start + 6] != '-' or value[start + 9] != ' ' or
+            value[start + 18] != ' ' or !std.mem.eql(u8, value[start + 19 .. start + 22], "GMT")) return null;
+        const month = httpMonth(value[start + 3 .. start + 6]) orelse return null;
+        const short_year = std.fmt.parseInt(u8, value[start + 7 .. start + 9], 10) catch return null;
+        const time = parseHttpTime(value[start + 10 .. start + 18]) orelse return null;
+        const now_epoch = std.time.epoch.EpochSeconds{ .secs = nowSeconds };
+        const now_year_day = now_epoch.getEpochDay().calculateYearDay();
+        const now_year = now_year_day.year;
+        var year: u32 = (now_year / 100) * 100 + short_year;
+        const now_month_day = now_year_day.calculateMonthDay();
+        const now_day = @as(u8, @intCast(now_month_day.day_index)) + 1;
+        const now_time = now_epoch.getDaySeconds();
+        const now_hour: u8 = @intCast(now_time.getHoursIntoDay());
+        const now_minute: u8 = @intCast(now_time.getMinutesIntoHour());
+        const now_second: u8 = @intCast(now_time.getSecondsIntoMinute());
+        const later_in_year = month > now_month_day.month.numeric() or
+            (month == now_month_day.month.numeric() and
+                (day > now_day or
+                    (day == now_day and
+                        (time.hour > now_hour or
+                            (time.hour == now_hour and
+                                (time.minute > now_minute or
+                                    (time.minute == now_minute and time.second > now_second)))))));
+        const more_than_fifty_years_ahead = year > @as(u32, now_year) + 50 or
+            (year == @as(u32, now_year) + 50 and later_in_year);
+        if (more_than_fifty_years_ahead) year -= 100;
+        if (year > std.math.maxInt(u16)) return null;
+        return httpDateSeconds(weekday, day, month, @intCast(year), time.hour, time.minute, time.second);
+    }
+
+    if (value.len == 24 and value[3] == ' ' and value[7] == ' ' and value[10] == ' ' and value[19] == ' ') {
+        const weekday = shortWeekday(value[0..3]) orelse return null;
+        const month = httpMonth(value[4..7]) orelse return null;
+        const day = if (value[8] == ' ')
+            std.fmt.parseInt(u8, value[9..10], 10) catch return null
+        else
+            std.fmt.parseInt(u8, value[8..10], 10) catch return null;
+        const time = parseHttpTime(value[11..19]) orelse return null;
+        const year = std.fmt.parseInt(u16, value[20..24], 10) catch return null;
+        return httpDateSeconds(weekday, day, month, year, time.hour, time.minute, time.second);
+    }
+    return null;
 }
 
 fn retryAfterDelayMs(value: []const u8, nowSeconds: u64) ?u64 {
@@ -205,7 +307,7 @@ fn retryAfterDelayMs(value: []const u8, nowSeconds: u64) ?u64 {
     } else if (std.ascii.isWhitespace(value[0])) {
         return null;
     } else {
-        const targetSeconds = parseHttpDateSeconds(value) orelse return null;
+        const targetSeconds = parseHttpDateSeconds(value, nowSeconds) orelse return null;
         deltaSeconds = targetSeconds -| nowSeconds;
     }
     const delayMs = std.math.mul(u64, deltaSeconds, 1000) catch maxRetryDelayMs;
@@ -3599,7 +3701,7 @@ test "retry delay is bounded without overflowing" {
     try std.testing.expectEqual(maxRetryDelayMs, retryDelayMs(std.math.maxInt(u64), 2));
 }
 
-test "Retry-After accepts delta-seconds and IMF-fixdate within the delay cap" {
+test "Retry-After accepts all HTTP-date forms and delta-seconds within the delay cap" {
     try std.testing.expectEqual(maxRetryDelayMs, retryAfterDelayMs("999999", 100).?);
     try std.testing.expectEqual(@as(u64, 3000), retryAfterDelayMs("3", 100).?);
     try std.testing.expect(retryAfterDelayMs("18446744073709551616", 100) == null);
@@ -3607,9 +3709,14 @@ test "Retry-After accepts delta-seconds and IMF-fixdate within the delay cap" {
     try std.testing.expectEqual(@as(u64, 0), retryAfterDelayMs("Sun, 06 Nov 1994 08:49:37 GMT", 784111777).?);
     try std.testing.expectEqual(@as(u64, 0), retryAfterDelayMs("Sun, 06 Nov 1994 08:49:37 GMT", 784111778).?);
     try std.testing.expectEqual(@as(u64, 1000), retryAfterDelayMs("Sun, 06 Nov 1994 08:49:37 GMT", 784111776).?);
+    try std.testing.expectEqual(@as(u64, 1000), retryAfterDelayMs("Sunday, 06-Nov-94 08:49:37 GMT", 784111776).?);
+    try std.testing.expectEqual(@as(u64, 1000), retryAfterDelayMs("Sun Nov  6 08:49:37 1994", 784111776).?);
+    try std.testing.expectEqual(@as(u64, 0), retryAfterDelayMs("Sunday, 06-Nov-94 08:49:37 GMT", 1_798_000_000).?);
+    try std.testing.expectEqual(@as(u64, 23_000), retryAfterDelayMs("Sun, 06 Nov 1994 08:49:60 GMT", 784111777).?);
     try std.testing.expect(retryAfterDelayMs("Mon, 06 Nov 1994 08:49:37 GMT", 0) == null);
     try std.testing.expect(retryAfterDelayMs("Sun, 31 Feb 1994 08:49:37 GMT", 0) == null);
-    try std.testing.expect(retryAfterDelayMs("Sun, 06 Nov 1994 08:49:60 GMT", 0) == null);
+    try std.testing.expect(retryAfterDelayMs("Monday, 06-Nov-94 08:49:37 GMT", 0) == null);
+    try std.testing.expect(retryAfterDelayMs("Sun Nov 31 08:49:37 1994", 0) == null);
     try std.testing.expect(retryAfterDelayMs("not a date", 0) == null);
 }
 
