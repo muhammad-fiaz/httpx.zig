@@ -12,7 +12,6 @@ build
 httpx.lib
 
 # IDEs & System
-.vscode/
 .idea/
 *.swp
 *~
@@ -25,7 +24,6 @@ node_modules/
 docs/node_modules/
 docs/.vitepress/dist/
 docs/.vitepress/cache/
-.env
 
 # Package Managers
 package-lock.json
@@ -52,3 +50,4 @@ downloads/*.tar.gz
 downloads/*.txt
 *.tmp
 .graphiql-build/
+config.bat
