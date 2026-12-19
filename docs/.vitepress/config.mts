@@ -310,7 +310,6 @@ gtag('config', '${GA_ID}');`,
         text: "Support",
         items: [
           { text: "Sponsor", link: "https://github.com/sponsors/muhammad-fiaz" },
-          { text: "Donate", link: "https://pay.muhammadfiaz.com" },
         ],
       },
       { text: "GitHub", link: "https://github.com/muhammad-fiaz/httpx.zig" },

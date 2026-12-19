@@ -12,8 +12,6 @@
 <img src="https://img.shields.io/badge/platforms-linux%20%7C%20windows%20%7C%20macos-blue" alt="Supported Platforms">
 <a href="https://github.com/muhammad-fiaz/httpx.zig/actions/workflows/github-code-scanning/codeql"><img src="https://github.com/muhammad-fiaz/httpx.zig/actions/workflows/github-code-scanning/codeql/badge.svg" alt="CodeQL"></a>
 <a href="https://github.com/muhammad-fiaz/httpx.zig/releases/latest"><img src="https://img.shields.io/github/v/release/muhammad-fiaz/httpx.zig?label=Latest%20Release&style=flat-square" alt="Latest Release"></a>
-<a href="https://pay.muhammadfiaz.com"><img src="https://img.shields.io/badge/Sponsor-pay.muhammadfiaz.com-ff69b4?style=flat&logo=heart" alt="Sponsor"></a>
-<a href="https://github.com/sponsors/muhammad-fiaz"><img src="https://img.shields.io/badge/Sponsor-GitHub-pink?style=social&logo=github" alt="GitHub Sponsors"></a>
 <a href="https://hits.sh/muhammad-fiaz/httpx.zig/"><img src="https://hits.sh/muhammad-fiaz/httpx.zig.svg?label=Visitors&extraCount=0&color=green" alt="Repo Visitors"></a>
 
 <p><em>A Fast, High-Performance HTTP Client and Server Library for Zig.</em></p>
@@ -22,14 +20,14 @@
 <a href="https://muhammad-fiaz.github.io/httpx.zig/api/client">API Reference</a> |
 <a href="https://muhammad-fiaz.github.io/httpx.zig/guide/getting-started">Quick Start</a> |
 <a href="CONTRIBUTING.md">Contributing</a></b>
+<a href="https://github.com/sponsors/muhammad-fiaz"><img src="https://img.shields.io/badge/GitHub%20Sponsors-Sponsor-181717?logo=github" alt="GitHub Sponsors"></a>
 
 </div>
 
 `httpx.zig` is a modern, high-performance HTTP library for Zig, providing everything needed to build fast and reliable networked applications, including HTTP clients, servers, APIs, web services, reverse proxies, and full-stack websites.
 
-
 > [!TIP]
-> If you build with httpx.zig, make sure to give it a ⭐ star.
+> If you build with httpx.zig, make sure to give it a star.
 
 ---
 
@@ -139,7 +137,6 @@
 
 </details>
 
-
 ---
 
 <details>
@@ -225,10 +222,10 @@ zig fetch --save git+https://github.com/muhammad-fiaz/httpx.zig.git
 
 ```zig
 .dependencies = .{
-    .httpx = .{
-        .url = "https://github.com/muhammad-fiaz/httpx.zig/archive/refs/tags/0.2.6.tar.gz",
-        .hash = "...", // Run `zig fetch --save <url>` to generate the hash.
-    },
+ .httpx = .{
+ .url = "https://github.com/muhammad-fiaz/httpx.zig/archive/refs/tags/0.2.6.tar.gz",
+ .hash = "...", // Run `zig fetch --save <url>` to generate the hash.
+ },
 },
 ```
 
@@ -249,9 +246,9 @@ To use a local checkout from another project:
 
 ```zig
 .dependencies = .{
-    .httpx = .{
-        .path = "../httpx.zig",
-    },
+ .httpx = .{
+ .path = "../httpx.zig",
+ },
 },
 ```
 
@@ -263,8 +260,8 @@ To use a local checkout from another project:
 
 ```zig
 const httpx_dep = b.dependency("httpx", .{
-    .target = target,
-    .optimize = optimize,
+ .target = target,
+ .optimize = optimize,
 });
 exe.root_module.addImport("httpx", httpx_dep.module("httpx"));
 ```
@@ -279,63 +276,63 @@ const std = @import("std");
 const httpx = @import("httpx");
 
 fn hello(_: *httpx.router.Context) anyerror!httpx.router.Response {
-    return .{
-        .status = 200,
-        .body = "hello from httpx.zig",
-        .contentType = "text/plain",
-    };
+ return .{
+ .status = 200,
+ .body = "hello from httpx.zig",
+ .contentType = "text/plain",
+ };
 }
 
 fn echo(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
-    return .{
-        .status = 200,
-        .body = ctx.body,
-        .contentType = "application/json",
-    };
+ return .{
+ .status = 200,
+ .body = ctx.body,
+ .contentType = "application/json",
+ };
 }
 
 pub fn main() !void {
-    var gpa: std.heap.DebugAllocator(.{}) = .init;
-    defer _ = gpa.deinit();
-    const allocator = gpa.allocator();
-    const io = std.Io.Threaded.global_single_threaded.io();
+ var gpa: std.heap.DebugAllocator(.{}) = .init;
+ defer _ = gpa.deinit();
+ const allocator = gpa.allocator();
+ const io = std.Io.Threaded.global_single_threaded.io();
 
-    // Start HTTP server on an ephemeral port
-    var server = try httpx.Server.init(allocator, io, .{
-        .host = "127.0.0.1",
-        .port = 0,
-    });
-    defer server.deinit();
+ // Start HTTP server on an ephemeral port
+ var server = try httpx.Server.init(allocator, io, .{
+ .host = "127.0.0.1",
+ .port = 0,
+ });
+ defer server.deinit();
 
-    try server.router.add(.GET, "/hello", hello, .{});
-    try server.router.add(.POST, "/echo", echo, .{});
+ try server.router.add(.GET, "/hello", hello, .{});
+ try server.router.add(.POST, "/echo", echo, .{});
 
-    const port = server.localPort();
-    const thread = try server.start();
-    defer {
-        server.requestShutdown();
-        thread.join();
-    }
+ const port = server.localPort();
+ const thread = try server.start();
+ defer {
+ server.requestShutdown();
+ thread.join();
+ }
 
-    // Initialize HTTP client
-    var client = httpx.Client.init(allocator, io, .{});
-    defer client.deinit();
+ // Initialize HTTP client
+ var client = httpx.Client.init(allocator, io, .{});
+ defer client.deinit();
 
-    var urlBuf: [64]u8 = undefined;
+ var urlBuf: [64]u8 = undefined;
 
-    // GET request
-    const get_url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/hello", .{port});
-    var res1 = try client.get(get_url, .{});
-    defer res1.deinit();
-    std.debug.print("GET {s} -> {d}: {s}\n", .{ get_url, res1.status, res1.bytes() });
+ // GET request
+ const get_url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/hello", .{port});
+ var res1 = try client.get(get_url, .{});
+ defer res1.deinit();
+ std.debug.print("GET {s} -> {d}: {s}\n", .{ get_url, res1.status, res1.bytes() });
 
-    // POST request with JSON
-    const post_url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/echo", .{port});
-    var res2 = try client.post(post_url, .{
-        .json = .{ .message = "hello", .status = "ok" },
-    });
-    defer res2.deinit();
-    std.debug.print("POST {s} -> {d}: {s}\n", .{ post_url, res2.status, res2.bytes() });
+ // POST request with JSON
+ const post_url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/echo", .{port});
+ var res2 = try client.post(post_url, .{
+ .json = .{ .message = "hello", .status = "ok" },
+ });
+ defer res2.deinit();
+ std.debug.print("POST {s} -> {d}: {s}\n", .{ post_url, res2.status, res2.bytes() });
 }
 ```
 
@@ -352,7 +349,6 @@ zig build bench
 
 <details>
 <summary><strong>Benchmarks</strong> (click to expand)</summary>
-
 
 Benchmark target: `x86_64-windows`, `ReleaseFast`. Measurements recorded on November 8, 2026.
 
@@ -438,3 +434,7 @@ Contributions are welcome! Please:
 ## License
 
 MIT License - see [LICENSE](LICENSE) for details.
+
+## Support
+
+If this project helps you, support its development through [GitHub Sponsors](https://github.com/sponsors/muhammad-fiaz).
