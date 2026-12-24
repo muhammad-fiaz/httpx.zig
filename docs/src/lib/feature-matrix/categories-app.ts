@@ -573,7 +573,7 @@ export const APP_FEATURES: readonly FeatureEntry[] = [
     category: 'ftp-transfer',
     scope: 'both',
     libraries: {
-      'httpx.zig': no('Explicit AUTH TLS only'),
+      'httpx.zig': sup('native', httpxSrc('src/client/ftp.zig'), 'Options.implicitTls wraps control channel in TLS before 220 banner + PBSZ/PROT'),
       'std.http': no(),
     },
   },
@@ -583,7 +583,7 @@ export const APP_FEATURES: readonly FeatureEntry[] = [
     category: 'ftp-transfer',
     scope: 'both',
     libraries: {
-      'httpx.zig': no('Passive EPSV/PASV only'),
+      'httpx.zig': sup('native', httpxSrc('src/client/ftp.zig'), 'Options.activeMode with formatPortCommand() and local ephemeral Listener'),
       'std.http': no(),
     },
   },

@@ -653,7 +653,7 @@ export const DATA_FEATURES: readonly FeatureEntry[] = [
     category: 'auth-authz',
     scope: 'client',
     libraries: {
-      'httpx.zig': no('Not implemented'),
+      'httpx.zig': sup('native', httpxSrc('src/web/http/auth/oauth2.zig'), 'RFC 6749 authorization_code + PKCE URL, client_credentials, and refresh_token grants'),
       'std.http': no(),
     },
   },
@@ -661,9 +661,9 @@ export const DATA_FEATURES: readonly FeatureEntry[] = [
     id: 'auth-oidc',
     name: 'OpenID Connect',
     category: 'auth-authz',
-    scope: 'both',
+    scope: 'client',
     libraries: {
-      'httpx.zig': no('Not implemented'),
+      'httpx.zig': sup('native', httpxSrc('src/web/http/auth/oauth2.zig'), 'OIDC 1.0 /.well-known/openid-configuration discovery and ID token extraction'),
       'std.http': no(),
     },
   },
@@ -753,7 +753,7 @@ export const DATA_FEATURES: readonly FeatureEntry[] = [
     category: 'auth-authz',
     scope: 'client',
     libraries: {
-      'httpx.zig': no('Not implemented'),
+      'httpx.zig': sup('native', httpxSrc('src/web/http/auth/oauth2.zig'), 'refreshAccessToken() and TokenResponse.isExpired()'),
       'std.http': no(),
     },
   },

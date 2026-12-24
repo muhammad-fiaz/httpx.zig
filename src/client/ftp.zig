@@ -42,6 +42,9 @@ const OptionsSchema = z.objectOf(.{
     .user = z.withDefault(z.string(.{ .max = 255 }), "anonymous"),
     .password = z.withDefault(z.string(.{ .max = 255 }), "anonymous@"),
     .secure = z.withDefault(z.boolean(.{}), false),
+    .implicitTls = z.withDefault(z.boolean(.{}), false),
+    .activeMode = z.withDefault(z.boolean(.{}), false),
+    .activeIp = z.withDefault(z.string(.{ .min = 7, .max = 15 }), "127.0.0.1"),
     .tlsVerify = z.withDefault(z.enumType(tlsTransport.VerifyMode, .{}), .caBundle),
     .tlsCaPem = z.optional(z.string(.{ .min = 1 })),
     .protPrivate = z.withDefault(z.boolean(.{}), true),
@@ -159,6 +162,20 @@ fn parsePasv(replyText: []const u8) ?struct { ip: [4]u8, port: u16 } {
     };
 }
 
+/// Formats an RFC 959 `PORT h1,h2,h3,h4,p1,p2` command for Active FTP.
+pub fn formatPortCommand(buf: []u8, ipText: []const u8, port: u16) FtpError![]const u8 {
+    const addr = addressMod.Address.parseIp(ipText) catch return FtpError.InvalidConfig;
+    if (addr.family != .ip4 or port == 0) return FtpError.InvalidConfig;
+    return std.fmt.bufPrint(buf, "PORT {d},{d},{d},{d},{d},{d}", .{
+        addr.bytes[0],
+        addr.bytes[1],
+        addr.bytes[2],
+        addr.bytes[3],
+        port >> 8,
+        port & 0xFF,
+    }) catch return FtpError.InvalidConfig;
+}
+
 /// "229 ... (|||port|)" -> port. Uses the LAST digit run inside the parens,
 /// which is the port per the EPSV reply format.
 fn parseEpsv(replyText: []const u8) ?u16 {
@@ -237,6 +254,11 @@ pub const Connection = struct {
     ctrlTls: ?*CtrlTls = null,
     /// True when `PROT P` was negotiated: data connections are TLS.
     protPrivate: bool = false,
+    /// True when Active FTP (`PORT`) mode is used instead of `EPSV`/`PASV`.
+    activeMode: bool = false,
+    /// Local IPv4 address advertised in Active FTP `PORT` commands.
+    activeIp: [15]u8 = @splat(0),
+    activeIpLen: usize = 0,
     /// Trust policy for FTPS control/data handshakes (from `Options`,
     /// meaningful only when `secure` was requested).
     tlsVerify: tlsTransport.VerifyMode = .caBundle,
@@ -314,8 +336,14 @@ pub const Connection = struct {
             .hostLen = @min(opts.host.len, cHostMax),
             .io = io,
             .timeoutMs = opts.timeoutMs,
+            .activeMode = opts.activeMode,
         };
-        if (opts.secure) {
+        const ipLen = @min(opts.activeIp.len, c.activeIp.len);
+        @memcpy(c.activeIp[0..ipLen], opts.activeIp[0..ipLen]);
+        c.activeIpLen = ipLen;
+
+        const useTls = opts.secure or opts.implicitTls;
+        if (useTls) {
             c.tlsClient = tlsClientMod.Client.init(allocator, io, .{
                 .verify = opts.tlsVerify,
                 .caPem = opts.tlsCaPem,
@@ -329,12 +357,27 @@ pub const Connection = struct {
         @memcpy(c.hostCopy[0..c.hostLen], opts.host[0..c.hostLen]);
         errdefer c.deinit();
 
+        if (opts.implicitTls) {
+            c.tlsVerify = opts.tlsVerify;
+            c.tlsCaPem = opts.tlsCaPem;
+            try c.wrapControlTls(opts);
+        }
+
         const greeting = try c.readReply();
         defer allocator.free(greeting.text);
         if (greeting.code != 220) {
             return FtpError.ProtocolError;
         }
-        if (opts.secure) {
+        if (opts.implicitTls) {
+            const pbsz = try c.command("PBSZ 0");
+            defer allocator.free(pbsz.text);
+            if (pbsz.code != 200) return FtpError.ProtocolError;
+            const protCmd: []const u8 = if (opts.protPrivate) "PROT P" else "PROT C";
+            const prot = try c.command(protCmd);
+            defer allocator.free(prot.text);
+            if (prot.code != 200) return FtpError.ProtocolError;
+            c.protPrivate = opts.protPrivate;
+        } else if (opts.secure) {
             c.tlsVerify = opts.tlsVerify;
             c.tlsCaPem = opts.tlsCaPem;
             try c.upgradeTls(opts);
@@ -343,6 +386,21 @@ pub const Connection = struct {
             try c.login(opts.user, opts.password);
         }
         return c;
+    }
+
+    /// Wraps the live control socket in TLS without sending `AUTH TLS` (Implicit FTPS).
+    fn wrapControlTls(self: *Connection, opts: Options) FtpError!void {
+        _ = opts;
+        const box = self.allocator.create(CtrlTls) catch return FtpError.OutOfMemory;
+        box.socket = self.ctrl;
+
+        const owner = &(self.tlsClient orelse return FtpError.ProtocolError);
+        box.conn = owner.connect(&box.socket, self.hostCopy[0..self.hostLen], .{}) catch |err| {
+            box.socket.close();
+            self.allocator.destroy(box);
+            return mapTlsHandshakeErr(err);
+        };
+        self.ctrlTls = box;
     }
 
     /// Explicit FTPS upgrade (RFC 4217) on the live control connection:
@@ -606,6 +664,22 @@ pub const Connection = struct {
     /// because the server only accepts the data connection once the
     /// transfer command arrives on the control channel.
     fn openDataTcp(self: *Connection) FtpError!tcp.Socket {
+        if (self.activeMode) {
+            var listener = tcp.Listener.bind(self.io, 0) catch return FtpError.ConnectFailed;
+            defer listener.close(self.io);
+            var portBuf: [64]u8 = undefined;
+            const ipStr = if (self.activeIpLen > 0) self.activeIp[0..self.activeIpLen] else "127.0.0.1";
+            const portCmd = try formatPortCommand(&portBuf, ipStr, listener.localPort());
+            const reply = try self.expectCode(portCmd, 200, 200);
+            self.allocator.free(reply.text);
+            var sock = listener.accept(self.io) catch return FtpError.ConnectFailed;
+            if (self.timeoutMs > 0) {
+                sock.setReadInactivityTimeoutMs(self.timeoutMs);
+                sock.setWriteInactivityTimeoutMs(self.timeoutMs);
+            }
+            return sock;
+        }
+
         const epsv = self.command("EPSV") catch return FtpError.ProtocolError;
         if (epsv.code == 229) {
             defer self.allocator.free(epsv.text);
@@ -1040,6 +1114,13 @@ test "epsv port extraction" {
     try std.testing.expectEqual(@as(u16, 1234), parseEpsv("229 Entering Extended Passive Mode (|2|1234|)").?);
     try std.testing.expect(parseEpsv("229 bad (||||)") == null);
     try std.testing.expect(parseEpsv("229 zero (|||0|)") == null);
+}
+
+test "formatPortCommand formats RFC 959 Active FTP PORT parameters" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("PORT 127,0,0,1,195,80", try formatPortCommand(&buf, "127.0.0.1", 50000));
+    try std.testing.expectError(FtpError.InvalidConfig, formatPortCommand(&buf, "127.0.0.1", 0));
+    try std.testing.expectError(FtpError.InvalidConfig, formatPortCommand(&buf, "::1", 50000));
 }
 
 test "ftp client validates zigantic options with InvalidConfig" {

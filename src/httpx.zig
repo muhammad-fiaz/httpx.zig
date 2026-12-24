@@ -334,6 +334,8 @@ pub const auth = struct {
     pub const webhook = @import("web/http/auth/root.zig").webhookAuth;
     /// JSON Web Token (RFC 7519) signing and verification helpers.
     pub const jwt = @import("web/http/auth/root.zig").jwtAuth;
+    /// OAuth 2.0 (RFC 6749), token refresh, and OpenID Connect discovery helpers.
+    pub const oauth2 = @import("web/http/auth/root.zig").oauth2Auth;
     /// Role-Based Access Control (RBAC) policy and authorization middleware helpers.
     pub const rbac = @import("web/http/auth/root.zig").rbacAuth;
 };

@@ -22,6 +22,8 @@ pub const ProxyKind = enum {
     direct,
     /// Uses an HTTP CONNECT proxy.
     httpConnect,
+    /// Uses an HTTPS (TLS-wrapped) CONNECT proxy.
+    httpsConnect,
     /// Uses a SOCKS5 proxy.
     socks5,
     /// Uses a SOCKS4 proxy.
@@ -58,7 +60,7 @@ pub const ProxyUrl = ProxyUrlSchema.Value;
 pub fn needsLocalDns(strategy: DialStrategy) bool {
     return switch (strategy.kind) {
         .direct => true,
-        .httpConnect => true, // CONNECT target may be host:port; proxy resolves
+        .httpConnect, .httpsConnect => true, // CONNECT target may be host:port; proxy resolves
         .socks5, .socks4 => !strategy.remoteDns,
     };
 }
@@ -97,6 +99,9 @@ pub fn parseProxyUrl(url: []const u8) ?ProxyUrl {
     } else if (std.mem.startsWith(u8, url, "socks4://")) {
         kind = .socks4;
         rest = url["socks4://".len..];
+    } else if (std.mem.startsWith(u8, url, "https://")) {
+        kind = .httpsConnect;
+        rest = url["https://".len..];
     } else if (std.mem.startsWith(u8, url, "http://")) {
         kind = .httpConnect;
         rest = url["http://".len..];
@@ -120,6 +125,7 @@ pub fn parseProxyUrl(url: []const u8) ?ProxyUrl {
 
     const defaultPort: u16 = switch (kind) {
         .httpConnect => 80,
+        .httpsConnect => 443,
         else => 1080,
     };
     const auth = parseMod.parseAuthority(rest) orelse return null;
@@ -210,7 +216,49 @@ pub fn selectStrategyFromEnv(env: EnvConfig, scheme: []const u8, host: []const u
     return selectStrategy(chosen);
 }
 
+/// Ordered multi-hop proxy chain (`hop[0] -> hop[1] -> ... -> destination`).
+pub const ProxyChain = struct {
+    allocator: std.mem.Allocator,
+    hops: []ProxyUrl,
+
+    /// Parses a slice of proxy URLs into an owned `ProxyChain`.
+    /// Returns `error.InvalidProxyUrl` if any entry is malformed or the list is empty.
+    pub fn parse(allocator: std.mem.Allocator, urls: []const []const u8) (std.mem.Allocator.Error || error{InvalidProxyUrl})!ProxyChain {
+        if (urls.len == 0) return error.InvalidProxyUrl;
+        const hops = try allocator.alloc(ProxyUrl, urls.len);
+        errdefer allocator.free(hops);
+        for (urls, 0..) |u, i| {
+            hops[i] = parseProxyUrl(u) orelse return error.InvalidProxyUrl;
+        }
+        return .{ .allocator = allocator, .hops = hops };
+    }
+
+    /// Releases the hop slice.
+    pub fn deinit(self: *ProxyChain) void {
+        self.allocator.free(self.hops);
+    }
+};
+
 // Tests
+
+test "parseProxyUrl supports https:// proxies and ProxyChain parses multi-hop chains" {
+    const p = parseProxyUrl("https://alice:secret@proxy.example.com").?;
+    try std.testing.expectEqual(ProxyKind.httpsConnect, p.kind);
+    try std.testing.expectEqualStrings("proxy.example.com", p.host);
+    try std.testing.expectEqual(@as(u16, 443), p.port);
+    try std.testing.expectEqualStrings("alice", p.username.?);
+    try std.testing.expectEqualStrings("secret", p.password.?);
+
+    var chain = try ProxyChain.parse(std.testing.allocator, &.{
+        "https://edge.example:8443",
+        "socks5h://exit.example:1080",
+    });
+    defer chain.deinit();
+    try std.testing.expectEqual(@as(usize, 2), chain.hops.len);
+    try std.testing.expectEqual(ProxyKind.httpsConnect, chain.hops[0].kind);
+    try std.testing.expectEqual(ProxyKind.socks5, chain.hops[1].kind);
+    try std.testing.expect(chain.hops[1].remoteDns);
+}
 
 test "shouldBypassProxy and selectStrategyFromEnv honor NO_PROXY rules" {
     try std.testing.expect(shouldBypassProxy("localhost", 80, "localhost,127.0.0.1,.internal"));

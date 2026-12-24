@@ -1935,8 +1935,8 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                             ) catch return Error.ConnectFailed;
                         }
                     },
-                    .httpConnect => {
-                        var s = if (isTls) blkS: {
+                    .httpConnect, .httpsConnect => {
+                        var s = if (isTls or pInfo.kind == .httpsConnect) blkS: {
                             if (addressMod.Address.parseIp(pInfo.host)) |parsed| {
                                 var addr = parsed;
                                 addr.port = pInfo.port;
