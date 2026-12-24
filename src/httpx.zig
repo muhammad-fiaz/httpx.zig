@@ -63,6 +63,8 @@ pub const concurrency = struct {
     pub const workerPool = @import("concurrency/root.zig").workerPool;
     /// Fixed-thread worker pool with lifecycle control and cancellation.
     pub const Pool = @import("concurrency/root.zig").workerPool.Pool;
+    /// Spawns a structured async task returning a `std.Io.Future`.
+    pub const spawnFuture = @import("concurrency/root.zig").workerPool.spawnFuture;
 };
 /// Structured logging types, sinks, and event records.
 pub const logging = @import("observability/root.zig").logging;
@@ -439,6 +441,10 @@ pub const sse = struct {
     pub const freeEvents = @import("web/http/sse/root.zig").parser.freeEvents;
     /// SSE event writer.
     pub const Writer = @import("web/http/sse/root.zig").writer.EventWriter;
+    /// Reconnecting SSE client propagating `Last-Event-ID` and `retry:` backoff.
+    pub const ReconnectingEventSource = @import("web/http/sse/root.zig").ReconnectingEventSource;
+    /// Bounded HTTP long-polling client loop.
+    pub const LongPoller = @import("web/http/sse/root.zig").LongPoller;
     /// Incremental SSE event parser.
     pub const Parser = @import("web/http/sse/root.zig").parser.EventParser;
 };
@@ -451,8 +457,6 @@ pub const websocket = struct {
 
     /// Automatically reconnecting WebSocket client with exponential backoff.
     pub const ReconnectingClient = reconnectMod.ReconnectingClient;
-    /// Configuration for `ReconnectingClient`.
-    pub const ReconnectConfig = reconnectMod.ReconnectConfig;
     /// RFC 6455 session over an existing transport.
     pub const Session = sessionMod.Session;
     /// WebSocket message (text or binary payload).
@@ -620,12 +624,10 @@ pub const middleware = struct {
     pub const verifyCsrfToken = sec.verifyCsrfToken;
     /// Length in bytes of a generated CSRF token.
     pub const CSRF_TOKEN_LEN = sec.CSRF_TOKEN_LEN;
-    /// Reverse proxy module (`ReverseProxy`, `Config`, `buildUpstreamUrl`, `isHopByHopHeader`).
+    /// Reverse proxy module (`ReverseProxy`, `buildUpstreamUrl`, `isHopByHopHeader`).
     pub const reverseProxy = @import("web/http/middleware/root.zig").reverseProxy;
     /// Stateful HTTP reverse proxy handler backed by a pooled `httpx.Client`.
     pub const ReverseProxy = reverseProxy.ReverseProxy;
-    /// Zigantic-validated configuration for `ReverseProxy`.
-    pub const ReverseProxyConfig = reverseProxy.Config;
 };
 
 // Client API: direct feature namespaces under `httpx.client`.

@@ -12,7 +12,6 @@ pub const session = @import("session.zig");
 
 pub const Client = client.Client;
 pub const ReconnectingClient = reconnect.ReconnectingClient;
-pub const ReconnectConfig = reconnect.ReconnectConfig;
 pub const Session = session.Session;
 pub const Message = session.Message;
 pub const CloseInfo = session.CloseInfo;

@@ -753,7 +753,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'socks-proxy',
     scope: 'client',
     libraries: {
-      'httpx.zig': sup('native', httpxSrc('src/net/proxy.zig'), 'https:// proxy URL parsing (default port 443) and CONNECT tunneling'),
+      'httpx.zig': sup('native', httpxSrc('src/net/proxy.zig'), 'TLS-wrapped https:// CONNECT proxy tunneling via openTlsProxyTunnel()'),
       'std.http': sup('stdlib', stdSrc('std/http/Client.zig'), 'https_proxy field'),
     },
   },
@@ -803,7 +803,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'socks-proxy',
     scope: 'client',
     libraries: {
-      'httpx.zig': sup('native', httpxSrc('src/net/proxy.zig'), 'ProxyChain multi-hop parser supporting HTTP/HTTPS/SOCKS4/SOCKS5 hops'),
+      'httpx.zig': sup('native', httpxSrc('src/net/proxy.zig'), 'Multi-hop Client.Config.proxyChain and dialChain() across HTTP/HTTPS/SOCKS4/SOCKS5 hops'),
       'std.http': no(),
     },
   },

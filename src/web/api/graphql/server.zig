@@ -401,17 +401,20 @@ pub fn handleSubscriptionMessage(allocator: Allocator, schema: *const Schema, ms
         defer execArena.deinit();
         const resultJson = try schema.executeRequest(execArena.allocator(), query, varsJson, opName, null);
 
+        const idJson = try std.json.Stringify.valueAlloc(allocator, id, .{});
+        defer allocator.free(idJson);
+
         const frames = try allocator.alloc([]u8, 2);
         errdefer allocator.free(frames);
-        frames[0] = try std.fmt.allocPrint(allocator, "{{\"id\":\"{s}\",\"type\":\"next\",\"payload\":{s}}}", .{ id, resultJson });
+        frames[0] = try std.fmt.allocPrint(allocator, "{{\"id\":{s},\"type\":\"next\",\"payload\":{s}}}", .{ idJson, resultJson });
         errdefer allocator.free(frames[0]);
-        frames[1] = try std.fmt.allocPrint(allocator, "{{\"id\":\"{s}\",\"type\":\"complete\"}}", .{id});
+        frames[1] = try std.fmt.allocPrint(allocator, "{{\"id\":{s},\"type\":\"complete\"}}", .{idJson});
         return .{ .allocator = allocator, .frames = frames };
     }
     return .{ .allocator = allocator, .frames = try allocator.alloc([]u8, 0) };
 }
 
-test "graphql-transport-ws handles connection_init, ping, and complete messages" {
+test "graphql-transport-ws handles connection_init, ping, subscribe with JSON-escaped id, and complete" {
     const a = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const dummySchema = Schema.init(a, io, .{
@@ -426,6 +429,14 @@ test "graphql-transport-ws handles connection_init, ping, and complete messages"
     defer pong.deinit();
     try std.testing.expectEqual(@as(usize, 1), pong.frames.len);
     try std.testing.expectEqualStrings("{\"type\":\"pong\"}", pong.frames[0]);
+
+    // Regression test: quotes/backslashes in subscription id must be JSON-escaped, never injected raw.
+    var sub = try handleSubscriptionMessage(a, &dummySchema, "{\"id\":\"a\\\"b\\\\c\",\"type\":\"subscribe\",\"payload\":{\"query\":\"{ __typename }\"}}");
+    defer sub.deinit();
+    try std.testing.expectEqual(@as(usize, 2), sub.frames.len);
+    var parsedNext = try std.json.parseFromSlice(std.json.Value, a, sub.frames[0], .{});
+    defer parsedNext.deinit();
+    try std.testing.expectEqualStrings("a\"b\\c", parsedNext.value.object.get("id").?.string);
 }
 
 test "error bodies are valid GraphQL error envelopes" {

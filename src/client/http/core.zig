@@ -192,8 +192,10 @@ const ConfigSchema = z.objectOf(.{
     .retryStatusCodes = z.withDefault(z.array(z.integer(u16, .{}), .{}), &.{ 502, 503, 504 }),
     // Allows retrying non-idempotent methods. Defaults to `false`.
     .retryUnsafeMethods = z.withDefault(z.boolean(.{}), false),
-    // Optional proxy URL such as `socks5://host:port` or `http://host:port`.
+    // Optional proxy URL such as `socks5://host:port`, `https://host:port`, or `http://host:port`.
     .proxy = z.optional(z.string(.{ .min = 1 })),
+    // Optional ordered multi-hop proxy chain (`hop[0] -> hop[1] -> ... -> origin`).
+    .proxyChain = z.withDefault(z.array(z.string(.{ .min = 1 }), .{}), &.{}),
     // Enables HTTP/1.0 support. Defaults to `true`.
     .http10 = z.withDefault(z.boolean(.{}), true),
     // Enables HTTP/1.1 support. Defaults to `true`.
@@ -626,6 +628,8 @@ pub const RequestOptionsSchema = blk: {
         .retryUnsafeMethods = z.optional(z.boolean(.{})),
         // Overrides the proxy URL for this request.
         .proxy = z.optional(z.string(.{ .min = 1 })),
+        // Overrides the multi-hop proxy chain for this request.
+        .proxyChain = z.optional(z.array(z.string(.{ .min = 1 }), .{})),
         // Overrides early-data options for this request.
         .earlyData = z.optional(req.EarlyDataOptionsSchema),
         // Optional cooperative cancellation flag checked during I/O.
@@ -2549,6 +2553,18 @@ pub const Client = struct {
             }
             break :blk self.config.proxy;
         };
+        const reqProxyChain: []const []const u8 = blk: {
+            if (@hasField(@TypeOf(opts), "proxyChain")) {
+                const v = opts.proxyChain;
+                const T = @TypeOf(v);
+                if (comptime @typeInfo(T) == .optional) break :blk v orelse self.config.proxyChain;
+                if (comptime @typeInfo(T) == .pointer and @typeInfo(T).pointer.size == .one and @typeInfo(@typeInfo(T).pointer.child) == .array) {
+                    break :blk v[0..];
+                }
+                break :blk v;
+            }
+            break :blk self.config.proxyChain;
+        };
 
         const targetUrl: []const u8 = urlOverride;
         const useHttpCache = !streaming and self.httpCache != null and requestOverrideOr(opts, "cache", true);
@@ -2597,6 +2613,18 @@ pub const Client = struct {
                     .revalidate => |revalVal| {
                         var reval = revalVal;
                         defer reval.deinit(self.allocator);
+                        if (hc.lookupStaleWhileRevalidate(self.allocator, method, cacheUrl, hdrs.items[0..origHdrLen])) |swr| {
+                            if (swr.ifNoneMatch) |v| self.allocator.free(v);
+                            if (swr.ifModifiedSince) |v| self.allocator.free(v);
+                            if (self.config.eventCallback) |cb| cb(.{
+                                .kind = .requestCompleted,
+                                .level = .info,
+                                .method = @tagName(method),
+                                .url = targetUrl,
+                                .status = swr.response.status,
+                            });
+                            return swr.response;
+                        }
                         hadRevalidation = true;
                         if (reval.ifNoneMatch) |inm| {
                             var hasInm = false;
@@ -2633,7 +2661,20 @@ pub const Client = struct {
                             }
                         }
                     },
-                    .miss => {},
+                    .miss => {
+                        if (hc.lookupStaleWhileRevalidate(self.allocator, method, cacheUrl, hdrs.items[0..origHdrLen])) |swr| {
+                            if (swr.ifNoneMatch) |v| self.allocator.free(v);
+                            if (swr.ifModifiedSince) |v| self.allocator.free(v);
+                            if (self.config.eventCallback) |cb| cb(.{
+                                .kind = .requestCompleted,
+                                .level = .info,
+                                .method = @tagName(method),
+                                .url = targetUrl,
+                                .status = swr.response.status,
+                            });
+                            return swr.response;
+                        }
+                    },
                 }
             }
         }
@@ -2697,6 +2738,7 @@ pub const Client = struct {
             .timeoutMs = reqTimeout,
             .maxResponseSize = reqMaxSize,
             .proxy = reqProxy,
+            .proxyChain = reqProxyChain,
             .bodySource = reqBodySource,
             .responseSink = if (@hasField(@TypeOf(opts), "responseSink")) blk: {
                 const v = opts.responseSink;
@@ -6311,6 +6353,107 @@ test "Client.queryDoh resolves A records via RFC 8484 POST and GET" {
     defer rGet.deinit();
     try std.testing.expectEqual(@as(usize, 1), rGet.answers.len);
     try std.testing.expectEqual([4]u8{ 93, 184, 216, 34 }, rGet.answers[0].addrBytes[0..4].*);
+}
+
+test "Client tunnels HTTP request through 2-hop proxyChain end to end" {
+    if (builtin.single_threaded) return;
+    const serverMod = @import("../../server/http/core.zig");
+    const routerMod = @import("../../web/http/router/root.zig").router;
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    var origin = try serverMod.Server.init(a, ctx.io, .{ .host = "127.0.0.1", .port = 0 });
+    defer origin.deinit();
+    try origin.get("/chained", struct {
+        fn h(_: *routerMod.Context) anyerror!routerMod.Response {
+            return .{ .status = 200, .body = "through-2-hops", .contentType = "text/plain" };
+        }
+    }.h);
+    const originThread = try std.Thread.spawn(.{}, serverMod.Server.serve, .{&origin});
+    defer {
+        origin.stop();
+        originThread.join();
+    }
+
+    const ConnectProxy = struct {
+        listener: tcp.Listener,
+        io: std.Io,
+        hopsHandled: std.atomic.Value(usize) = .init(0),
+
+        fn serveOne(self: *@This()) void {
+            var incoming = self.listener.accept(self.io) catch return;
+            defer incoming.close();
+            var buf: [512]u8 = undefined;
+            var len: usize = 0;
+            while (len < buf.len) {
+                const n = incoming.read(buf[len..]) catch return;
+                if (n == 0) return;
+                len += n;
+                if (std.mem.indexOf(u8, buf[0..len], "\r\n\r\n") != null) break;
+            }
+            const firstSpace = std.mem.indexOfScalar(u8, buf[0..len], ' ') orelse return;
+            const rest = buf[firstSpace + 1 .. len];
+            const secondSpace = std.mem.indexOfScalar(u8, rest, ' ') orelse return;
+            const authority = rest[0..secondSpace];
+            const colon = std.mem.lastIndexOfScalar(u8, authority, ':') orelse return;
+            const dstHost = authority[0..colon];
+            const dstPort = std.fmt.parseInt(u16, authority[colon + 1 ..], 10) catch return;
+
+            var dstAddr = addressMod.Address.parseIp(dstHost) catch return;
+            dstAddr.port = dstPort;
+            var upstream = tcp.connectAddress(self.io, &dstAddr) catch return;
+            defer upstream.close();
+
+            incoming.writeAll("HTTP/1.1 200 Connection Established\r\n\r\n") catch return;
+            _ = self.hopsHandled.fetchAdd(1, .acq_rel);
+
+            const Pump = struct {
+                src: *tcp.Socket,
+                dst: *tcp.Socket,
+                fn run(p: @This()) void {
+                    var pbuf: [2048]u8 = undefined;
+                    while (true) {
+                        const n = p.src.read(&pbuf) catch break;
+                        if (n == 0) break;
+                        p.dst.writeAll(pbuf[0..n]) catch break;
+                    }
+                    p.dst.shutdownWriteOnly();
+                }
+            };
+            const up = std.Thread.spawn(.{}, Pump.run, .{Pump{ .src = &incoming, .dst = &upstream }}) catch return;
+            Pump.run(.{ .src = &upstream, .dst = &incoming });
+            up.join();
+        }
+    };
+
+    var p1 = ConnectProxy{ .listener = try tcp.Listener.bind(ctx.io, 0), .io = ctx.io };
+    defer p1.listener.close(ctx.io);
+    var p2 = ConnectProxy{ .listener = try tcp.Listener.bind(ctx.io, 0), .io = ctx.io };
+    defer p2.listener.close(ctx.io);
+
+    const t1 = try std.Thread.spawn(.{}, ConnectProxy.serveOne, .{&p1});
+    const t2 = try std.Thread.spawn(.{}, ConnectProxy.serveOne, .{&p2});
+
+    var p1UrlBuf: [64]u8 = undefined;
+    var p2UrlBuf: [64]u8 = undefined;
+    var origUrlBuf: [64]u8 = undefined;
+    const p1Url = try std.fmt.bufPrint(&p1UrlBuf, "http://127.0.0.1:{d}", .{p1.listener.localPort()});
+    const p2Url = try std.fmt.bufPrint(&p2UrlBuf, "http://127.0.0.1:{d}", .{p2.listener.localPort()});
+    const origUrl = try std.fmt.bufPrint(&origUrlBuf, "http://127.0.0.1:{d}/chained", .{origin.localPort()});
+
+    var client = Client.init(a, ctx.io, .{});
+    defer client.deinit();
+
+    var res = try client.get(origUrl, .{ .proxyChain = &.{ p1Url, p2Url }, .timeoutMs = 5_000 });
+    defer res.deinit();
+    t1.join();
+    t2.join();
+
+    try std.testing.expectEqual(@as(u16, 200), res.status);
+    try std.testing.expectEqualStrings("through-2-hops", res.body);
+    try std.testing.expectEqual(@as(usize, 1), p1.hopsHandled.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), p2.hopsHandled.load(.acquire));
 }
 
 /// Flat module entry point: `httpx.Client.init(allocator, io, .{})`.

@@ -240,8 +240,10 @@ pub const Request = struct {
     timeoutMs: ?u64 = null,
     /// Maximum response body size.
     maxResponseSize: ?usize = null,
-    /// Optional proxy URL (e.g. "socks5://127.0.0.1:1080", "socks5h://127.0.0.1:1080", "http://127.0.0.1:8080").
+    /// Optional proxy URL (e.g. "socks5://127.0.0.1:1080", "https://127.0.0.1:8443", "http://127.0.0.1:8080").
     proxy: ?[]const u8 = null,
+    /// Optional ordered multi-hop proxy chain (`hop[0] -> hop[1] -> ... -> origin`).
+    proxyChain: []const []const u8 = &.{},
     /// QUIC transport parameters for HTTP/3 (set from the client-wide
     /// `protocols.http3.quic` options).
     quic: quicConn.Config = .{},
@@ -1139,6 +1141,7 @@ const Http1StreamState = struct {
     hostLen: usize,
     port: u16,
     isTls: bool,
+    tunnels: std.ArrayList(*proxyMod.TlsTunnel) = .empty,
     mode: FramingMode,
     /// Remaining content-length bytes. Defaults to `0`.
     remainingCl: u64 = 0,
@@ -1361,6 +1364,8 @@ const Http1StreamState = struct {
             self.allocator.free(header.value);
         }
         self.trailers.deinit(self.allocator);
+        for (self.tunnels.items) |t| t.deinit();
+        self.tunnels.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -1390,9 +1395,16 @@ pub fn requestStream(a: Allocator, io: std.Io, req: Request) Error!ResponseStrea
 fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool) if (streaming) Error!ResponseStream else Error!Response {
     // Fast path: plain HTTP/1.1 keep-alive without query/cookie/auth/headers/bodySource
     // avoids heap allocations for URL, target, header lines, and request serialization.
+    const hasProxy = req.proxy != null or req.proxyChain.len > 0;
+    var activeTunnels: std.ArrayList(*proxyMod.TlsTunnel) = .empty;
+    defer {
+        for (activeTunnels.items) |t| t.deinit();
+        activeTunnels.deinit(a);
+    }
+
     if (comptime !streaming) {
         const fastVer: HttpVersion = if (req.httpVersion == .auto) .http11 else req.httpVersion;
-        if (fastVer == .http11 and req.proxy == null and req.query.len == 0 and
+        if (fastVer == .http11 and !hasProxy and req.query.len == 0 and
             req.headers.len == 0 and req.cookie == null and
             (req.cookieJar == null or req.cookieJar.?.isEmpty()) and
             req.basicAuth == null and req.bearerAuth == null and
@@ -1652,7 +1664,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                 // RFC 9112 Section 9.3: HTTP/1.0 persistence is opt-in. Ask
                 // for keep-alive when the client has a pool so HTTP/1.0
                 // connections can actually be reused across requests.
-                const http10KeepAlive = req.pool != null and req.proxy == null;
+                const http10KeepAlive = req.pool != null and !hasProxy;
                 const verStr: []const u8 = if (resolvedVerPre == .http10) " HTTP/1.0\r\nHost: " else " HTTP/1.1\r\nHost: ";
                 const connStr: []const u8 = if (resolvedVerPre == .http10)
                     (if (http10KeepAlive) "\r\nConnection: keep-alive" else "\r\nConnection: close")
@@ -1752,7 +1764,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                     .host = authorityStr,
                     .headers = hdrPairs,
                     .connection = if (req.httpVersion == .http10)
-                        (if (req.pool != null and req.proxy == null) "keep-alive" else "close")
+                        (if (req.pool != null and !hasProxy) "keep-alive" else "close")
                     else
                         "",
                     .chunked = isChunkedH1,
@@ -1798,7 +1810,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
             // RFC 9114 runs exclusively over QUIC+TLS: cleartext H3
             // cannot exist, so this is an invalid URL+version pairing.
             if (!isTls) return Error.InvalidUrl;
-            if (req.proxy != null) return Error.Http3ProxyUnsupported;
+            if (hasProxy) return Error.Http3ProxyUnsupported;
             var effectiveReq = req;
             effectiveReq.method = method;
             if (bodyStripped) effectiveReq.bodySource = null;
@@ -1835,7 +1847,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
         // every hit (FD leak) and SYN-flood the origin for nothing.
         // `auto` never resolves to H2, so the version test is exact;
         // proxy routes never mix into pooled lanes.
-        if (resolvedVer == .http2 and req.proxy == null) {
+        if (resolvedVer == .http2 and !hasProxy) {
             if (req.pool) |p| {
                 const h2Policy = sessionPolicyFingerprint(tlsOpts orelse .{});
                 if (p.acquireH2WithPolicy(hostCopy[0..hl], port, isTls, h2Policy)) |pc| {
@@ -1855,7 +1867,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
 
         const tlsH1Policy: [32]u8 = if (isTls) tlsPoolPolicyFingerprint(tlsOpts.?, resolvedVer) else @splat(0);
         var pooledTlsBox: ?*tlsClientMod.Client.PooledTlsConn = null;
-        if (isTls and resolvedVer != .http2 and resolvedVer != .http3 and req.proxy == null) {
+        if (isTls and resolvedVer != .http2 and resolvedVer != .http3 and !hasProxy) {
             if (req.pool) |p| {
                 if (p.acquireTls(hostCopy[0..hl], port, tlsH1Policy)) |pt| {
                     if (req.timeoutMs) |tMs| {
@@ -1883,9 +1895,52 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
         defer if (resolved) |list| a.free(list);
         // Mutable: the TLS box below borrows its address for the call.
         var tcpSock: tcp.Socket = if (pooledTlsBox != null) undefined else blk: {
+            if (req.proxyChain.len > 0) {
+                var chain = proxyMod.ProxyChain.parse(a, req.proxyChain) catch |err| switch (err) {
+                    error.OutOfMemory => return Error.OutOfMemory,
+                    error.InvalidProxyUrl => return Error.InvalidUrl,
+                };
+                defer chain.deinit();
+                const pTls = req.tls orelse TlsOptions{};
+                break :blk proxyMod.dialChain(
+                    a,
+                    io,
+                    chain.hops,
+                    connectHost,
+                    port,
+                    isTls,
+                    pTls.verify,
+                    pTls.caPem,
+                    &activeTunnels,
+                ) catch |err| switch (err) {
+                    error.ProxyAuthRequired => return Error.ProxyAuthRequired,
+                    error.OutOfMemory => return Error.OutOfMemory,
+                    else => return Error.ConnectFailed,
+                };
+            }
             if (req.proxy) |pUrl| {
                 const pInfo = proxyMod.parseProxyUrl(pUrl) orelse return Error.InvalidUrl;
+                if (pInfo.kind == .httpsConnect) {
+                    const pTls = req.tls orelse TlsOptions{};
+                    const hops = [_]proxyMod.ProxyUrl{pInfo};
+                    break :blk proxyMod.dialChain(
+                        a,
+                        io,
+                        &hops,
+                        connectHost,
+                        port,
+                        isTls,
+                        pTls.verify,
+                        pTls.caPem,
+                        &activeTunnels,
+                    ) catch |err| switch (err) {
+                        error.ProxyAuthRequired => return Error.ProxyAuthRequired,
+                        error.OutOfMemory => return Error.OutOfMemory,
+                        else => return Error.ConnectFailed,
+                    };
+                }
                 switch (pInfo.kind) {
+                    .httpsConnect => unreachable,
                     .socks4 => {
                         var targetHost = hostOnly;
                         var localResolvedBuf: [64]u8 = undefined;
@@ -1958,8 +2013,8 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                             ) catch return Error.ConnectFailed;
                         }
                     },
-                    .httpConnect, .httpsConnect => {
-                        var s = if (isTls or pInfo.kind == .httpsConnect) blkS: {
+                    .httpConnect => {
+                        var s = if (isTls) blkS: {
                             if (addressMod.Address.parseIp(pInfo.host)) |parsed| {
                                 var addr = parsed;
                                 addr.port = pInfo.port;
@@ -2028,7 +2083,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
             // plain lane here would only pollute stats and sweep work.
             // Note: `auto` never resolves to H2 (see resolvedVer), so
             // testing the requested version is exact.
-            if (!isTls and req.proxy == null and req.httpVersion != .http2) {
+            if (!isTls and !hasProxy and req.httpVersion != .http2) {
                 if (req.pool) |p| {
                     if (p.acquire(hostCopy[0..hl], port)) |s| break :blk s;
                 }
@@ -2183,7 +2238,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                     sc12.putWithPolicy(hostCopy[0..hl], port, &owned12, sessionPolicy);
                 }
             }
-            if (req.proxy == null) {
+            if (!hasProxy) {
                 if (req.pool) |p| {
                     const h2Policy = sessionPolicyFingerprint(tlsOptsH2);
                     p.releaseH2WithPolicy(hostCopy[0..hl], port, true, h2Policy, pc);
@@ -2214,7 +2269,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                 pc.deinit();
                 return e;
             };
-            if (req.proxy == null) {
+            if (!hasProxy) {
                 if (req.pool) |p| {
                     const h2Policy = sessionPolicyFingerprint(tlsOpts orelse .{});
                     p.releaseH2WithPolicy(hostCopy[0..hl], port, false, h2Policy, pc);
@@ -2372,7 +2427,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
             var resp = full.resp;
             ingestSetCookies(req.cookieJar, u.host, resp.headers);
             if (try applyRedirect(a, req, &u, &resp, &redirectState)) continue;
-            return finishPlain(req.pool, isTls, req.proxy != null, hostCopy[0..hl], port, tlsH1Policy, full, &pooledOut, &pooledTlsBox, transport, resp);
+            return finishPlain(req.pool, isTls, hasProxy, hostCopy[0..hl], port, tlsH1Policy, full, &pooledOut, &pooledTlsBox, transport, resp);
         } else {
             // Streaming response path: parse headers, retain transport for incremental BodySource
             var acc: std.ArrayList(u8) = .empty;
@@ -2483,7 +2538,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
             {
                 if (req.pool) |p| {
                     const version: semanticsMod.Version = if (respHead.minorVersion == 0) .http10 else .http11;
-                    if (req.proxy == null and acc.items.len == headEnd and semanticsMod.shouldKeepAlive(version, headers)) {
+                    if (!hasProxy and acc.items.len == headEnd and semanticsMod.shouldKeepAlive(version, headers)) {
                         if (!isTls) {
                             p.release(hostCopy[0..hl], port, transport.plain);
                             pooledOut = true;
@@ -2514,7 +2569,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                 .transport = transport,
                 .pooledTls = pooledTlsBox,
                 .tlsPolicy = tlsH1Policy,
-                .pool = if (req.proxy == null) req.pool else null,
+                .pool = if (!hasProxy) req.pool else null,
                 .cancel = req.cancel,
                 .host = hostCopy,
                 .hostLen = hl,
@@ -2547,16 +2602,22 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                     return Error.OutOfMemory;
                 };
             }
+            state.tunnels = activeTunnels;
+            activeTunnels = .empty;
             pooledOut = true;
             pooledTlsBox = null;
 
-            return ResponseStream{
+            var streamResp = ResponseStream{
                 .allocator = a,
                 .status = respHead.statusCode,
                 .version = if (respHead.minorVersion == 0) .http10 else .http11,
                 .headers = headers,
                 .body = state.source(),
             };
+            if (req.timeoutMs) |tMs| {
+                streamResp.setReadTimeoutMs(io, tMs);
+            }
+            return streamResp;
         }
     }
 }

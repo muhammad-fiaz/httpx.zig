@@ -47,7 +47,7 @@ flowchart TD
 - `recoveryMiddleware`: converts an uncaught handler error into a 500 `Internal Server Error` response.
 - `loggingMiddleware`: wraps request handling for logging.
 - `csrfMiddleware` / `csrfMiddlewareConfig`: double-submit cookie CSRF protection (safe methods mint token; unsafe methods require matching header vs cookie).
-- `ReverseProxy` (`ReverseProxyConfig`): pooled HTTP reverse proxy handler with RFC 9110 §7.6.1 hop-by-hop header stripping, optional `stripPrefix`, `preserveHost`, and `X-Forwarded-For` / `X-Forwarded-Proto` / `X-Forwarded-Host` injection.
+- `ReverseProxy`: pooled HTTP reverse proxy handler configured via `.{ .upstream = ... }` with RFC 9110 §7.6.1 hop-by-hop header stripping, optional `stripPrefix`, `preserveHost`, and `X-Forwarded-For` / `X-Forwarded-Proto` / `X-Forwarded-Host` injection.
 
 ## Custom middleware
 

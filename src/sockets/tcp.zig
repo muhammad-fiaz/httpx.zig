@@ -456,7 +456,8 @@ pub const Socket = struct {
         }
     }
 
-    fn shutdownRead(self: *const Socket) void {
+    /// Half-closes the receive direction of the socket.
+    pub fn shutdownRead(self: *const Socket) void {
         switch (self.inner) {
             .winsock => |s| if (isWindows) {
                 _ = ws.shutdown(s, 0); // SD_RECEIVE
@@ -465,7 +466,8 @@ pub const Socket = struct {
         }
     }
 
-    fn shutdownWriteOnly(self: *const Socket) void {
+    /// Half-closes the send direction of the socket.
+    pub fn shutdownWriteOnly(self: *const Socket) void {
         switch (self.inner) {
             .winsock => |s| if (isWindows) {
                 _ = ws.shutdown(s, ws.SD_SEND);

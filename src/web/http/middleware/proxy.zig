@@ -121,9 +121,13 @@ pub const ReverseProxy = struct {
             ctx.query,
             self.config.stripPrefix,
         );
+        defer ctx.allocator.free(targetUrl);
 
         var outHeaders: std.ArrayList(clientReqMod.Header) = .empty;
         defer outHeaders.deinit(ctx.allocator);
+
+        var allocatedXff: ?[]u8 = null;
+        defer if (allocatedXff) |buf| ctx.allocator.free(buf);
 
         var existingXff: ?[]const u8 = null;
         var incomingHost: ?[]const u8 = null;
@@ -143,10 +147,11 @@ pub const ReverseProxy = struct {
 
         if (self.config.addForwardedHeaders) {
             if (ctx.remoteAddress()) |remote| {
-                const xff = if (existingXff) |prev|
-                    try std.fmt.allocPrint(ctx.allocator, "{s}, {s}", .{ prev, remote })
-                else
-                    remote;
+                const xff: []const u8 = if (existingXff) |prev| blk: {
+                    const formatted = try std.fmt.allocPrint(ctx.allocator, "{s}, {s}", .{ prev, remote });
+                    allocatedXff = formatted;
+                    break :blk formatted;
+                } else remote;
                 try outHeaders.append(ctx.allocator, .{ .name = "X-Forwarded-For", .value = xff });
             } else if (existingXff) |prev| {
                 try outHeaders.append(ctx.allocator, .{ .name = "X-Forwarded-For", .value = prev });

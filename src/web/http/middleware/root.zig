@@ -9,7 +9,6 @@ pub const RateLimiter = securityHeaders.RateLimiter;
 pub const RateLimitResult = securityHeaders.RateLimitResult;
 pub const RateLimitDimension = securityHeaders.RateLimitDimension;
 pub const ReverseProxy = reverseProxy.ReverseProxy;
-pub const ReverseProxyConfig = reverseProxy.Config;
 pub const rateLimit = rateLimiter;
 
 test {

@@ -11,9 +11,7 @@ pub const parseAll = parser.parseAll;
 pub const freeEvents = parser.freeEvents;
 pub const EventWriter = writer.EventWriter;
 pub const ReconnectingEventSource = client.ReconnectingEventSource;
-pub const EventSourceConfig = client.EventSourceConfig;
 pub const LongPoller = client.LongPoller;
-pub const LongPollConfig = client.LongPollConfig;
 
 test {
     _ = parser;
