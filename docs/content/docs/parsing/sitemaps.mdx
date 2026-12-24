@@ -1,0 +1,71 @@
+---
+title: XML Sitemaps
+description: Parse XML sitemap urlsets and sitemap index files for loc, lastMod, changeFreq, and priority fields.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "XML Sitemaps"
+  - "parseSitemap"
+  - "Sitemap"
+  - "urlset"
+---
+
+`httpx.parsing.init(allocator, config).parseSitemap(source)` parses standard `<urlset>` sitemaps as well as `<sitemapindex>` documents.
+
+## Parse a sitemap
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const sitemapXml =
+        \\<?xml version="1.0" encoding="UTF-8"?>
+        \\<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+        \\  <url>
+        \\    <loc>https://example.com/</loc>
+        \\    <lastmod>2026-12-16</lastmod>
+        \\    <changefreq>weekly</changefreq>
+        \\    <priority>1.0</priority>
+        \\  </url>
+        \\</urlset>
+    ;
+
+    var sitemap = try httpx.parsing.init(allocator, .{}).parseSitemap(sitemapXml);
+    defer sitemap.deinit();
+
+    for (sitemap.urls) |u| {
+        std.debug.print("{s} lastmod={s} priority={d:.1}\n", .{
+            u.loc,
+            u.lastMod,
+            u.priority orelse 0.5,
+        });
+    }
+}
+```
+
+```text
+https://example.com/ lastmod=2026-12-16 priority=1.0
+```
+
+## Ownership and HTTP helpers
+
+- Each entry exposes `loc`, `lastMod`, `changeFreq`, and an optional `priority`.
+- Always call `defer sitemap.deinit()` to release the parsed URL list.
+- Use `client.sitemap.fetch(url, opts)` to fetch and parse remote sitemaps in one call.
+- On the server side, `ctx.sitemap(content)` emits `application/xml; charset=utf-8`.
+
+## Next steps
+
+- [robots.txt](/httpx.zig/docs/parsing/robots/)
+- [XML Parsing](/httpx.zig/docs/parsing/xml/)
+- [Client connectivity and parsing](/httpx.zig/docs/client/connectivity-and-parsing/)
+
+## Source
+
+- [Sitemap parser (`src/parsing/sitemap.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/parsing/sitemap.zig)

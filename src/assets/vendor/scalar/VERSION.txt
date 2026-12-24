@@ -1,0 +1,7 @@
+@scalar/api-reference 1.89.0
+Source: https://registry.npmjs.org/@scalar/api-reference/-/api-reference-1.89.0.tgz
+File:   dist/browser/standalone.js
+Project: https://github.com/scalar/scalar
+License: MIT (see LICENSE and THIRD_PARTY_NOTICES)
+Update: download the new @scalar/api-reference npm tarball, copy dist/browser/standalone.js,
+        LICENSE and THIRD_PARTY_NOTICES, and bump this file.

@@ -7,8 +7,7 @@
 //! portal, proxy requirement, IPv4/IPv6 routing difference or an outage of the
 //! chosen endpoint can all change the result.
 //!
-//! Default endpoints
-//! -----------------
+//! Default endpoints:
 //! `defaultEndpoints` targets port 53 (DNS over TCP) on the public resolvers
 //! run by Cloudflare and Google, first IPv4 then IPv6. Port 53/TCP needs no TLS
 //! or HTTP exchange and is commonly reachable even where HTTP egress is
@@ -16,8 +15,7 @@
 //! when you need a check against infrastructure you control. The defaults are
 //! not contacted by tests or by merely building the library.
 //!
-//! Semantics
-//! ---------
+//! Semantics:
 //!   - `timeoutMs` is the budget for **each** endpoint attempt, not for the
 //!     whole call. The worst case is `timeoutMs * maxProbes` milliseconds.
 //!   - `timeoutMs == 0` means "no time to connect": the check returns offline
@@ -37,8 +35,8 @@
 const std = @import("std");
 const addressMod = @import("address.zig");
 const z = @import("zigantic");
-const clock = @import("../common/clock.zig");
-const tcp = @import("../sockets/tcp.zig");
+const clock = @import("../common/root.zig").clock;
+const tcp = @import("../sockets/root.zig").tcp;
 
 /// Default per-endpoint connect timeout, in milliseconds.
 pub const defaultTimeoutMs: u32 = 3_000;
@@ -51,15 +49,15 @@ const maxTimeoutMs: u32 = 60_000;
 /// Upper bound accepted by the schema for `maxProbes`.
 const maxProbeCount: u8 = 16;
 
-/// Options controlling a connectivity check.
-///
-/// `timeoutMs` is the per-endpoint connect budget in milliseconds and
-/// `maxProbes` is the number of endpoints to attempt. Both have documented
-/// defaults above and are validated by the schema when options are decoded.
+/// Validation schema for `ConnectivityOptions`.
 const ConnectivityOptionsSchema = z.objectOf(.{
     .timeoutMs = z.withDefault(z.integer(u32, .{ .max = maxTimeoutMs }), defaultTimeoutMs),
     .maxProbes = z.withDefault(z.integer(u8, .{ .max = maxProbeCount }), defaultMaxProbes),
 }, .{});
+/// Options controlling a connectivity check.
+/// `timeoutMs` is the per-endpoint connect budget in milliseconds and
+/// `maxProbes` is the number of endpoints to attempt. Both have documented
+/// defaults above and are validated by the schema when options are decoded.
 pub const ConnectivityOptions = ConnectivityOptionsSchema.Value;
 
 /// Result returned by `check` and `checkHosts`.
@@ -161,6 +159,9 @@ fn checkAddresses(io: std.Io, endpoints: []const addressMod.Address, opts: Conne
 /// later valid entry can still succeed. The first `opts.maxProbes` entries are
 /// considered; use `check` for the documented public defaults.
 pub fn checkHosts(io: std.Io, hosts: []const []const u8, opts: ConnectivityOptions) ConnectivityResult {
+    var scratch: [1024]u8 = undefined;
+    const issue = z.checkFirst(ConnectivityOptionsSchema, opts, &scratch, .{}) catch return offlineResult();
+    if (issue != null) return offlineResult();
     if (opts.timeoutMs == 0 or opts.maxProbes == 0 or hosts.len == 0) return offlineResult();
 
     const limit = @min(@as(usize, opts.maxProbes), hosts.len);
@@ -182,10 +183,12 @@ pub fn checkHosts(io: std.Io, hosts: []const []const u8, opts: ConnectivityOptio
 /// instead of the public defaults, and `client.checkConnectivity` /
 /// `client.checkHosts` to reuse a client's I/O backend.
 ///
-/// This function performs blocking network I/O. It does not allocate heap
-/// memory, but it is not safe to call from a signal handler. See the module
-/// docs for timeout and error semantics.
+/// Performs blocking network I/O without allocating heap memory. Do not call
+/// it from a signal handler. See the module docs for timeout and error rules.
 pub fn check(io: std.Io, opts: ConnectivityOptions) ConnectivityResult {
+    var scratch: [1024]u8 = undefined;
+    const issue = z.checkFirst(ConnectivityOptionsSchema, opts, &scratch, .{}) catch return offlineResult();
+    if (issue != null) return offlineResult();
     return checkAddresses(io, &defaultEndpoints, opts);
 }
 

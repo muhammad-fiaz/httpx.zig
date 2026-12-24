@@ -1,0 +1,87 @@
+---
+title: Getting Started
+description: Install httpx.zig, wire it into build.zig, and run your first client and server.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Getting Started"
+  - "getting started"
+  - "std.Io"
+  - "client.get"
+---
+
+This section takes you from an empty Zig project to a working HTTP client and server. `httpx.zig` requires Zig 0.17.0 or newer and exposes one root module: `@import("httpx")`.
+
+<Callout type="info" title="Start with Zig 0.17">
+  The library uses `std.Io` and explicit allocators. Install Zig 0.17.0 or newer before you add the package.
+</Callout>
+
+## Recommended path
+
+<Steps>
+<Step>
+
+### Install the package
+
+Add `httpx` with `zig fetch` or a local path. See [Installation](/httpx.zig/docs/getting-started/installation/).
+
+</Step>
+<Step>
+
+### Wire the module into build.zig
+
+Register the dependency module in your executable. See [Project integration](/httpx.zig/docs/getting-started/project-integration/).
+
+</Step>
+<Step>
+
+### Send your first request
+
+Create an `httpx.Client`, call `client.get`, and release the response. See [Your first request](/httpx.zig/docs/getting-started/first-request/).
+
+</Step>
+<Step>
+
+### Start your first server
+
+Create an `httpx.Server`, register a route, and serve requests. See [Your first server](/httpx.zig/docs/getting-started/first-server/).
+
+</Step>
+</Steps>
+
+## Guides in this section
+
+<Cards>
+  <Card
+    title="Installation"
+    description="Add httpx.zig with zig fetch, pin release 0.2.7, or use a local checkout."
+    href="/httpx.zig/docs/getting-started/installation/"
+  />
+  <Card
+    title="Project Integration"
+    description="Wire the httpx module into build.zig and link platform libraries on Windows."
+    href="/httpx.zig/docs/getting-started/project-integration/"
+  />
+  <Card
+    title="Your First Request"
+    description="Build an httpx.Client, send requests with options, and read status, headers, and bytes."
+    href="/httpx.zig/docs/getting-started/first-request/"
+  />
+  <Card
+    title="Your First Server"
+    description="Start an httpx.Server on loopback, register routes, and shut down cleanly."
+    href="/httpx.zig/docs/getting-started/first-server/"
+  />
+</Cards>
+
+## Next steps
+
+- [Installation](/httpx.zig/docs/getting-started/installation/)
+- [Fundamentals](/httpx.zig/docs/fundamentals/)
+- [Client guide](/httpx.zig/docs/client/)
+- [Server guide](/httpx.zig/docs/server/)
+
+## Source
+
+- [Build configuration (`build.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/build.zig)
+- [Package manifest (`build.zig.zon`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/build.zig.zon)

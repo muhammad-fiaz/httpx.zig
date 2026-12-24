@@ -1,0 +1,383 @@
+---
+import {
+  Activity,
+  ArrowLeft,
+  ArrowRight,
+  BookOpen,
+  Code2,
+  Cpu,
+  FileArchive,
+  FileCode2,
+  Globe,
+  Layers,
+  Network,
+  Rocket,
+  Search,
+  Server,
+  ShieldCheck,
+  Users,
+  Wrench,
+} from '@lucide/astro';
+import { basePath, repositoryUrl, withBase } from '@/lib/shared';
+
+export interface RouteEntry {
+  title: string;
+  description: string;
+  href: string;
+}
+
+interface Props {
+  routes?: RouteEntry[];
+}
+
+const { routes = [] } = Astro.props;
+
+const sections = [
+  {
+    title: 'Getting Started',
+    description: 'Install via zig fetch, wire build.zig, and run your first request and server.',
+    href: '/docs/getting-started/',
+    Icon: Rocket,
+  },
+  {
+    title: 'Fundamentals',
+    description: 'Allocators, std.Io, ownership, errors, request lifecycle, and architecture.',
+    href: '/docs/fundamentals/',
+    Icon: Cpu,
+  },
+  {
+    title: 'Client Guide',
+    description: 'Client.init(), pooling, DNS cache, caching, retries, downloads, ws, sse, and mock testing.',
+    href: '/docs/client/',
+    Icon: Globe,
+  },
+  {
+    title: 'Server Guide',
+    description: 'Typed routing, middleware, REST/OpenAPI 3.1, GraphQL, static, SPA, templates, and SSE.',
+    href: '/docs/server/',
+    Icon: Server,
+  },
+  {
+    title: 'Protocols & RPC',
+    description: 'HTTP/1.x, HTTP/2, HTTP/3, QUIC, TLS 1.3, FTP/FTPS, and the httpx.rpc suite.',
+    href: '/docs/protocols/',
+    Icon: Layers,
+  },
+  {
+    title: 'Networking',
+    description: 'TCP/UDP sockets, DNS resolution and TTL caching, proxies, SOCKS, signals, and concurrency.',
+    href: '/docs/networking/',
+    Icon: Network,
+  },
+  {
+    title: 'Parsing',
+    description: 'HTML/XML DOM, CSS selectors, RSS/Atom/JSON feeds, robots.txt, and XML sitemaps.',
+    href: '/docs/parsing/',
+    Icon: FileCode2,
+  },
+  {
+    title: 'Compression',
+    description: 'Gzip, Deflate, Brotli, and Zstd codecs with Accept-Encoding negotiation.',
+    href: '/docs/compression/',
+    Icon: FileArchive,
+  },
+  {
+    title: 'Security & Webhooks',
+    description: 'Security headers, CORS, CSRF, rate limiting, and HMAC-SHA256 webhook verification.',
+    href: '/docs/security/',
+    Icon: ShieldCheck,
+  },
+  {
+    title: 'Observability & Tracing',
+    description: 'Structured logging, events, Prometheus metrics, and W3C Trace Context.',
+    href: '/docs/observability/',
+    Icon: Activity,
+  },
+  {
+    title: 'Examples',
+    description: 'Runnable client, server, protocol, RPC, streaming, download, and web examples.',
+    href: '/docs/examples/',
+    Icon: BookOpen,
+  },
+  {
+    title: 'API Reference',
+    description: 'Public facade exports for Client, Server, Router, and web API modules.',
+    href: '/docs/api/',
+    Icon: Code2,
+  },
+  {
+    title: 'Reference',
+    description: 'Compatibility matrix, configuration defaults, troubleshooting, benchmarks, and project info.',
+    href: '/docs/reference/',
+    Icon: Wrench,
+  },
+  {
+    title: 'Contributing',
+    description: 'Repository conventions, testing workflows, and documentation website guide.',
+    href: '/docs/contributing/',
+    Icon: Users,
+  },
+];
+---
+
+<section
+  aria-labelledby="not-found-heading"
+  class="mx-auto flex w-full max-w-5xl flex-col items-center justify-center px-4 py-16 text-center sm:px-6 sm:py-20"
+>
+  <span class="inline-flex items-center gap-2 rounded-full border border-fd-border bg-fd-secondary px-3 py-1 font-mono text-xs text-fd-muted-foreground">
+    <span aria-hidden="true" class="inline-block size-2 rounded-full bg-[var(--httpx-gold)]" />
+    HTTP 404 · Page Not Found
+  </span>
+
+  <h1
+    id="not-found-heading"
+    class="mt-5 text-3xl font-bold tracking-tight text-fd-foreground sm:text-4xl"
+  >
+    This page could not be found
+  </h1>
+
+  <p class="mt-3 max-w-2xl text-base text-fd-muted-foreground">
+    The requested URL does not match any published <code class="font-mono text-sm">httpx.zig</code>{' '}
+    documentation page. Check the address, search the docs, or jump to a section below.
+  </p>
+
+  <p
+    id="not-found-path"
+    hidden
+    class="mt-4 max-w-full overflow-x-auto rounded-lg border border-fd-border bg-fd-card px-3.5 py-2 font-mono text-xs text-fd-foreground"
+  >
+  </p>
+
+  <div class="mt-7 flex flex-wrap items-center justify-center gap-3">
+    <button
+      id="not-found-search-btn"
+      type="button"
+      class="inline-flex h-10 cursor-pointer items-center justify-center gap-2 rounded-lg bg-fd-primary px-4 text-sm font-medium text-fd-primary-foreground transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-fd-ring"
+    >
+      <Search class="size-4" aria-hidden="true" />
+      <span>Search Documentation</span>
+    </button>
+    <a
+      href={withBase('/docs/')}
+      class="inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-fd-border bg-fd-card px-4 text-sm font-medium text-fd-foreground transition-colors hover:bg-fd-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-fd-ring"
+    >
+      <span>Open Documentation</span>
+      <ArrowRight class="size-4" aria-hidden="true" />
+    </a>
+    <a
+      href={withBase('/')}
+      class="inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-fd-border bg-fd-card px-4 text-sm font-medium text-fd-foreground transition-colors hover:bg-fd-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-fd-ring"
+    >
+      <span>Homepage</span>
+    </a>
+    <button
+      id="not-found-back-btn"
+      type="button"
+      class="inline-flex h-10 cursor-pointer items-center justify-center gap-2 rounded-lg border border-fd-border bg-fd-background px-4 text-sm font-medium text-fd-muted-foreground transition-colors hover:bg-fd-accent hover:text-fd-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-fd-ring"
+    >
+      <ArrowLeft class="size-4" aria-hidden="true" />
+      <span>Go Back</span>
+    </button>
+  </div>
+
+  <div
+    id="not-found-suggestions"
+    hidden
+    class="mt-10 w-full rounded-xl border border-fd-border bg-fd-card/60 p-5 text-left"
+  >
+    <p class="text-xs font-semibold uppercase tracking-wider text-[var(--httpx-gold)]">
+      Suggested pages
+    </p>
+    <div id="not-found-suggestions-list" class="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2"></div>
+  </div>
+
+  <div class="mt-12 w-full text-left">
+    <h2 class="mb-4 text-xs font-semibold uppercase tracking-wider text-fd-muted-foreground">
+      Browse all documentation sections
+    </h2>
+    <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      {
+        sections.map((item) => (
+          <a
+            href={withBase(item.href)}
+            class="group block rounded-xl border border-fd-border bg-fd-card p-4 transition-colors hover:border-fd-primary/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-fd-ring"
+          >
+            <div class="flex items-center gap-2.5 text-sm font-semibold text-fd-foreground group-hover:text-fd-primary">
+              <item.Icon class="size-4 shrink-0 text-[var(--httpx-gold)]" aria-hidden="true" />
+              <span>{item.title}</span>
+            </div>
+            <p class="mt-1.5 text-xs leading-relaxed text-fd-muted-foreground">{item.description}</p>
+          </a>
+        ))
+      }
+    </div>
+  </div>
+
+  <p class="mt-10 text-xs text-fd-muted-foreground">
+    Looking for an automated index? Check the{' '}
+    <a
+      href={withBase('/sitemap.xml')}
+      class="underline decoration-fd-border underline-offset-4 hover:text-fd-foreground"
+    >
+      sitemap.xml
+    </a>
+    ,{' '}
+    <a
+      href={withBase('/llms.txt')}
+      class="underline decoration-fd-border underline-offset-4 hover:text-fd-foreground"
+    >
+      llms.txt
+    </a>
+    , or{' '}
+    <a
+      href={`${repositoryUrl}/issues/new`}
+      target="_blank"
+      rel="noreferrer noopener"
+      class="underline decoration-fd-border underline-offset-4 hover:text-fd-foreground"
+    >
+      report a broken link
+    </a>
+    .
+  </p>
+</section>
+
+<script is:inline define:vars={{ routes, basePath }}>
+  (function () {
+    const aliases = {
+      rpc: '/docs/protocols/rpc/',
+      grpc: '/docs/protocols/rpc/',
+      connect: '/docs/protocols/rpc/',
+      jsonrpc: '/docs/protocols/rpc/',
+      trpc: '/docs/protocols/rpc/',
+      xmlrpc: '/docs/protocols/rpc/',
+      webtransport: '/docs/protocols/rpc/',
+      ws: '/docs/client/websocket-client/',
+      websocket: '/docs/client/websocket-client/',
+      websockets: '/docs/server/websockets/',
+      sse: '/docs/server/sse/',
+      webhook: '/docs/security/webhooks/',
+      webhooks: '/docs/security/webhooks/',
+      trace: '/docs/observability/tracing/',
+      tracing: '/docs/observability/tracing/',
+      traceparent: '/docs/observability/tracing/',
+      mock: '/docs/client/mock-testing/',
+      replay: '/docs/client/mock-testing/',
+      cache: '/docs/client/caching/',
+      caching: '/docs/client/caching/',
+      http3: '/docs/protocols/http3-and-quic/',
+      quic: '/docs/protocols/http3-and-quic/',
+      http2: '/docs/protocols/http2/',
+      http1: '/docs/protocols/http1/',
+      ftp: '/docs/protocols/ftp/',
+      ftps: '/docs/protocols/ftp/',
+      tls: '/docs/protocols/tls/',
+      mtls: '/docs/client/tls-and-certificates/',
+      openapi: '/docs/server/rest-and-openapi/',
+      swagger: '/docs/server/docs-ui/',
+      redoc: '/docs/server/docs-ui/',
+      scalar: '/docs/server/docs-ui/',
+      graphql: '/docs/server/graphql/',
+      metrics: '/docs/observability/metrics/',
+      benchmark: '/docs/reference/benchmarks/',
+      benchmarks: '/docs/reference/benchmarks/',
+      config: '/docs/reference/configuration/',
+      configuration: '/docs/reference/configuration/',
+    };
+
+    function initNotFound() {
+      const searchBtn = document.getElementById('not-found-search-btn');
+      if (searchBtn && !searchBtn.dataset.bound) {
+        searchBtn.dataset.bound = '1';
+        searchBtn.addEventListener('click', function () {
+          document.dispatchEvent(
+            new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }),
+          );
+        });
+      }
+
+      const backBtn = document.getElementById('not-found-back-btn');
+      if (backBtn && !backBtn.dataset.bound) {
+        backBtn.dataset.bound = '1';
+        backBtn.addEventListener('click', function () {
+          if (window.history.length > 1) {
+            window.history.back();
+          } else {
+            window.location.href = basePath + '/';
+          }
+        });
+      }
+
+      const pathEl = document.getElementById('not-found-path');
+      const wrapEl = document.getElementById('not-found-suggestions');
+      const listEl = document.getElementById('not-found-suggestions-list');
+      if (!pathEl || !wrapEl || !listEl) return;
+
+      const rawPath = window.location.pathname || '/';
+      if (rawPath !== '/404' && rawPath !== '/404/' && rawPath !== basePath + '/404' && rawPath !== basePath + '/404/' && rawPath !== basePath + '/404.html') {
+        pathEl.textContent = rawPath;
+        pathEl.hidden = false;
+      } else {
+        pathEl.hidden = true;
+      }
+
+      const stripped = rawPath.startsWith(basePath) ? rawPath.slice(basePath.length) : rawPath;
+      const tokens = stripped
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter(function (t) {
+          return t.length >= 2 && t !== 'docs' && t !== 'html' && t !== 'index' && t !== '404';
+        });
+
+      const aliasTargets = new Set();
+      for (const tok of tokens) {
+        if (aliases[tok]) aliasTargets.add(basePath + aliases[tok]);
+      }
+
+      const scored = [];
+      for (const route of routes) {
+        let score = 0;
+        const hrefLower = route.href.toLowerCase();
+        const titleLower = route.title.toLowerCase();
+        const descLower = route.description.toLowerCase();
+        if (aliasTargets.has(route.href)) score += 100;
+        for (const tok of tokens) {
+          if (hrefLower.includes(tok)) score += 10;
+          if (titleLower.includes(tok)) score += 8;
+          if (descLower.includes(tok)) score += 2;
+        }
+        if (score > 0) scored.push({ route: route, score: score });
+      }
+
+      scored.sort(function (a, b) {
+        return b.score - a.score;
+      });
+
+      const top = scored.slice(0, 4);
+      listEl.textContent = '';
+      if (top.length === 0) {
+        wrapEl.hidden = true;
+        return;
+      }
+
+      for (const item of top) {
+        const a = document.createElement('a');
+        a.href = item.route.href;
+        a.className =
+          'block rounded-lg border border-fd-border bg-fd-background p-3 transition-colors hover:border-fd-primary/40';
+        const title = document.createElement('p');
+        title.className = 'text-sm font-semibold text-fd-foreground';
+        title.textContent = item.route.title;
+        const href = document.createElement('p');
+        href.className = 'mt-0.5 font-mono text-[11px] text-fd-muted-foreground';
+        href.textContent = item.route.href;
+        a.appendChild(title);
+        a.appendChild(href);
+        listEl.appendChild(a);
+      }
+      wrapEl.hidden = false;
+    }
+
+    initNotFound();
+    document.addEventListener('astro:page-load', initNotFound);
+  })();
+</script>

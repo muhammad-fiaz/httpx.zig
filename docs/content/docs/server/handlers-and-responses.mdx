@@ -1,0 +1,145 @@
+---
+title: Handlers and Responses
+description: Write raw handlers, use Context accessors and response helpers, parse request bodies, and return typed REST results.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Handlers and Responses"
+  - "server"
+  - "Context"
+  - "ctx.method"
+  - "ctx.path"
+  - "ctx.body"
+  - "Authorization"
+---
+
+A handler receives a `*httpx.router.Context` and returns `anyerror!httpx.router.Response`. Typed REST handlers additionally accept a decoded body and return `!httpx.router.Result(T)`.
+
+## Context
+
+<auto-type-table path="../../../src/lib/schemas/server.ts" name="RouterContextApi" />
+
+`ctx.allocator` and `ctx.io` are the request-scoped allocator (freed after the response) and `std.Io`. See [Allocators and I/O](/httpx.zig/docs/fundamentals/allocators-and-io/).
+
+`ctx.headers` contains the initial request fields. `ctx.trailers` contains trailer fields separately after a chunked HTTP/1 body or an HTTP/2/3 request completes; trailers never overwrite request headers. Both slices and their values are borrowed for the request lifetime.
+
+## Response construction
+
+Return a struct literal:
+
+```zig
+fn handler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    return .{
+        .status = 200,
+        .body = "hello",
+        .contentType = "text/plain; charset=utf-8",
+        .headers = &.{
+            .{ .name = "X-Request-ID", .value = "req-42" },
+        },
+    };
+}
+```
+
+Or use `Context` response helpers:
+
+- `ctx.text(content)` / `ctx.textStatus(code, content)` (`text/plain; charset=utf-8`)
+- `ctx.html(content)` / `ctx.htmlStatus(code, content)` (`text/html; charset=utf-8`)
+- `ctx.json(value)` / `ctx.jsonStatus(code, value)` and `ctx.jsonFmt(fmt, args)` (`application/json`)
+- `ctx.xml(content)` / `ctx.xmlStatus(code, content)` (`application/xml; charset=utf-8`)
+- `ctx.rss(content)` / `ctx.atom(content)` (feed content types)
+- `ctx.robots(content)` / `ctx.sitemap(content)` (`robots.txt` / sitemap XML)
+- `ctx.binary(bytes, contentType)` (explicit or `application/octet-stream`)
+- `ctx.custom(status, contentType, content)` and `ctx.redirect(location, status)`
+- `ctx.render(template, data)` / `ctx.renderStatus(code, template, data)` (rendered template)
+
+Response header names and values are validated before serialization. If a handler returns invalid metadata, a `500` response is sent without the handler's headers. The server owns `Content-Length` and transfer framing, so handler-supplied framing fields are ignored and generated from the final representation. The `.contentType` field is authoritative when a `Content-Type` also appears in `.headers`, so only one field is sent. Returning a `Content-Encoding` header marks the body as already encoded and disables automatic compression for that representation.
+
+Static constructors on `httpx.router.Response`: `html`, `text`, `jsonRaw`, `xml`, `rss`, `atom`, `robots`, `sitemap`, `binary`, `custom`, and `empty`.
+
+## JSON handlers
+
+```zig
+fn listItems(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    return ctx.json(.{
+        .items = &[_]struct { id: u32, name: []const u8 }{
+            .{ .id = 101, .name = "Widget" },
+        },
+        .count = @as(usize, 1),
+    });
+}
+```
+
+To decode a JSON request body into a struct:
+
+```zig
+fn echo(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    const input = ctx.json(struct { name: []const u8 }) catch {
+        return ctx.textStatus(400, "invalid JSON");
+    };
+    return ctx.json(.{ .greeting = input.name });
+}
+```
+
+## Forms and multipart
+
+```zig
+fn upload(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    var form = ctx.multipart(.{}) catch {
+        return ctx.textStatus(400, "invalid multipart body");
+    };
+    defer form.deinit();
+
+    return ctx.json(.{
+        .received_bytes = ctx.body.len,
+        .fields = form.fields.len,
+    });
+}
+```
+
+For URL-encoded forms, use `ctx.formValue("name")` or `ctx.form(...)`. Multipart bodies are bounded by `server` config `.maxBody`.
+
+## Streaming responses and upgrades
+
+Returning an SSE body is straightforward with `httpx.sse.Writer`:
+
+```zig
+fn events(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    var writer = httpx.sse.Writer.init(ctx.allocator);
+    defer writer.deinit();
+    writer.writeEvent(&.{"hello"}, .{ .event = "message", .id = 1 }) catch {
+        return ctx.textStatus(500, "sse error");
+    };
+    return .{
+        .status = 200,
+        .body = try ctx.allocator.dupe(u8, writer.buffered()),
+        .contentType = "text/event-stream; charset=utf-8",
+        .headers = &.{
+            .{ .name = "Cache-Control", .value = "no-cache" },
+            .{ .name = "Connection", .value = "keep-alive" },
+        },
+    };
+}
+```
+
+WebSocket upgrades use `httpx.websocket.accept(ctx, ...)`, which takes over the connection. See [WebSocket Server](/httpx.zig/docs/server/websockets/) and [Server-Sent Events (SSE)](/httpx.zig/docs/server/sse/).
+
+## Typed results
+
+For REST endpoints, use `httpx.router.Result(T)`:
+
+```zig
+fn createUser(_: *httpx.router.Context, req: CreateUserRequest) !httpx.router.Result(UserResponse) {
+    return .{
+        .status = .created,
+        .body = .{ .id = 101, .name = req.name, .email = req.email },
+    };
+}
+```
+
+`Result(T)` fields are `status` (default `.ok`, accepting an HTTP status code or `std.http.Status`), `body`, `headers`, and `mediaType`. A `Result(void)` with `.status = .noContent` sends an empty 204 response. See [REST and OpenAPI](/httpx.zig/docs/server/rest-and-openapi/).
+
+## Next steps
+
+- [Middleware](/httpx.zig/docs/server/middleware/)
+- [REST and OpenAPI](/httpx.zig/docs/server/rest-and-openapi/)
+- [Templates](/httpx.zig/docs/server/templates/)

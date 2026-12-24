@@ -1,0 +1,81 @@
+---
+title: Client Overview
+description: Create an httpx.Client, reuse pooled connections, send requests across HTTP/1.0 to HTTP/3, and release resources cleanly.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Client Overview"
+  - "client"
+  - "std.Io"
+  - "error.InvalidConfig"
+  - "Response"
+  - "get"
+  - "post"
+---
+
+`httpx.Client` is the high-level HTTP client. It owns a keep-alive connection pool, a DNS cache, and TLS 1.3 and TLS 1.2 session caches. You pass an allocator, a `std.Io`, and an options literal to `init()`, then reuse the client for every request.
+
+## Lifecycle
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var client = httpx.Client.init(allocator, io, .{
+        .timeoutMs = 10_000,
+        .maxRetries = 2,
+    });
+    defer client.deinit();
+
+    var res = try client.get("https://example.com/", .{});
+    defer res.deinit();
+
+    std.debug.print("{d} {s}\n", .{ res.status, res.bytes() });
+}
+```
+
+- `Client.init(allocator, io, config)` does **not** return an error. If the config fails validation, the client is marked invalid and later requests return `error.InvalidConfig`.
+- `client.deinit()` releases the connection pool, DNS cache, and TLS session cache.
+- Each `Response` is owned by the caller. Call `res.deinit()` after you finish reading it.
+
+## Request methods
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="ClientMethods" />
+
+## Related namespaces
+
+- `httpx.client.http`, `httpx.client.ftp`, `httpx.client.cache`, `httpx.client.cookies`, `httpx.client.downloads`, and `httpx.client.pool` expose the client features directly.
+- `client.document`, `client.html`, `client.xml`, `client.feed`, `client.robots`, and `client.sitemap` provide `.fetch(url, opts)` helpers that download and parse with the built-in parsers.
+- `client.session` exposes the TLS session caches (`cache`/`store` for TLS 1.3 and `cacheTls12`/`storeTls12` for TLS 1.2).
+- `client.isOnline`, `client.checkConnectivity`, `client.checkHosts`, `client.resolve`, and `client.resolveUrl` expose connectivity and DNS helpers.
+- `client.close()` closes pooled idle connections so that subsequent requests reconnect (used for TLS 0-RTT flows).
+
+## Streaming response example
+
+```zig
+var stream = try client.requestStream("https://example.com/large.bin", .{});
+defer stream.deinit();
+
+std.debug.print("status={d} content-type={s}\n", .{
+    stream.status,
+    stream.contentType(),
+});
+```
+
+## Next steps
+
+- [Configuration](/httpx.zig/docs/client/configuration/)
+- [Requests](/httpx.zig/docs/client/requests/)
+- [Responses](/httpx.zig/docs/client/responses/)
+- [Downloads](/httpx.zig/docs/client/downloads/)
+
+## Source
+
+- [HTTP client (`src/client/http/core.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/core.zig)
+- [Request builder (`src/client/http/request.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/request.zig)

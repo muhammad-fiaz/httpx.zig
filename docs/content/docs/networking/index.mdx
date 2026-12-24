@@ -1,0 +1,54 @@
+---
+title: Networking
+description: Sockets, DNS resolution and caching, proxies, signals, and concurrency primitives.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Networking"
+  - "networking"
+  - "Client"
+  - "Server"
+---
+
+The networking layer sits below `Client` and `Server`. Use these APIs directly when you need custom transports, proxy tunneling, or worker coordination.
+
+## Guides in this section
+
+<Cards>
+  <Card
+    title="Sockets"
+    description="Cross-platform TCP and UDP wrappers over std.Io with timeout and address helpers."
+    href="/httpx.zig/docs/networking/sockets/"
+  />
+  <Card
+    title="DNS"
+    description="Address parsing, resolution, TTL cache, negative caching, and resolver coalescing."
+    href="/httpx.zig/docs/networking/dns/"
+  />
+  <Card
+    title="Proxies and SOCKS"
+    description="HTTP CONNECT, SOCKS4/4a, SOCKS5/SOCKS5h, credentials, and remote DNS."
+    href="/httpx.zig/docs/networking/proxies-and-socks/"
+  />
+  <Card
+    title="Signals"
+    description="Cross-platform signal subscriptions and graceful server shutdown."
+    href="/httpx.zig/docs/networking/signals/"
+  />
+  <Card
+    title="Concurrency"
+    description="Bounded worker Pool and Queue primitives with explicit shutdown."
+    href="/httpx.zig/docs/networking/concurrency/"
+  />
+</Cards>
+
+## Next steps
+
+- [Sockets](/httpx.zig/docs/networking/sockets/)
+- [DNS](/httpx.zig/docs/networking/dns/)
+- [Client proxies](/httpx.zig/docs/client/proxies/)
+
+## Source
+
+- [Networking & DNS (`src/net/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/net/)
+- [TCP/UDP sockets (`src/sockets/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/sockets/)

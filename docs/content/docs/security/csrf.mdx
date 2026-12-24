@@ -1,0 +1,51 @@
+---
+title: CSRF Protection
+description: Protect state-changing endpoints with double-submit CSRF cookies, CSPRNG tokens, and constant-time verification.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "CSRF"
+  - "csrfMiddleware"
+  - "csrfMiddlewareConfig"
+  - "CsrfConfig"
+---
+
+`httpx.middleware.csrfMiddleware` implements double-submit cookie CSRF protection:
+
+- **Safe methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`)**: mints a 32-byte CSPRNG token (`CSRF_TOKEN_LEN = 43` base64url chars) and sets it via `Set-Cookie` if absent.
+- **Unsafe methods (`POST`, `PUT`, `PATCH`, `DELETE`)**: requires the CSRF cookie and header (default `X-CSRF-Token`) to match using constant-time comparison, returning `403 Forbidden` otherwise.
+
+## Usage
+
+```zig
+try server.use(httpx.middleware.csrfMiddleware);
+```
+
+For HTTPS deployments, customize cookie flags with `csrfMiddlewareConfig`:
+
+```zig
+fn strictCsrf(ctx: *httpx.router.Context, next: httpx.router.NextFn) anyerror!httpx.router.Response {
+    return httpx.middleware.csrfMiddlewareConfig(ctx, next, .{
+        .cookieName = "csrf_token",
+        .headerName = "X-CSRF-Token",
+        .cookiePath = "/",
+        .cookieSameSite = "Strict",
+        .cookieSecure = true,
+    });
+}
+```
+
+```text
+GET /form -> 200 OK (Set-Cookie: csrf_token=...; Path=/; SameSite=Strict; Secure)
+POST /submit (without X-CSRF-Token) -> 403 Forbidden (CSRF Header Missing)
+```
+
+## Next steps
+
+- [CORS Policy](/httpx.zig/docs/security/cors/)
+- [Security Headers (Helmet)](/httpx.zig/docs/security/headers/)
+- [Rate Limiting](/httpx.zig/docs/security/rate-limiting/)
+
+## Source
+
+- [Security middleware (`src/web/http/middleware/security.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/web/http/middleware/security.zig)

@@ -1,0 +1,75 @@
+---
+title: FTP and FTPS Client
+description: Connect to FTP and explicit-TLS FTPS servers to list, download, and upload files.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "FTP and FTPS Client"
+  - "client"
+  - "host"
+  - "port"
+  - "user"
+  - "password"
+  - "secure"
+---
+
+`httpx.client.ftp` provides an FTP/FTPS client. It uses passive data connections and supports explicit TLS upgrade with certificate verification and protected data transfers.
+
+## Connect and transfer
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var client = try httpx.client.ftp.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 2121,
+        .user = "demo",
+        .password = "secret",
+        .autoLogin = true,
+        .secure = false,
+    });
+    defer client.deinit();
+
+    const cwd = try client.pwd();
+    const entries = try client.list("");
+    _ = cwd;
+    _ = entries;
+}
+```
+
+For managed file downloads to disk with progress bars and checksum verification, use `httpx.client.ftp.Downloader.init(allocator, io, .{ ... })`. The FTP connection type is `httpx.client.ftp.Connection`; `connect` and `init` both return it.
+
+## Options
+
+<auto-type-table path="../../../src/lib/schemas/protocols.ts" name="FtpClientOptions" />
+
+## Commands
+
+- `login(user, password)` authenticates an already-connected session (or set `autoLogin = true` in `init`/`connect`).
+- `pwd()` / `pwdAlloc()` prints the remote working directory.
+- `cwd(path)`, `mkd(path)`, `dele(path)`, and `size(path)` manage remote directories and file metadata.
+- `list(path)` / `listAlloc(path)` lists directory entries.
+- `download(path, ctx, sink)` and `upload(path, ctx, fill)` stream transfers over passive `EPSV`/`PASV` data channels (use `httpx.client.ftp.Downloader` for progress-tracked downloads directly to disk with checksums).
+- `quit()` closes the control session cleanly; `deinit()` releases client resources.
+
+The client also provides `connect(allocator, opts)`, which creates an internal `std.Io.Threaded` runtime and delegates to `init(allocator, io, opts)`.
+
+Server-side FTP/FTPS support is documented in [FTP protocol](/httpx.zig/docs/protocols/ftp/). See [Protocols examples](/httpx.zig/docs/examples/protocols/) for runnable FTP and FTPS transfers.
+
+## Next steps
+
+- [FTP protocol reference](/httpx.zig/docs/protocols/ftp/)
+- [FTP examples](/httpx.zig/docs/examples/protocols/)
+- [Client downloads](/httpx.zig/docs/client/downloads/)
+
+## Source
+
+- [FTP client (`src/client/ftp.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/ftp.zig)
+- [Download manager (`src/client/downloads.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/downloads.zig)

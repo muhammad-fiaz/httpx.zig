@@ -1,0 +1,25 @@
+---
+title: Feature Coverage
+description: Compare HTTPX.zig with Zig's standard HTTP library.
+keywords:
+  - "httpx.zig"
+  - "std.http"
+  - "feature coverage"
+  - "TLS"
+---
+
+Compare `httpx.zig` (`v0.2.7`) with Zig's built-in `std.http` (`Zig 0.17.1`).
+
+<FeatureMatrix />
+
+## TLS notes
+
+- `httpx.zig` implements native TLS 1.3 (`src/protocols/tls/tls13/`, RFC 8446) and native TLS 1.2 (`src/protocols/tls/tls12/`, RFC 5246) for both client and server on top of Zig's `std.crypto` primitives. Zig's standard library includes a TLS client only.
+- `tls.Client` and `tls.Server` negotiate versions via `minVersion` and `maxVersion`, and `httpx.Client` / `httpx.Server` use the native TLS engine without falling back to `std.crypto.tls`.
+- Open TLS limitations: TLS 1.3 signature schemes are limited to ECDSA P-256 and RSA-PSS-SHA256 (no ECDSA P-384, RSA-PSS-SHA384, Ed25519, or RSA keys above 4096 bits), TLS 1.2 has no 0-RTT, and the native TLS implementation has not undergone an independent cryptographic security review. See [TLS limitations](/httpx.zig/docs/protocols/tls/#tracked-tls-limitations).
+
+## Related documentation
+
+- [Benchmarks](/httpx.zig/docs/reference/benchmarks/)
+- [Compatibility](/httpx.zig/docs/reference/compatibility/)
+- [Troubleshooting](/httpx.zig/docs/reference/troubleshooting/)

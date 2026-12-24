@@ -17,20 +17,35 @@
 const std = @import("std");
 const net = std.Io.net;
 const Allocator = std.mem.Allocator;
-const parseMod = @import("../common/parse.zig");
+const parseMod = @import("../common/root.zig").parse;
 
+/// Errors reported by the address API.
+///
+/// Parsing currently reports only `InvalidAddress`; `InvalidPort` and
+/// `BufferTooSmall` are reserved for callers that validate ports or format into
+/// a fixed buffer.
 pub const Error = error{ InvalidAddress, InvalidPort, BufferTooSmall };
 
+/// IP version of an `Address`.
 pub const Family = enum { ip4, ip6 };
 
+/// A numeric IP address plus port, in host byte order.
+///
+/// The value is plain data with no allocations or borrowed pointers, so it can
+/// be copied, compared field-wise, and returned by value freely. IPv4 addresses
+/// occupy the first four bytes of `bytes`; the remaining bytes are zero.
 pub const Address = struct {
+    /// Address family; determines which prefix of `bytes` is meaningful.
     family: Family,
     /// Big-endian address bytes (4 for ip4, 16 for ip6).
     bytes: [16]u8 = (@as([16]u8, @splat(0))),
+    /// Port in host byte order. Zero means "unset"; connecting to port 0 is not
+    /// meaningful.
     port: u16,
     /// IPv6 scope/zone id (interface index); 0 = none.
     zone: u32 = 0,
 
+    /// Returns the IPv4 loopback address `127.0.0.1:port`.
     pub fn loopback4(port: u16) Address {
         return .{ .family = .ip4, .port = port, .bytes = blk: {
             var b = (@as([16]u8, @splat(0)));
@@ -39,16 +54,19 @@ pub const Address = struct {
         } };
     }
 
+    /// Returns the IPv6 loopback address, whose last byte is 1 (::1:port).
     pub fn loopback6(port: u16) Address {
         var a = Address{ .family = .ip6, .bytes = (@as([16]u8, @splat(0))), .port = port };
         a.bytes[15] = 1;
         return a;
     }
 
+    /// Returns the unspecified IPv4 address (all octets zero) with the given port.
     pub fn unspecified4(port: u16) Address {
         return .{ .family = .ip4, .port = port };
     }
 
+    /// Returns the unspecified IPv6 address (all groups zero) with the given port.
     pub fn unspecified6(port: u16) Address {
         return .{ .family = .ip6, .port = port };
     }
@@ -80,6 +98,8 @@ pub const Address = struct {
         };
     }
 
+    /// Parses a dotted-quad IPv4 or IPv6 literal into an Address.
+    /// IPv4 forms take precedence; IPv6 literals may carry a %zone suffix.
     pub fn parseIp(text: []const u8) Error!Address {
         // Try IPv4 first
         if (parseIp4Bytes(text)) |b| {
@@ -151,6 +171,8 @@ pub const Address = struct {
         }
     }
 
+    /// Converts a standard-library `std.Io.net.IpAddress` (ip4 or ip6) into an
+    /// Address, copying the address bytes and port.
     pub fn fromStd(a: net.IpAddress) Address {
         return switch (a) {
             .ip4 => |v| blk: {
@@ -415,4 +437,92 @@ test "host:port splitting" {
     const r4 = try Address.parse("[::1]", 443);
     try std.testing.expectEqualStrings("::1", r4.addr);
     try std.testing.expectEqual(@as(u16, 443), r4.port);
+}
+
+/// IPv4 or IPv6 CIDR prefix (RFC 4632 / RFC 4291).
+pub const Cidr = struct {
+    /// Network address (host bits are masked off on construction).
+    network: Address,
+    /// Prefix length in bits (0..32 for IPv4, 0..128 for IPv6).
+    prefixLen: u8,
+
+    /// Parses a CIDR literal such as `"10.0.0.0/8"` or `"2001:db8::/32"`.
+    pub fn parse(text: []const u8) Error!Cidr {
+        const slash = std.mem.indexOfScalar(u8, text, '/') orelse return Error.InvalidAddress;
+        const ipPart = text[0..slash];
+        const lenPart = text[slash + 1 ..];
+        if (ipPart.len == 0 or lenPart.len == 0) return Error.InvalidAddress;
+        const addr = try Address.parseIp(ipPart);
+        const maxBits: u8 = if (addr.family == .ip4) 32 else 128;
+        const prefixLen = std.fmt.parseInt(u8, lenPart, 10) catch return Error.InvalidAddress;
+        if (prefixLen > maxBits) return Error.InvalidAddress;
+        var netAddr = addr;
+        netAddr.port = 0;
+        maskBits(&netAddr.bytes, prefixLen, maxBits);
+        return .{ .network = netAddr, .prefixLen = prefixLen };
+    }
+
+    /// Returns true if `addr` falls within this CIDR prefix.
+    /// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are matched against IPv4 prefixes.
+    pub fn contains(self: Cidr, addr: Address) bool {
+        var target = addr;
+        if (self.network.family == .ip4 and target.family == .ip6) {
+            target = target.toV4MappedView() orelse return false;
+        }
+        if (self.network.family != target.family) return false;
+        const fullBytes: usize = @divTrunc(self.prefixLen, 8);
+        const remBits: u3 = @intCast(self.prefixLen % 8);
+        if (fullBytes > 0 and !std.mem.eql(u8, self.network.bytes[0..fullBytes], target.bytes[0..fullBytes])) {
+            return false;
+        }
+        if (remBits == 0) return true;
+        const mask: u8 = @as(u8, 0xFF) << @intCast(@as(u8, 8) - remBits);
+        return (self.network.bytes[fullBytes] & mask) == (target.bytes[fullBytes] & mask);
+    }
+
+    /// Parses `ipText` and checks whether it falls within this CIDR prefix.
+    pub fn containsIp(self: Cidr, ipText: []const u8) bool {
+        const addr = Address.parseIp(ipText) catch return false;
+        return self.contains(addr);
+    }
+
+    fn maskBits(bytes: *[16]u8, prefixLen: u8, maxBits: u8) void {
+        const totalBytes: usize = maxBits / 8;
+        const fullBytes: usize = @divTrunc(prefixLen, 8);
+        const remBits: u3 = @intCast(prefixLen % 8);
+        if (fullBytes < totalBytes) {
+            if (remBits > 0) {
+                const mask: u8 = @as(u8, 0xFF) << @intCast(@as(u8, 8) - remBits);
+                bytes[fullBytes] &= mask;
+                @memset(bytes[fullBytes + 1 .. totalBytes], 0);
+            } else {
+                @memset(bytes[fullBytes..totalBytes], 0);
+            }
+        }
+    }
+};
+
+test "CIDR parsing and matching for IPv4 and IPv6" {
+    const v4 = try Cidr.parse("10.0.0.5/8");
+    try std.testing.expectEqual(@as(u8, 8), v4.prefixLen);
+    try std.testing.expect(v4.containsIp("10.255.255.1"));
+    try std.testing.expect(!v4.containsIp("11.0.0.1"));
+    try std.testing.expect(v4.containsIp("::ffff:10.1.2.3"));
+
+    const v4Host = try Cidr.parse("192.168.1.10/32");
+    try std.testing.expect(v4Host.containsIp("192.168.1.10"));
+    try std.testing.expect(!v4Host.containsIp("192.168.1.11"));
+
+    const v4Partial = try Cidr.parse("192.168.1.0/25");
+    try std.testing.expect(v4Partial.containsIp("192.168.1.127"));
+    try std.testing.expect(!v4Partial.containsIp("192.168.1.128"));
+
+    const v6 = try Cidr.parse("2001:db8::/32");
+    try std.testing.expect(v6.containsIp("2001:db8:abcd::1"));
+    try std.testing.expect(!v6.containsIp("2001:db9::1"));
+
+    try std.testing.expectError(Error.InvalidAddress, Cidr.parse("10.0.0.1"));
+    try std.testing.expectError(Error.InvalidAddress, Cidr.parse("10.0.0.1/33"));
+    try std.testing.expectError(Error.InvalidAddress, Cidr.parse("2001:db8::/129"));
+    try std.testing.expectError(Error.InvalidAddress, Cidr.parse("10.0.0.1/"));
 }

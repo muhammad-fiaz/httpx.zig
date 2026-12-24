@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const mediaTypeMod = @import("../common/mediaType.zig");
+const mediaTypeMod = @import("../utils/root.zig").mime;
 const dom = @import("dom.zig");
 const z = @import("zigantic");
 const Tree = dom.Tree;
@@ -31,8 +31,10 @@ const MetadataSchema = z.objectOf(.{
     .language = z.withDefault(z.string(.{}), ""),
     .generator = z.withDefault(z.string(.{}), ""),
 }, .{});
+/// Page metadata extracted from document head elements.
 pub const Metadata = MetadataSchema.Value;
 
+/// Extracts title and metadata tags from `tree` using `allocator`.
 pub fn extractMetadata(tree: *const Tree, allocator: Allocator) !Metadata {
     var meta = Metadata{};
     var w = try tree.walk(allocator, 0);
@@ -105,8 +107,10 @@ const LinkSchema = z.objectOf(.{
     .title = z.withDefault(z.string(.{}), ""),
     .source = z.withDefault(z.string(.{ .min = 1 }), "a"),
 }, .{});
+/// Link discovered in a parsed document.
 pub const Link = LinkSchema.Value;
 
+/// Extracts links from `tree` using `allocator`.
 pub fn extractLinks(tree: *const Tree, allocator: Allocator) ![]Link {
     var links: std.ArrayList(Link) = .empty;
 
@@ -163,6 +167,7 @@ const FormFieldSchema = z.objectOf(.{
     .disabled = z.withDefault(z.boolean(.{}), false),
     .options = z.withDefault(z.array(z.string(.{}), .{}), &.{}),
 }, .{});
+/// Input field discovered in an HTML form.
 pub const FormField = FormFieldSchema.Value;
 
 const FormSchema = z.objectOf(.{
@@ -171,8 +176,10 @@ const FormSchema = z.objectOf(.{
     .enctype = z.withDefault(z.string(.{ .min = 1 }), mediaTypeMod.formUrlEncoded),
     .fields = z.withDefault(z.array(FormFieldSchema, .{}), &.{}),
 }, .{});
+/// HTML form and its fields.
 pub const Form = FormSchema.Value;
 
+/// Extracts forms and their fields from `tree` using `allocator`.
 pub fn extractForms(tree: *const Tree, allocator: Allocator) ![]Form {
     var forms: std.ArrayList(Form) = .empty;
 
@@ -261,8 +268,10 @@ const ImageSchema = z.objectOf(.{
     .height = z.withDefault(z.string(.{}), ""),
     .loading = z.withDefault(z.string(.{}), ""),
 }, .{});
+/// Image element discovered in a parsed document.
 pub const Image = ImageSchema.Value;
 
+/// Extracts image references from `tree` using `allocator`.
 pub fn extractImages(tree: *const Tree, allocator: Allocator) ![]Image {
     var images: std.ArrayList(Image) = .empty;
 
@@ -294,8 +303,10 @@ const ScriptRefSchema = z.objectOf(.{
     .typeAttr = z.withDefault(z.string(.{}), ""),
     .integrity = z.withDefault(z.string(.{}), ""),
 }, .{});
+/// Referenced or inline script description.
 pub const ScriptRef = ScriptRefSchema.Value;
 
+/// Extracts script references from `tree` using `allocator`.
 pub fn extractScripts(tree: *const Tree, allocator: Allocator) ![]ScriptRef {
     var scripts: std.ArrayList(ScriptRef) = .empty;
 
@@ -324,8 +335,10 @@ const StyleRefSchema = z.objectOf(.{
     .media = z.withDefault(z.string(.{}), ""),
     .integrity = z.withDefault(z.string(.{}), ""),
 }, .{});
+/// Referenced stylesheet description.
 pub const StyleRef = StyleRefSchema.Value;
 
+/// Extracts stylesheet references from `tree` using `allocator`.
 pub fn extractStylesheets(tree: *const Tree, allocator: Allocator) ![]StyleRef {
     var styles: std.ArrayList(StyleRef) = .empty;
 
@@ -349,6 +362,7 @@ pub fn extractStylesheets(tree: *const Tree, allocator: Allocator) ![]StyleRef {
     return styles.toOwnedSlice(allocator);
 }
 
+/// Extracts all visible text from `tree` using `allocator`.
 pub fn extractText(tree: *const Tree, allocator: Allocator) ![]u8 {
     return extractNodeText(tree, 0, allocator);
 }
@@ -368,6 +382,7 @@ test "extraction consumes native parser dom" {
     try std.testing.expectEqual(@as(usize, 1), images.len);
 }
 
+/// Extracts visible text under `rootIdx` using `allocator`.
 pub fn extractNodeText(tree: *const Tree, rootIdx: u32, allocator: Allocator) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(allocator);

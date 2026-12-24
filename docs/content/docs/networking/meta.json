@@ -1,0 +1,12 @@
+{
+  "title": "Networking",
+  "description": "Sockets, DNS resolution and caching, proxies, signals, and concurrency primitives.",
+  "pages": [
+    "index",
+    "sockets",
+    "dns",
+    "proxies-and-socks",
+    "signals",
+    "concurrency"
+  ]
+}

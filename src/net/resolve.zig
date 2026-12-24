@@ -18,32 +18,56 @@ const builtin = @import("builtin");
 const addressMod = @import("address.zig");
 const z = @import("zigantic");
 
+/// DNS resolution errors.
 pub const Error = error{
     ResolverUnsupported,
     HostNotFound,
     TemporaryFailure,
     NoAddresses,
+    InvalidConfig,
     OutOfMemory,
+};
+
+/// Address family preference for DNS resolution.
+pub const FamilyPreference = enum {
+    /// Prefer any address family.
+    any,
+    /// Prefer ipv4 addresses.
+    ipv4,
+    /// Prefer ipv6 addresses.
+    ipv6,
 };
 
 /// DNS resolver that owns its allocator and IO backend.
 ///
 /// ```zig
-/// var resolver = resolve.Resolver.init(allocator, io);
+/// var resolver = resolve.Resolver.init(allocator, io, .{});
 /// const addrs = try resolver.lookup("example.com", .{});
 /// defer allocator.free(addrs);
 /// ```
 pub const Resolver = struct {
+    /// Validation schema for `Config`.
+    pub const ConfigSchema = z.objectOf(.{
+        .port = z.withDefault(z.integer(u16, .{}), 443),
+        .family = z.withDefault(z.enumType(FamilyPreference, .{}), .any),
+    }, .{});
+    /// Default port and address-family preferences for DNS resolution.
+    pub const Config = ConfigSchema.Value;
+
     allocator: Allocator,
     io: std.Io,
+    config: Config,
 
-    pub fn init(allocator: Allocator, io: std.Io) Resolver {
-        return .{ .allocator = allocator, .io = io };
+    /// Creates a new `Resolver` from `config`.
+    pub fn init(allocator: Allocator, io: std.Io, config: Config) Resolver {
+        return .{ .allocator = allocator, .io = io, .config = config };
     }
 
     const LookupOptionsSchema = z.objectOf(.{
-        .port = z.withDefault(z.integer(u16, .{}), 443),
+        .port = z.optional(z.integer(u16, .{})),
+        .family = z.optional(z.enumType(FamilyPreference, .{})),
     }, .{});
+    /// Per-lookup port and address-family overrides.
     pub const LookupOptions = LookupOptionsSchema.Value;
 
     /// Resolve `host` to addresses (system order preserved). Caller owns the returned slice.
@@ -52,12 +76,29 @@ pub const Resolver = struct {
     /// resolver (or a localhost literal) when the backend cannot serve the
     /// query, so restricted environments still resolve local names.
     pub fn lookup(self: Resolver, host: []const u8, opts: LookupOptions) Error![]addressMod.Address {
-        const port = opts.port;
-        const addrs = lookupIoImpl(self.allocator, self.io, host, port) catch |err| switch (err) {
-            error.HostNotFound, error.NoAddresses => return lookupImpl(self.allocator, host, port) catch return err,
+        var scratch: [1024]u8 = undefined;
+        const issue = z.checkFirst(LookupOptionsSchema, opts, &scratch, .{}) catch return error.InvalidConfig;
+        if (issue != null) return error.InvalidConfig;
+        const port = opts.port orelse self.config.port;
+        const family = opts.family orelse self.config.family;
+        const raw = lookupIoImpl(self.allocator, self.io, host, port) catch |err| switch (err) {
+            error.HostNotFound, error.NoAddresses => lookupImpl(self.allocator, host, port) catch return err,
             else => |e| return e,
         };
-        return addrs;
+        if (family == .any) return raw;
+        defer self.allocator.free(raw);
+        var filtered = std.ArrayList(addressMod.Address).empty;
+        errdefer filtered.deinit(self.allocator);
+        for (raw) |addr| {
+            const match = switch (family) {
+                .any => true,
+                .ipv4 => addr.family == .ip4,
+                .ipv6 => addr.family == .ip6,
+            };
+            if (match) try filtered.append(self.allocator, addr);
+        }
+        if (filtered.items.len == 0) return error.NoAddresses;
+        return filtered.toOwnedSlice(self.allocator) catch error.OutOfMemory;
     }
 };
 
@@ -234,7 +275,7 @@ const posixFfi = struct {
     extern "c" fn freeaddrinfo(res: *PosixAddrinfo) callconv(.c) void;
 };
 fn lookupWindows(allocator: Allocator, host: []const u8, port: u16) Error![]addressMod.Address {
-    const tcp = @import("../sockets/tcp.zig");
+    const tcp = @import("../sockets/root.zig").tcp;
     tcp.initWinsock();
 
     var hostWide: [256]u16 = undefined;
@@ -302,7 +343,7 @@ fn lookupPosix(allocator: Allocator, host: []const u8, port: u16) Error![]addres
 test "localhost resolves offline (hosts file)" {
     const a = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const resolver = Resolver.init(a, io);
+    const resolver = Resolver.init(a, io, .{});
     const addrs = resolver.lookup("localhost", .{ .port = 80 }) catch |err| {
         // Some CI runners (Linux) resolve localhost via getaddrinfo but return
         // an empty address list (NoAddresses) or fail entirely (HostNotFound)
@@ -326,17 +367,81 @@ test "localhost resolves offline (hosts file)" {
 test "garbage hostname fails cleanly" {
     const a = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const resolver = Resolver.init(a, io);
+    const resolver = Resolver.init(a, io, .{});
     try std.testing.expectError(error.HostNotFound, resolver.lookup("definitely-not-a-real-host-httpx", .{ .port = 80 }));
 }
 
+/// RFC 8305 Section 4 Happy Eyeballs address interleaving.
+///
+/// Reorders `addrs` in-place so `preferredFirst` and the alternate IP family
+/// strictly alternate (preserving relative order within each family), appending
+/// any remaining addresses from the longer family list at the end.
+pub fn interleaveHappyEyeballsInPlace(addrs: []addressMod.Address, preferredFirst: addressMod.Family) void {
+    if (addrs.len <= 2) {
+        if (addrs.len == 2 and addrs[0].family != preferredFirst and addrs[1].family == preferredFirst) {
+            std.mem.swap(addressMod.Address, &addrs[0], &addrs[1]);
+        }
+        return;
+    }
+    var want = preferredFirst;
+    var i: usize = 0;
+    while (i < addrs.len) : (i += 1) {
+        if (addrs[i].family != want) {
+            // Find the next address matching `want` and rotate it into position `i`
+            // so relative order within each family is preserved.
+            var j = i + 1;
+            while (j < addrs.len and addrs[j].family != want) : (j += 1) {}
+            if (j < addrs.len) {
+                const picked = addrs[j];
+                std.mem.copyBackwards(addressMod.Address, addrs[i + 1 .. j + 1], addrs[i..j]);
+                addrs[i] = picked;
+            }
+        }
+        want = if (want == .ip6) .ip4 else .ip6;
+    }
+}
+
+/// Allocates a new slice containing `addrs` interleaved per RFC 8305 Section 4.
+/// Caller owns the returned slice.
+pub fn interleaveHappyEyeballs(
+    allocator: Allocator,
+    addrs: []const addressMod.Address,
+    preferredFirst: addressMod.Family,
+) Allocator.Error![]addressMod.Address {
+    const out = try allocator.dupe(addressMod.Address, addrs);
+    interleaveHappyEyeballsInPlace(out, preferredFirst);
+    return out;
+}
+
 test "std.Io resolver returns canonical project addresses" {
-    const IoContext = @import("../sockets/tcp.zig").IoContext;
+    const IoContext = @import("../sockets/root.zig").tcp.IoContext;
     var ctx = try IoContext.init(std.testing.allocator);
     defer ctx.deinit();
-    const resolver = Resolver.init(std.testing.allocator, ctx.io);
+    const resolver = Resolver.init(std.testing.allocator, ctx.io, .{});
     const addrs = resolver.lookup("localhost", .{ .port = 80 }) catch |err| return err;
     defer std.testing.allocator.free(addrs);
     try std.testing.expect(addrs.len >= 1);
     for (addrs) |addr| try std.testing.expectEqual(@as(u16, 80), addr.port);
+}
+
+test "interleaveHappyEyeballsInPlace alternates address families per RFC 8305" {
+    const v4a = try addressMod.Address.parseIp("192.0.2.1");
+    const v4b = try addressMod.Address.parseIp("192.0.2.2");
+    const v4c = try addressMod.Address.parseIp("192.0.2.3");
+    const v6a = try addressMod.Address.parseIp("2001:db8::1");
+    const v6b = try addressMod.Address.parseIp("2001:db8::2");
+
+    var list = [_]addressMod.Address{ v4a, v4b, v4c, v6a, v6b };
+    interleaveHappyEyeballsInPlace(&list, .ip6);
+    try std.testing.expectEqual(addressMod.Family.ip6, list[0].family);
+    try std.testing.expectEqual(addressMod.Family.ip4, list[1].family);
+    try std.testing.expectEqual(addressMod.Family.ip6, list[2].family);
+    try std.testing.expectEqual(addressMod.Family.ip4, list[3].family);
+    try std.testing.expectEqual(addressMod.Family.ip4, list[4].family);
+    // Relative order preserved within each family.
+    try std.testing.expectEqual(v6a.bytes, list[0].bytes);
+    try std.testing.expectEqual(v4a.bytes, list[1].bytes);
+    try std.testing.expectEqual(v6b.bytes, list[2].bytes);
+    try std.testing.expectEqual(v4b.bytes, list[3].bytes);
+    try std.testing.expectEqual(v4c.bytes, list[4].bytes);
 }

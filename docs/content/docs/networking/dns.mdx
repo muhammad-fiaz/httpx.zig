@@ -1,0 +1,267 @@
+---
+title: DNS Resolution and Caching
+description: Resolve hosts, parse addresses, query DNS records, and use the single-flight DNS cache with TTL and negative caching.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "DNS Resolution and Caching"
+  - "networking"
+  - "Address"
+  - "ResolvedAddresses"
+  - "HostNotFound"
+  - "DnsFailed"
+  - "deinit"
+---
+
+The DNS layer lives in `src/net/` and is exported through `httpx.net`:
+
+- `httpx.net.address`: IP address types and parsing.
+- `httpx.net.resolve`: host resolution using the OS resolver.
+- `httpx.net.dns`: DNS message and record parsing, iterative/recursive resolver helpers.
+- `httpx.net.dnsCache`: TTL-aware single-flight cache used by the client.
+- `httpx.net.connectivity`: online checks and host probes.
+
+## Addresses
+
+`Address` represents an IPv4 or IPv6 address with a port. It parses textual IPv4 and IPv6 forms and formats back to strings. `httpx.Client.resolve` returns `ResolvedAddresses` populated with `Address` values.
+
+```zig
+const addr = try httpx.net.address.Address.parseIp("127.0.0.1");
+const cidr = try httpx.net.address.Cidr.parse("10.0.0.0/8");
+const inside = cidr.containsIp("10.1.2.3"); // true
+```
+
+## Host resolution
+
+`httpx.net.resolve` uses the operating system resolver automatically (`httpx.net.resolve.Resolver.init(allocator, io, .{})`), so ordinary HTTP requests never require configuring a nameserver.
+
+```zig
+var resolver = httpx.net.resolve.Resolver.init(allocator, io, .{});
+const addrs = try resolver.lookup("example.com", .{ .port = 443 });
+defer allocator.free(addrs);
+```
+
+The resolver applies IPv4/IPv6 family preferences (`.family = .any | .ipv4 | .ipv6`), returns typed errors such as `HostNotFound` or `DnsFailed`, and integrates with the system resolver in an `io`-driven way.
+
+## DNS message parsing
+
+`httpx.net.dns` includes DNS wire-format parsing for queries and responses, name compression, multi-nameserver fallback, and typed resource records (`A`, `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `SRV`, and `PTR`):
+
+- `httpx.net.dns.Client.init(allocator, io, .{})` — reusable wire-format DNS client with `.nameserver`, `.nameservers` (automatic ordered fallback on timeout, `SERVFAIL`, or `REFUSED`), `.timeoutMs`, and `.useTcp` options.
+- `resolveA` / `resolveAAAA` — one-shot IPv4 and IPv6 queries (defaults to `1.1.1.1:53` with `8.8.8.8:53` fallback when `.nameserver`/`.nameservers` are omitted).
+- `resolveCNAME`, `resolveNS`, `resolvePTR`, and `resolveTXT` — typed helpers returning `[][]u8` (release with `httpx.net.dns.freeStringList`), plus `arpaPtrName` to format IPv4 (`in-addr.arpa`) and IPv6 (`ip6.arpa`) reverse-lookup labels.
+- `resolveMX` — returns `[]MxRecord` (`preference`, `exchange`) sorted by ascending preference (release with `httpx.net.dns.freeMxList`).
+- `resolveSRV` — returns `[]SrvRecord` (`priority`, `weight`, `port`, `target`) sorted by ascending priority and descending weight (release with `httpx.net.dns.freeSrvList`).
+- `queryDot(allocator, io, name, qtype, .{})` — DNS over TLS (RFC 7858) over `httpx`'s native TLS 1.2/1.3 engine (defaults to `1.1.1.1:853` with SNI `"cloudflare-dns.com"`).
+- `client.queryDoh(name, qtype, .{})` — DNS over HTTPS (RFC 8484) supporting POST and GET (`?dns=<base64url>`) `application/dns-message` over `httpx.Client`.
+- `httpx.net.resolve.interleaveHappyEyeballs` / `interleaveHappyEyeballsInPlace` — RFC 8305 Section 4 dual-stack IPv4/IPv6 address-family interleaving used automatically by the HTTP client.
+- Response and resource-record types with owned data and `deinit` methods.
+
+```mermaid
+flowchart TD
+    A[Caller Lookup] --> B{Transport Mode}
+    B -->|OS / Client| C[Single-Flight DNS Cache]
+    C -->|Hit| G[Happy Eyeballs Interleave]
+    C -->|Miss| D[OS Resolver]
+    D --> G
+    B -->|Wire UDP/TCP| E[Nameserver List + TC Fallback]
+    B -->|DoT RFC 7858| F[Native TLS 1.2/1.3 Port 853]
+    B -->|DoH RFC 8484| H[httpx.Client POST/GET dns-message]
+    E --> I[Verified Response Parser]
+    F --> I
+    H --> I
+```
+
+`resolveA` and `resolveAAAA` accept address records only for the queried owner name or names reachable through its CNAME chain. A/AAAA records for unrelated names in the answer section are ignored. On Windows, the UDP query uses a bounded raw Winsock exchange so `.timeoutMs` is enforced; `httpx.udp.Socket.receiveTimeout` returns `error.TimeoutUnsupported` on Windows because `std.Io` uses AFD handles there.
+
+These low-level calls are useful for diagnostics, service discovery, and custom resolvers.
+
+## DNS cache
+
+`httpx.net.dnsCache.Cache` is a bounded TTL cache with single-flight lookups. The client config exposes it:
+
+```zig
+var client = httpx.Client.init(allocator, io, .{
+    .dnsCache = .{
+        .enable = true,
+        .ttlMs = 60_000,
+        .negativeTtlMs = 5_000,
+        .maxEntries = 1024,
+    },
+});
+defer client.deinit();
+```
+
+- Positive entries live for `ttlMs`.
+- Negative entries (host not found / failure) live for `negativeTtlMs`.
+- At most `maxEntries` entries are retained; expired entries are evicted.
+- Concurrent lookups of the same name share one in-flight lookup.
+- `client.resolve(host, .{ .useCache = true })` consults the cache.
+
+## Connectivity checks
+
+`client.isOnline()`, `client.checkConnectivity(opts)`, and `client.checkHosts(hosts, opts)` perform reachability checks. `ConnectivityResult` reports online status and per-host outcomes. See [Client connectivity helpers](/httpx.zig/docs/client/connectivity-and-parsing/).
+
+## Examples
+
+### Resolve addresses with `Client.resolve` and `Client.resolveUrl`
+
+Perform dual-stack resolution, IPv4-only resolution, and URL resolution through `httpx.Client`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var addresses = client.resolve("httpbun.com", .{ .port = 443 }) catch |err| {
+        std.debug.print("DNS lookup failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    defer addresses.deinit();
+
+    for (addresses.items) |addr| {
+        std.debug.print("Address: {f}:{d} (family: {s})\n", .{ addr, addr.port, @tagName(addr.family) });
+    }
+
+    var v4Addresses = client.resolve("httpbun.com", .{ .port = 443, .family = .ipv4 }) catch |err| {
+        std.debug.print("IPv4 lookup failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    defer v4Addresses.deinit();
+
+    for (v4Addresses.items) |addr| {
+        std.debug.print("IPv4: {f}:{d}\n", .{ addr, addr.port });
+    }
+
+    var urlAddresses = client.resolveUrl("https://httpbun.com/get", .{}) catch |err| {
+        std.debug.print("URL resolution failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    defer urlAddresses.deinit();
+
+    for (urlAddresses.items) |addr| {
+        std.debug.print("Target address: {f}:{d}\n", .{ addr, addr.port });
+    }
+}
+```
+
+### Expected output
+
+```text
+Address: 18.209.167.25:443 (family: ip4)
+IPv4: 18.209.167.25:443
+Target address: 18.209.167.25:443
+```
+
+### Reuse cached DNS lookups across requests
+
+Enable `.dnsCache` with a TTL in milliseconds on `httpx.Client` so subsequent requests reuse resolved addresses:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn getHandler(_: *httpx.router.Context) anyerror!httpx.router.Response {
+    return .{ .status = 200, .body = "ok-get" };
+}
+
+fn headersHandler(_: *httpx.router.Context) anyerror!httpx.router.Response {
+    return .{ .status = 200, .body = "ok-headers" };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+    });
+    defer server.deinit();
+    try server.router.add(.GET, "/get", getHandler, .{});
+    try server.router.add(.GET, "/headers", headersHandler, .{});
+    const port = server.localPort();
+    const thread = try server.start();
+    defer {
+        server.requestShutdown();
+        thread.join();
+    }
+
+    var client = httpx.Client.init(allocator, io, .{
+        .dnsCache = .{
+            .enable = true,
+            .ttlMs = 60_000,
+        },
+    });
+    defer client.deinit();
+
+    var urlBuf: [64]u8 = undefined;
+    const url1 = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/get", .{port});
+    var r1 = try client.get(url1, .{});
+    defer r1.deinit();
+    std.debug.print("R1 Status: {d}\n", .{r1.status});
+
+    const url2 = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/headers", .{port});
+    var r2 = try client.get(url2, .{});
+    defer r2.deinit();
+    std.debug.print("R2 Status: {d}\n", .{r2.status});
+}
+```
+
+### Expected output
+
+```text
+R1 Status: 200
+R2 Status: 200
+```
+
+### Direct resolver lookup without a client
+
+Use `httpx.net.resolve.Resolver` directly when resolving hostnames without initializing an `httpx.Client`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var resolver = httpx.net.resolve.Resolver.init(allocator, io, .{});
+    const addrs = try resolver.lookup("localhost", .{ .port = 8080 });
+    defer allocator.free(addrs);
+
+    for (addrs) |addr| {
+        std.debug.print("Resolved localhost -> {f}:{d} ({s})\n", .{ addr, addr.port, @tagName(addr.family) });
+    }
+}
+```
+
+### Expected output
+
+```text
+Resolved localhost -> 127.0.0.1:8080 (ip4)
+```
+
+## Next steps
+
+- [Client connection pooling and DNS](/httpx.zig/docs/client/connection-pooling-and-dns/)
+- [Proxies and SOCKS](/httpx.zig/docs/networking/proxies-and-socks/)
+- [Sockets](/httpx.zig/docs/networking/sockets/)
+
+## Source
+
+- [Networking & DNS (`src/net/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/net/)
+- [TCP/UDP sockets (`src/sockets/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/sockets/)

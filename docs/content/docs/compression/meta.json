@@ -1,0 +1,7 @@
+{
+  "title": "Compression",
+  "description": "Gzip, Deflate, Brotli, and Zstd codecs plus Accept-Encoding negotiation.",
+  "pages": [
+    "index"
+  ]
+}

@@ -8,6 +8,7 @@
 
 const std = @import("std");
 
+/// Variable-length integer codec errors.
 pub const Error = error{
     BufferTooSmall,
     Truncated,

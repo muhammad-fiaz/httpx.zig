@@ -1,0 +1,75 @@
+---
+title: Connectivity and Parsing Helpers
+description: Check network reachability, resolve hosts, and fetch-and-parse HTML, XML, feeds, robots.txt, and sitemaps directly from client.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Connectivity and Parsing Helpers"
+  - "client"
+  - "std.Io"
+  - "ConnectivityResult"
+  - "ConnectivityOptions"
+  - "ResolvedAddresses"
+  - "Document"
+---
+
+## Connectivity
+
+The client exposes connectivity checks that reuse its `std.Io`:
+
+```zig
+if (client.isOnline()) {
+    std.debug.print("network available\n", .{});
+}
+```
+
+`client.checkConnectivity(opts)` and `client.checkHosts(hosts, opts)` return a `ConnectivityResult` with `isOnline()` and per-host details. `ConnectivityOptions` controls timeouts and probe targets. These checks are non-fatal diagnostics; they do not change client state.
+
+## DNS helpers
+
+`client.resolve(host, opts)` and `client.resolveUrl(url, opts)` return owned `ResolvedAddresses`. See [Connection pooling and DNS](/httpx.zig/docs/client/connection-pooling-and-dns/).
+
+## Connectivity options and result
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="ConnectivityOptions" />
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="ConnectivityResultFields" />
+
+## Fetch and parse
+
+The client exposes typed parser namespaces that download and parse in one call (accepting standard `RequestOptions`):
+
+- `client.document.fetch(url, opts)` auto-detects HTML or XML from `Content-Type` and returns `Document`.
+- `client.html.fetch(url, opts)` parses HTML into `Document`.
+- `client.xml.fetch(url, opts)` parses XML into `Document`.
+- `client.feed.fetch(url, opts)` parses RSS, Atom, or JSON Feed into `Feed`.
+- `client.robots.fetch(url, opts)` parses `robots.txt` into `RobotsFile`.
+- `client.sitemap.fetch(url, opts)` parses XML sitemaps into `Sitemap`.
+
+```zig
+var doc = try client.html.fetch("https://example.com/", .{ .timeoutMs = 10_000 });
+defer doc.deinit();
+
+const title = try doc.title();
+std.debug.print("title: {s}\n", .{title});
+const links = try doc.links();
+for (links) |link| {
+    std.debug.print("link: {s}\n", .{link.href});
+}
+```
+
+The parsing options are the standard request options (timeout, headers, TLS, proxy, retries). The returned document or feed owns an arena; call its `deinit()` when finished.
+
+For standalone parsing of bytes you already have, use `httpx.parsing.init(allocator, .{})` and call `parseHtml`, `parseXml`, `parseFeed`, `parseRobots`, or `parseSitemap`. See [Parsing](/httpx.zig/docs/parsing/) for dedicated guides on each format.
+
+## Next steps
+
+- [HTML Parsing](/httpx.zig/docs/parsing/html/)
+- [DOM and CSS Selectors](/httpx.zig/docs/parsing/dom-and-selectors/)
+- [Feeds (RSS, Atom, JSON)](/httpx.zig/docs/parsing/feeds/)
+- [Examples: networking and parsing](/httpx.zig/docs/examples/networking-and-parsing/)
+
+## Source
+
+- [HTTP client (`src/client/http/core.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/core.zig)
+- [Request builder (`src/client/http/request.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/request.zig)

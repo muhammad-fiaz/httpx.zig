@@ -1,0 +1,98 @@
+---
+title: Allocators and I/O
+description: How httpx.zig uses std.mem.Allocator and std.Io, which objects own allocations, and how to choose lifetimes.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Allocators and I/O"
+  - "fundamentals"
+  - "std.mem.Allocator"
+  - "std.Io"
+  - "init"
+  - "deinit"
+  - "download"
+---
+
+Every long-lived type in `httpx.zig` takes an explicit `std.mem.Allocator` and a `std.Io` value. The library does not create hidden allocators or a hidden event loop.
+
+## The pattern
+
+```zig
+const allocator = gpa.allocator();
+const io = std.Io.Threaded.global_single_threaded.io();
+
+var client = httpx.Client.init(allocator, io, .{});
+defer client.deinit();
+```
+
+## Allocator rules
+
+- **Initialization**: Pass `std.mem.Allocator` to `init()`. The object stores it and uses it for all internal allocations.
+- **Lifetime**: The allocator must remain valid until after `deinit()`.
+- **Ownership transfer**: Values returned by `download`, `resolve`, and `Response` are caller-owned. Release them explicitly (`res.deinit()`, `addrs.deinit()`).
+- **Borrowed slices**: Input option slices (URLs, header arrays, PEM text, JSON strings) are borrowed for the call (or until `send()` for `RequestBuilder`).
+- **Request contexts**: `ctx.allocator` in a server handler is a per-request arena reset automatically after the response is written. Use `ctx.baseAllocator orelse ctx.allocator` for state that outlives a single request.
+
+## I/O rules
+
+- `std.Io` is passed to constructors and stored for sockets, timers, file I/O, and random bytes.
+- Do not share a single-threaded `std.Io` handle across threads performing blocking I/O concurrently; match the `std.Io` implementation to your concurrency model.
+
+## Selecting an allocator
+
+<Tabs items={['DebugAllocator (Dev)', 'smp_allocator (Prod)', 'ArenaAllocator (Batch)']}>
+  <Tab value="DebugAllocator (Dev)">
+    Use `std.heap.DebugAllocator(.{})` during development and local runs to detect memory leaks and double frees:
+
+    ```zig
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    ```
+  </Tab>
+  <Tab value="smp_allocator (Prod)">
+    Use `std.heap.smp_allocator` for multi-threaded production servers and concurrent worker pools in Zig 0.17:
+
+    ```zig
+    const allocator = std.heap.smp_allocator;
+    ```
+  </Tab>
+  <Tab value="ArenaAllocator (Batch)">
+    Use `std.heap.ArenaAllocator` for short-lived single-threaded request batches with one reset point, or `std.testing.allocator` inside `test` blocks to fail on leaks.
+  </Tab>
+</Tabs>
+
+## Cleanup order
+
+Deinitialize in reverse order of creation:
+
+```zig
+var server = try httpx.Server.init(allocator, io, .{ .port = 0 });
+defer server.deinit();
+
+var client = httpx.Client.init(allocator, io, .{});
+defer client.deinit();
+
+var res = try client.get(url, .{});
+defer res.deinit();
+```
+
+Nested values:
+
+1. Response values and streams: call `deinit()` first.
+2. Client or server: call `deinit()` after all requests and responses are released.
+3. Allocator: call `deinit()` last.
+
+## Errors from invalid configuration
+
+- `Server.init` returns `error.InvalidConfig` when config fields fail validation.
+- `Client.init` has no error union. It records validation failure and returns `error.InvalidConfig` from later requests.
+- `httpx.templates.Engine.init` returns errors such as `error.InvalidConfig`.
+- Client request methods return `httpx.client.http.Error`, which includes `OutOfMemory`, `InvalidConfig`, `InvalidRequestOptions`, and protocol errors.
+
+See [Errors and ownership](/httpx.zig/docs/fundamentals/errors-and-ownership/) for the full error strategy.
+
+## Source
+
+- [Root public facade (`src/httpx.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/httpx.zig)
+- [Error sets (`src/common/errors.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/common/errors.zig)

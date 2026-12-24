@@ -1,11 +1,8 @@
-//! Authoritative shared parsing primitives for httpx.zig.
+//! Shared parsing primitives for HTTP framing, headers, and URIs.
 //!
-//! Provides zero-copy bounded byte cursors, text scanners, fast numeric parsers,
-//! case-insensitive ASCII routines, RFC-compliant URI/header token validators,
-//! percent-decoding, authority/host parsing, parameter iterators, and HTTP date parsing.
-//!
-//! Designed for zero unnecessary allocations, bounded memory safety, and branch-minimized
-//! hot paths targeting Zig 0.17.0.
+//! Provides zero-copy byte cursors, text scanners, strict numeric parsers,
+//! case-insensitive ASCII helpers, URI/header validators, percent-coding,
+//! authority parsing, parameter iterators, and HTTP-date conversion.
 
 const std = @import("std");
 const z = @import("zigantic");
@@ -41,20 +38,18 @@ pub const UNRESERVED_CHARS: [256]bool = blk: {
     break :blk table;
 };
 
-/// Lookup table for hexadecimal nibble values.
-/// Returns 0..15 for valid hex, or 0xFF for invalid.
-pub const HEX_VALUES: [256]u8 = blk: {
-    var table: [256]u8 = @splat(0xFF);
-    for (0..256) |i| {
-        const c: u8 = @intCast(i);
-        table[i] = std.fmt.charToDigit(c, 16) catch continue;
-    }
-    break :blk table;
-};
-
 /// True if `c` is a valid RFC 7230/9110 token character.
 pub inline fn isTokenChar(c: u8) bool {
     return TOKEN_CHARS[c];
+}
+
+/// True when `s` is a non-empty RFC 9110 token.
+pub inline fn isToken(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| {
+        if (!isTokenChar(c)) return false;
+    }
+    return true;
 }
 
 /// True if `c` may appear in an HTTP field value (RFC 9110 Section 5.5):
@@ -124,17 +119,16 @@ pub inline fn isEol(c: u8) bool {
 
 /// Converts a hex character to its 4-bit nibble value (0..15), or null if invalid.
 pub inline fn hexNibble(c: u8) ?u4 {
-    const val = HEX_VALUES[c];
-    if (val <= 15) return @intCast(val);
-    return null;
+    const val = std.fmt.charToDigit(c, 16) catch return null;
+    return @intCast(val);
 }
 
-/// Fast case-insensitive equality check.
+/// Case-insensitive ASCII equality check.
 pub fn eqlIgnoreCase(a: []const u8, b: []const u8) bool {
     return std.ascii.eqlIgnoreCase(a, b);
 }
 
-/// Fast case-insensitive prefix check.
+/// Case-insensitive ASCII prefix check.
 pub fn startsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
     return std.ascii.startsWithIgnoreCase(haystack, prefix);
 }
@@ -146,25 +140,20 @@ pub inline fn trimOws(s: []const u8) []const u8 {
 
 // Numeric parsing primitives
 
-/// Parses an unsigned integer from ASCII decimal digits without intermediate allocations
-/// or error-handling overhead in the fast path.
+/// Parses an unsigned decimal integer strictly from ASCII digits.
 ///
 /// Deliberately stricter than `std.fmt.parseInt`: HTTP field values must be
-/// plain digits, while `parseInt` accepts a leading `+`/`-` and ignores `_`
-/// separators, both of which are invalid in a `Content-Length` or chunk size.
+/// plain digits, while `parseInt` accepts a leading `+`/`-` and `_`
+/// separators, both invalid in a `Content-Length` or chunk size.
 pub fn parseUint(comptime T: type, s: []const u8) ?T {
     if (s.len == 0) return null;
-    var result: T = 0;
     for (s) |c| {
         if (!std.ascii.isDigit(c)) return null;
-        const digit: T = @intCast(c - '0');
-        result = std.math.mul(T, result, 10) catch return null;
-        result = std.math.add(T, result, digit) catch return null;
     }
-    return result;
+    return std.fmt.parseInt(T, s, 10) catch null;
 }
 
-/// Fast branchless parsing of an exact 3-digit ASCII HTTP status code (e.g. "200").
+/// Parses an exact 3-digit ASCII HTTP status code (100-999), or returns null.
 pub inline fn parse3DigitStatus(s: []const u8) ?u16 {
     if (s.len != 3) return null;
     const d0 = s[0];
@@ -187,20 +176,17 @@ pub fn parsePort(s: []const u8) ?u16 {
 /// accepts `_` separators, which are not valid inside a protocol field.
 pub fn parseHexUint(comptime T: type, s: []const u8) ?T {
     if (s.len == 0) return null;
-    var result: T = 0;
     for (s) |c| {
-        const nibble = hexNibble(c) orelse return null;
-        result = std.math.mul(T, result, 16) catch return null;
-        result = std.math.add(T, result, @as(T, nibble)) catch return null;
+        if (!std.ascii.isHex(c)) return null;
     }
-    return result;
+    return std.fmt.parseInt(T, s, 16) catch null;
 }
 
 // Fast method parsing
 
-const Method = @import("method.zig").Method;
+const Method = @import("http/method.zig").Method;
 
-/// Fast, branch-minimized HTTP method lookup from wire/slice string.
+/// Parses an HTTP method from a slice; alias for `Method.fromString`.
 pub const parseMethod = Method.fromString;
 
 // Authority, host, and port parser
@@ -213,6 +199,7 @@ const ParsedAuthoritySchema = z.objectOf(.{
     // True when the host was wrapped in IPv6 brackets `[...]`.
     .isIpv6 = z.withDefault(z.boolean(.{}), false),
 }, .{});
+/// Parsed authority components: host, optional port, and IPv6 bracket flag.
 pub const ParsedAuthority = ParsedAuthoritySchema.Value;
 
 /// Parses an authority string ("host", "host:port", "[::1]", "[::1]:port").
@@ -252,27 +239,35 @@ pub fn parseAuthority(input: []const u8) ?ParsedAuthority {
 
 // Zero-copy bounded byte cursor
 
+/// Bounds-checked, zero-copy cursor over a byte slice.
 pub const ByteCursor = struct {
+    /// Backing byte slice.
     data: []const u8,
+    /// Current read offset.
     pos: usize = 0,
 
+    /// Creates a cursor positioned at the start of `data`.
     pub fn init(data: []const u8) ByteCursor {
         return .{ .data = data, .pos = 0 };
     }
 
+    /// Returns the number of unread bytes left in the slice.
     pub inline fn remaining(self: *const ByteCursor) usize {
         return self.data.len - self.pos;
     }
 
+    /// True when the cursor has consumed every byte in the slice.
     pub inline fn isEof(self: *const ByteCursor) bool {
         return self.pos >= self.data.len;
     }
 
+    /// Returns the next byte without advancing, or `null` at end of input.
     pub inline fn peekByte(self: *const ByteCursor) ?u8 {
         if (self.pos >= self.data.len) return null;
         return self.data[self.pos];
     }
 
+    /// Consumes and returns the next byte, or `null` at end of input.
     pub inline fn readByte(self: *ByteCursor) ?u8 {
         if (self.pos >= self.data.len) return null;
         const b = self.data[self.pos];
@@ -280,36 +275,43 @@ pub const ByteCursor = struct {
         return b;
     }
 
+    /// Reads and returns the next `n` bytes, or null when fewer remain.
     pub fn readBytes(self: *ByteCursor, n: usize) ?[]const u8 {
-        if (self.pos + n > self.data.len) return null;
+        // Subtract before comparing: `self.pos + n` can wrap for a huge n.
+        if (n > self.data.len - self.pos) return null;
         const slice = self.data[self.pos .. self.pos + n];
         self.pos += n;
         return slice;
     }
 
+    /// Reads an integer of type `T` in `endian` order and advances past it, or returns null at EOF.
     pub fn readInt(self: *ByteCursor, comptime T: type, endian: std.builtin.Endian) ?T {
         const size = @sizeOf(T);
         const bytes = self.readBytes(size) orelse return null;
         return std.mem.readInt(T, bytes[0..size], endian);
     }
 
+    /// Reads a big-endian 24-bit unsigned integer and advances three bytes.
     pub fn readU24Big(self: *ByteCursor) ?u24 {
         const bytes = self.readBytes(3) orelse return null;
         return (@as(u24, bytes[0]) << 16) | (@as(u24, bytes[1]) << 8) | bytes[2];
     }
 
+    /// Advances by `n` bytes and returns false without moving when fewer remain.
     pub fn skip(self: *ByteCursor, n: usize) bool {
-        if (self.pos + n > self.data.len) return false;
+        if (n > self.data.len - self.pos) return false;
         self.pos += n;
         return true;
     }
 
+    /// Moves the cursor to absolute offset `pos`, returning false when out of range.
     pub fn seek(self: *ByteCursor, pos: usize) bool {
         if (pos > self.data.len) return false;
         self.pos = pos;
         return true;
     }
 
+    /// Returns the bytes from `start` to the current position, or an empty slice when `start` is past it.
     pub fn sliceFrom(self: *const ByteCursor, start: usize) []const u8 {
         const end = @min(self.pos, self.data.len);
         if (start >= end) return "";
@@ -322,13 +324,17 @@ pub const ByteCursor = struct {
 /// Iterates over comma-separated values in HTTP headers (RFC 9110 Section 5.6.1).
 /// Strips leading and trailing OWS and skips empty entries.
 pub const TokenListIterator = struct {
+    /// Backing header value.
     data: []const u8,
+    /// Current scan offset.
     pos: usize = 0,
 
+    /// Creates an iterator over the comma-separated tokens in `data`.
     pub fn init(data: []const u8) TokenListIterator {
         return .{ .data = data, .pos = 0 };
     }
 
+    /// Returns the next trimmed non-empty token, or null at the end.
     pub fn next(self: *TokenListIterator) ?[]const u8 {
         while (self.pos < self.data.len) {
             const start = self.pos;
@@ -357,20 +363,26 @@ pub fn hasToken(headerVal: []const u8, wanted: []const u8) bool {
 
 /// A parsed parameter key/value pair.
 pub const Param = struct {
+    /// Parameter key.
     key: []const u8,
+    /// Parameter value with surrounding quotes removed.
     value: []const u8,
 };
 
 /// Iterates over semicolon-separated parameters (e.g. `Cookie`, `Set-Cookie`,
 /// `Content-Type`, `Content-Disposition`). Unquotes quoted values automatically.
 pub const ParamIterator = struct {
+    /// Backing parameter list.
     data: []const u8,
+    /// Current scan offset.
     pos: usize = 0,
 
+    /// Creates an iterator over the semicolon-separated parameters in `data`.
     pub fn init(data: []const u8) ParamIterator {
         return .{ .data = data, .pos = 0 };
     }
 
+    /// Returns the next key/value parameter, or null at the end.
     pub fn next(self: *ParamIterator) ?Param {
         while (self.pos < self.data.len) {
             const start = self.pos;
@@ -409,13 +421,17 @@ pub const ParamIterator = struct {
 
 /// Iterates over `&`-separated query string key/value pairs.
 pub const QueryIterator = struct {
+    /// Backing query string.
     data: []const u8,
+    /// Current scan offset.
     pos: usize = 0,
 
+    /// Creates an iterator over the ampersand-separated pairs in `data`.
     pub fn init(data: []const u8) QueryIterator {
         return .{ .data = data, .pos = 0 };
     }
 
+    /// Returns the next raw query key/value pair, or null at the end.
     pub fn next(self: *QueryIterator) ?Param {
         while (self.pos < self.data.len) {
             const start = self.pos;
@@ -451,18 +467,21 @@ pub fn lookupQuery(query: []const u8, name: []const u8) ?[]const u8 {
 
 // Percent-encoding and percent-decoding
 
+/// Errors reported by percent decoding.
 pub const DecodeError = error{
+    /// The destination buffer is too small for the decoded output.
     BufferTooSmall,
+    /// A percent escape is malformed.
     InvalidEncoding,
 };
 
-/// Percent-decodes `input` into `buf`. Decoded length is always <= `input.len`.
-/// Returns the decoded slice within `buf`.
+/// Percent-decodes `input` into `buf` and returns the decoded slice.
+/// The decoded length is always at most `input.len`.
 ///
-/// Semantics differ from `std.Uri.percentDecodeInPlace`, which decodes in
-/// place and rejects malformed escapes. This variant decodes into a separate
-/// buffer and copies invalid sequences verbatim, which is the lenient
-/// behaviour browsers and proxies apply to request targets.
+/// Decodes into a separate buffer and copies malformed escape sequences
+/// verbatim, matching the lenient behaviour browsers and proxies apply to
+/// request targets. Unlike this function, `std.Uri.percentDecodeInPlace`
+/// decodes in place and cannot report an undersized buffer.
 pub fn percentDecode(buf: []u8, input: []const u8) DecodeError![]const u8 {
     var out: usize = 0;
     var i: usize = 0;
@@ -498,49 +517,61 @@ pub fn percentDecode(buf: []u8, input: []const u8) DecodeError![]const u8 {
 }
 
 /// Percent-decodes `buf` in-place without heap allocation.
+/// Delegates directly to `std.Uri.percentDecodeInPlace`, which leaves
+/// malformed escape sequences verbatim.
 pub fn percentDecodeInPlace(buf: []u8) []u8 {
-    var out: usize = 0;
-    var i: usize = 0;
-    while (i < buf.len) {
-        const c = buf[i];
-        if (c == '%' and i + 2 < buf.len) {
-            const hi = hexNibble(buf[i + 1]);
-            const lo = hexNibble(buf[i + 2]);
-            if (hi != null and lo != null) {
-                buf[out] = (@as(u8, hi.?) << 4) | @as(u8, lo.?);
-                out += 1;
-                i += 3;
-                continue;
-            }
-        }
-        buf[out] = c;
-        out += 1;
-        i += 1;
-    }
-    return buf[0..out];
+    return std.Uri.percentDecodeInPlace(buf);
 }
 
-/// Percent-encodes `input` into `buf` (keeps RFC 3986 unreserved characters).
+/// Percent-encodes `input` into `buf`, keeping RFC 3986 unreserved characters.
+/// Returns `error.BufferTooSmall` when `buf` cannot hold the encoded output.
 pub fn percentEncode(buf: []u8, input: []const u8) error{BufferTooSmall}![]const u8 {
-    const hexd = "0123456789ABCDEF";
-    var out: usize = 0;
-    for (input) |c| {
-        if (isUnreservedChar(c)) {
-            if (out >= buf.len) return error.BufferTooSmall;
-            buf[out] = c;
-            out += 1;
-        } else {
-            if (out + 3 > buf.len) return error.BufferTooSmall;
-            buf[out] = '%';
-            buf[out + 1] = hexd[c >> 4];
-            buf[out + 2] = hexd[c & 0x0F];
-            out += 3;
-        }
-    }
-    return buf[0..out];
+    var w = std.Io.Writer.fixed(buf);
+    std.Uri.Component.percentEncode(&w, input, isUnreservedStd) catch return error.BufferTooSmall;
+    return w.buffered();
 }
 
-/// Calculates exact required encoded byte count for `input`.
+fn isUnreservedStd(c: u8) bool {
+    return isUnreservedChar(c);
+}
+
+/// Options for strict percent decoding.
+pub const StrictDecodeOptions = struct {
+    /// Decode `+` as space, as in application/x-www-form-urlencoded.
+    plus_as_space: bool = false,
+};
+
+/// Strict percent decoder shared by multipart RFC 8187 parameters and
+/// application/x-www-form-urlencoded form values. Rejects incomplete and
+/// non-hex escapes instead of copying them verbatim.
+pub fn percentDecodeStrict(
+    allocator: Allocator,
+    input: []const u8,
+    options: StrictDecodeOptions,
+) (Allocator.Error || error{InvalidPercentEncoding})![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < input.len) {
+        const c = input[i];
+        if (c == '+' and options.plus_as_space) {
+            try out.append(allocator, ' ');
+            i += 1;
+        } else if (c == '%') {
+            if (input.len - i < 3) return error.InvalidPercentEncoding;
+            const hi = hexNibble(input[i + 1]) orelse return error.InvalidPercentEncoding;
+            const lo = hexNibble(input[i + 2]) orelse return error.InvalidPercentEncoding;
+            try out.append(allocator, (@as(u8, hi) << 4) | @as(u8, lo));
+            i += 3;
+        } else {
+            try out.append(allocator, c);
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Returns the exact number of bytes `percentEncode` needs for `input`.
 pub fn encodedLength(input: []const u8) usize {
     var len: usize = 0;
     for (input) |c| {
@@ -549,7 +580,7 @@ pub fn encodedLength(input: []const u8) usize {
     return len;
 }
 
-/// Percent-encodes `input` into an allocated slice in a single pass without redundant copies.
+/// Percent-encodes `input` into an owned slice sized with `encodedLength`.
 pub fn percentEncodeAlloc(allocator: Allocator, input: []const u8) Allocator.Error![]u8 {
     const totalLen = encodedLength(input);
     const out = try allocator.alloc(u8, totalLen);
@@ -597,13 +628,13 @@ pub fn parseHttpDate(s: []const u8) ?i64 {
     const mm = parseUint(u8, tit.next() orelse return null) orelse return null;
     const ss = parseUint(u8, tit.next() orelse return null) orelse return null;
 
-    if (hh >= 24 or mm >= 60 or ss > 60 or day == 0 or day > daysInMonth(year, mon)) return null;
-
-    const days = daysFromCivil(year, mon, day);
+    if (hh >= 24 or mm >= 60 or ss > 60) return null;
+    const days = civilDateToDays(year, mon, day) orelse return null;
     return days * 86400 + @as(i64, hh) * 3600 + @as(i64, mm) * 60 + ss;
 }
 
 /// Formats epoch seconds as an IMF-fixdate string for `Last-Modified`.
+/// Negative times clamp to the epoch; returns an empty slice when `buf` is too small.
 pub fn formatHttpDate(buf: []u8, epochSecs: i64) []const u8 {
     const es = std.time.epoch.EpochSeconds{ .secs = @intCast(@max(0, epochSecs)) };
     const day = es.getEpochDay();
@@ -623,6 +654,16 @@ pub fn formatHttpDate(buf: []u8, epochSecs: i64) []const u8 {
         ds.getMinutesIntoHour(),
         ds.getSecondsIntoMinute(),
     }) catch buf[0..0];
+}
+
+/// Days since the Unix epoch for a valid proleptic-Gregorian civil date.
+/// Returns null for years outside 0..9999 or impossible month/day pairs.
+pub fn civilDateToDays(year: i32, month: u32, day: u32) ?i64 {
+    if (year < 0 or year > 9999) return null;
+    if (month < 1 or month > 12 or day < 1 or day > 31) return null;
+    const mon: u4 = @intCast(month);
+    if (day > daysInMonth(year, mon)) return null;
+    return daysFromCivil(year, mon, @intCast(day));
 }
 
 fn daysInMonth(year: i32, month: u4) u16 {
@@ -694,6 +735,22 @@ test "parseUint and parse3DigitStatus" {
     try std.testing.expectEqual(@as(?u16, 8080), parsePort("8080"));
     try std.testing.expectEqual(@as(?u16, null), parsePort("70000"));
     try std.testing.expectEqual(@as(?u64, 0x1A2B), parseHexUint(u64, "1A2B"));
+
+    // std.fmt.parseInt accepts signs and underscores; the HTTP wrappers must
+    // reject them before delegating, and std enforces overflow bounds.
+    try std.testing.expectEqual(@as(?u32, null), parseUint(u32, "+123"));
+    try std.testing.expectEqual(@as(?u32, null), parseUint(u32, "-1"));
+    try std.testing.expectEqual(@as(?u32, null), parseUint(u32, "1_000"));
+    try std.testing.expectEqual(@as(?u32, null), parseUint(u32, ""));
+    try std.testing.expectEqual(@as(?u32, null), parseUint(u32, "4294967296"));
+    try std.testing.expectEqual(@as(?u32, std.math.maxInt(u32)), parseUint(u32, "4294967295"));
+    try std.testing.expectEqual(@as(?u64, null), parseHexUint(u64, "0x1A"));
+    try std.testing.expectEqual(@as(?u64, null), parseHexUint(u64, "1_A"));
+    try std.testing.expectEqual(@as(?u64, null), parseHexUint(u64, ""));
+    try std.testing.expectEqual(@as(?u8, 0xff), parseHexUint(u8, "FF"));
+    try std.testing.expectEqual(@as(?u8, null), parseHexUint(u8, "100"));
+    try std.testing.expectEqual(@as(?u4, null), hexNibble('g'));
+    try std.testing.expectEqual(@as(?u4, 0x0f), hexNibble('f'));
 }
 
 test "parseMethod fast lookup" {
@@ -750,6 +807,17 @@ test "parseAuthority rejects empty hosts and unbracketed IPv6" {
     try std.testing.expect(parseAuthority("example.com:80x") == null);
     // A single colon with an empty port is not a valid port.
     try std.testing.expect(parseAuthority("example.com:") == null);
+}
+
+test "ByteCursor rejects oversized counts without wrapping" {
+    var cursor = ByteCursor.init("abc");
+    try std.testing.expect(cursor.readBytes(std.math.maxInt(usize)) == null);
+    try std.testing.expect(!cursor.skip(std.math.maxInt(usize)));
+    try std.testing.expectEqual(@as(usize, 0), cursor.pos);
+    // Ordinary reads still work after the rejected ones.
+    try std.testing.expectEqualStrings("ab", cursor.readBytes(2).?);
+    try std.testing.expect(cursor.skip(1));
+    try std.testing.expect(cursor.isEof());
 }
 
 test "ByteCursor reading" {
@@ -832,4 +900,38 @@ test "parseHttpDate validates leap years and four-digit years" {
     try std.testing.expect(parseHttpDate("Sat, 29 Feb 2000 00:00:00 GMT") != null);
     try std.testing.expect(parseHttpDate("Thu, 29 Feb 1900 00:00:00 GMT") == null);
     try std.testing.expect(parseHttpDate("Fri, 01 Jan 10000 00:00:00 GMT") == null);
+}
+
+test "percentEncode uses std.Uri and reports exact-buffer boundaries" {
+    var exact: [9]u8 = undefined;
+    try std.testing.expectEqualStrings("a%20b%2Fc", try percentEncode(&exact, "a b/c"));
+    try std.testing.expectEqual(@as(usize, 9), encodedLength("a b/c"));
+    try std.testing.expectError(error.BufferTooSmall, percentEncode(exact[0..8], "a b/c"));
+    const allocated = try percentEncodeAlloc(std.testing.allocator, "a b/c");
+    defer std.testing.allocator.free(allocated);
+    try std.testing.expectEqualStrings("a%20b%2Fc", allocated);
+}
+
+test "percentDecodeInPlace delegates to std.Uri and preserves invalid escapes" {
+    var buf = "%48e%6c%6C%6f%2".*;
+    const decoded = percentDecodeInPlace(&buf);
+    try std.testing.expectEqualStrings("Hello%2", decoded);
+}
+
+test "strict percent decoder handles plus mode and malformed input" {
+    const a = std.testing.allocator;
+    const plain = try percentDecodeStrict(a, "a%20b+c", .{});
+    defer a.free(plain);
+    try std.testing.expectEqualStrings("a b+c", plain);
+
+    const form = try percentDecodeStrict(a, "a%20b+c", .{ .plus_as_space = true });
+    defer a.free(form);
+    try std.testing.expectEqualStrings("a b c", form);
+
+    try std.testing.expectError(error.InvalidPercentEncoding, percentDecodeStrict(a, "%", .{}));
+    try std.testing.expectError(error.InvalidPercentEncoding, percentDecodeStrict(a, "%G0", .{}));
+    try std.testing.expectError(error.InvalidPercentEncoding, percentDecodeStrict(a, "%0", .{}));
+
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, percentDecodeStrict(failing.allocator(), "a%20b", .{}));
 }

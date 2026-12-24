@@ -1,0 +1,24 @@
+{
+  "title": "Client",
+  "description": "HTTP/1.0 to HTTP/3 client: requests, responses, headers, bodies, streaming, caching, pooling, DNS, TLS, proxies, downloads, WebSocket, GraphQL, FTP, and mock testing.",
+  "pages": [
+    "index",
+    "requests",
+    "responses",
+    "headers-cookies-query",
+    "bodies-and-json",
+    "multipart-and-streaming",
+    "configuration",
+    "retries-redirects-timeouts",
+    "connection-pooling-and-dns",
+    "caching",
+    "tls-and-certificates",
+    "proxies",
+    "downloads",
+    "websocket-client",
+    "graphql-client",
+    "ftp-client",
+    "connectivity-and-parsing",
+    "mock-testing"
+  ]
+}

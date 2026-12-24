@@ -1,0 +1,97 @@
+---
+title: Request Lifecycle
+description: The exact path a client request and a server request take through httpx.zig.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Request Lifecycle"
+  - "fundamentals"
+  - "validateRequestOptions"
+  - "error.Cancelled"
+  - "BodySource"
+  - "maxRedirects"
+  - "Response"
+---
+
+This page describes the order of operations in the client and server. Use it to reason about timeouts, middleware order, redirects, retries, and resource cleanup.
+
+## Client request lifecycle
+
+```mermaid
+sequenceDiagram
+    participant Caller
+    participant Client as httpx.Client
+    participant Pool as httpx.client.pool
+    participant Net as httpx.net (dnsCache / proxy)
+    participant Engine as Protocol Engine
+    Caller->>Client: get(url, opts)
+    Client->>Client: validateRequestOptions(opts)
+    Client->>Pool: acquire(origin, protocol)
+    alt pool miss
+        Pool->>Net: resolve & optional proxy tunnel
+        Net-->>Pool: socket / TLS session
+    end
+    Pool->>Engine: send via http1 / http2 / http3
+    Engine-->>Client: status, headers, body
+    Client-->>Caller: httpx.Response
+    Caller->>Client: res.deinit()
+```
+
+### Steps
+
+1. **Option validation.** `validateRequestOptions` rejects unknown field names at compile time. Nested `.tls`, `.earlyData`, and `.multipart` options are also checked.
+2. **Configuration resolution.** Per-request fields override client defaults. Protocol selection follows `.httpVersion` and the `.http10`, `.http11`, `.http2`, `.http3` flags.
+3. **Cancellation check.** If `.cancel` is set and already true, the request returns `error.Cancelled`.
+4. **Retry loop.** With `maxRetries > 0`, retryable transport errors and configured status codes are retried. Only GET, HEAD, OPTIONS, TRACE, PUT, and DELETE replay by default; POST, PATCH, and CONNECT require `.retryUnsafeMethods = true`. `Retry-After` is honored up to 60 seconds.
+5. **Connection acquisition.** The pool returns a reusable connection for the origin and protocol, or creates one. DNS uses the cache, then the resolver. TLS uses the native 1.3 client or the standard HTTPS transport depending on the path.
+6. **Request write.** Headers, cookies, query parameters, and body are serialized. Request bodies can be buffered or streamed with `BodySource`.
+7. **Response read.** The engine reads the status line or frame, headers, and body. Redirects are followed up to `maxRedirects` when enabled.
+8. **Return.** The caller owns the `Response` and must call `deinit()`.
+
+## Server request lifecycle
+
+```mermaid
+sequenceDiagram
+    participant Peer as Remote Peer
+    participant Server as httpx.Server
+    participant Router as httpx.Router
+    participant MW as Middleware
+    participant Handler as Route Handler
+    Peer->>Server: TCP / TLS ALPN / QUIC stream
+    Server->>Server: parse head & body into Context
+    Server->>Router: dispatch(ctx)
+    Router->>MW: run router & route middleware
+    MW->>Handler: invoke(ctx)
+    Handler-->>MW: router.Response or Result(T)
+    MW-->>Router: router.Response
+    Router-->>Server: router.Response
+    Server->>Server: compress, write response, record metrics & ServerEvent
+```
+
+### Steps
+
+1. **Accept and limits.** The server accepts the connection, applies connection limits, and reads the request with configured timeouts.
+2. **Protocol dispatch.** HTTP/1.0, HTTP/1.1, HTTP/2, HTTP/3, or TLS + ALPN path handles parsing.
+3. **Context creation.** A `*httpx.router.Context` is created with method, path, query, headers, body, params, and the per-request allocator.
+4. **Routing.** The router matches the method and path. If the path exists for another method, it returns `405` with an `Allow` header. If nothing matches, the not-found handler or `404` response runs.
+5. **Middleware.** Middleware runs in this order: router-level middleware, then route or group middleware, then the handler. A middleware calls `next(ctx)` to continue.
+6. **Handler.** Raw handlers return `!httpx.router.Response`. Typed handlers return `!httpx.router.Result(T)` and are registered through the REST layer.
+7. **Custom error handlers.** If the handler returns an error, the router calls its error handler (or the default `500` response).
+8. **Response serialization.** The server applies compression when negotiated, writes headers and body, records metrics, and invokes the logging callback.
+9. **Lifecycle.** Keep-alive reuse, WebSocket upgrade takeover, or connection close happens after the response.
+
+## Connection upgrades
+
+A handler can take over the connection with `ctx.takeOver(...)` or `httpx.websocket.accept(ctx, ...)`. After the handler returns, the HTTP worker hands the transport to the upgrade handler instead of writing an HTTP response.
+
+## Related pages
+
+- [Client guide](/httpx.zig/docs/client/)
+- [Server guide](/httpx.zig/docs/server/)
+- [Routing](/httpx.zig/docs/server/routing/)
+- [Middleware](/httpx.zig/docs/server/middleware/)
+
+## Source
+
+- [Root public facade (`src/httpx.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/httpx.zig)
+- [Error sets (`src/common/errors.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/common/errors.zig)

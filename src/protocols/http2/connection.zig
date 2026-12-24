@@ -23,9 +23,9 @@ const Allocator = std.mem.Allocator;
 const frameMod = @import("frame.zig");
 const hpackMod = @import("hpack.zig");
 const streamMod = @import("stream.zig");
-const http1Semantics = @import("../http1/semantics.zig");
-const parseMod = @import("../../common/parse.zig");
-const versionInfo = @import("../../common/version.zig");
+const http1Semantics = @import("../http1/common/semantics.zig");
+const parseMod = @import("../../common/root.zig").parse;
+const versionInfo = @import("../../common/root.zig").version;
 
 const FrameHeader = frameMod.FrameHeader;
 const FrameType = frameMod.FrameType;
@@ -33,6 +33,7 @@ const Flags = frameMod.Flags;
 const Stream = streamMod.Stream;
 const ErrorCode = streamMod.ErrorCode;
 
+/// HTTP/2 session and transport errors.
 pub const Error = frameMod.Error || hpackMod.Error || streamMod.Stream.RecvError || error{
     ProtocolViolation,
     FlowControlError,
@@ -62,12 +63,17 @@ pub const DEFAULT_MAX_RAPID_RESETS: usize = 1000;
 /// One direction of SETTINGS.
 pub const Settings = struct {
     headerTableSize: u32 = DEFAULT_HEADER_TABLE_SIZE,
+    /// Enables push. Defaults to `1`.
     enablePush: u32 = 1,
+    /// Maximum concurrent streams. Defaults to `DEFAULT_MAX_CONCURRENT`.
     maxConcurrentStreams: u32 = DEFAULT_MAX_CONCURRENT,
     initialWindowSize: u32 = DEFAULT_INITIAL_WINDOW,
+    /// Maximum frame size. Defaults to `framemod.default_max_frame_size`.
     maxFrameSize: u32 = frameMod.DEFAULT_MAX_FRAME_SIZE,
+    /// Maximum header list size. Defaults to `DEFAULT_MAX_HEADER_LIST`.
     maxHeaderListSize: u32 = DEFAULT_MAX_HEADER_LIST,
 
+    /// Returns the six HTTP/2 settings entries represented by this struct.
     pub fn entries(self: *const Settings) [6]frameMod.SettingEntry {
         return .{
             .{ .id = @backingInt(frameMod.SettingsId.headerTableSize), .value = self.headerTableSize },
@@ -82,29 +88,44 @@ pub const Settings = struct {
 
 // Callbacks
 
+/// HTTP/2 session event callbacks.
 pub const Callbacks = struct {
+    /// Opaque pointer passed through to callbacks.
     ctx: ?*anyopaque = null,
     /// Complete header list decoded for `sid`.
     onHeaders: ?*const fn (ctx: ?*anyopaque, sid: u31, fields: []hpackMod.HeaderField, endStream: bool) anyerror!void = null,
+    /// Informational (1xx) response header list decoded for `sid`.
+    /// Multiple 1xx blocks may precede the final response without closing the stream.
+    onInformational: ?*const fn (ctx: ?*anyopaque, sid: u31, status: u16, fields: []hpackMod.HeaderField) anyerror!void = null,
+    /// PUSH_PROMISE received on a client session when `localSettings.enablePush != 0`.
+    /// Returning an error cancels the promised stream with `CANCEL`.
+    onPushPromise: ?*const fn (ctx: ?*anyopaque, associatedSid: u31, promisedSid: u31, fields: []hpackMod.HeaderField) anyerror!void = null,
     /// DATA payload chunk (already de-padded).
     onData: ?*const fn (ctx: ?*anyopaque, sid: u31, data: []const u8) anyerror!void = null,
     /// Stream fully consumed our side (END_STREAM received).
     onStreamEnd: ?*const fn (ctx: ?*anyopaque, sid: u31) anyerror!void = null,
+    /// Callback invoked when a stream is reset.
     onReset: ?*const fn (ctx: ?*anyopaque, sid: u31, code: u32) void = null,
+    /// Callback invoked when a ping acknowledgement arrives.
     onPingAck: ?*const fn (ctx: ?*anyopaque, opaqueData: [8]u8) void = null,
+    /// Callback invoked when a GOAWAY frame arrives.
     onGoaway: ?*const fn (ctx: ?*anyopaque, lastSid: u31, code: u32, debug: []const u8) void = null,
 };
 
 // Session
 
+/// Endpoint role in an HTTP/2 connection.
 pub const Role = enum { client, server };
 
+/// HTTP/2 connection session state.
 pub const Session = struct {
     allocator: Allocator,
     role: Role,
+    /// Registered callbacks.
     cbs: Callbacks = .{},
 
     // Inbound reassembly.
+    /// Input buffer.
     inbuf: std.ArrayList(u8) = .empty,
     prefaceDone: bool = false,
     /// When set, ONLY CONTINUATION frames for this stream are legal next.
@@ -117,20 +138,26 @@ pub const Session = struct {
     hdec: hpackMod.Decoder,
     henc: hpackMod.Encoder,
 
+    /// Active streams keyed by stream ID.
     streams: std.AutoHashMap(u31, *Stream),
     /// Peer-initiated streams currently open (server role).
     activePeerStreams: usize = 0,
     /// Locally initiated streams currently open (client role).
     activeLocalStreams: usize = 0,
 
+    /// Locally advertised protocol settings.
     localSettings: Settings = .{},
+    /// Peer-advertised protocol settings.
     peerSettings: Settings = .{},
     settingsAcked: bool = false,
     /// The first frame of a connection must be SETTINGS (RFC 9113 3.4).
     receivedFirstSettings: bool = false,
     handshakeStarted: bool = false,
 
+    /// Next client- or server-initiated stream identifier. Defaults to `1`.
     nextStreamId: u32 = 1,
+    /// Next server-initiated push stream identifier (even, RFC 9113 Section 5.1.1).
+    nextPushStreamId: u32 = 2,
     largestPeerStream: u31 = 0,
     largestLocalStream: u31 = 0,
 
@@ -146,14 +173,19 @@ pub const Session = struct {
 
     /// END_STREAM flag carried by an in-progress HEADERS/CONTINUATION chain.
     continuationEndStream: bool = false,
+    /// When set, the active CONTINUATION chain belongs to a PUSH_PROMISE for this promised stream ID.
+    continuationPushPromisedSid: ?u31 = null,
+    /// Maximum header block. Defaults to `DEFAULT_MAX_HEADER_BLOCK_BYTES`.
     maxHeaderBlock: usize = DEFAULT_MAX_HEADER_BLOCK_BYTES,
     /// Last stream ID accepted by the peer's most recent GOAWAY.
     goawayLastStream: ?u31 = null,
     /// Rapid Reset mitigation (CVE-2023-44487).
     rapidResetBudget: usize = DEFAULT_MAX_RAPID_RESETS,
 
+    /// Queued outbound bytes.
     outbound: std.ArrayList(u8) = .empty,
 
+    /// Creates a new `Session` from `role` and `cbs`. Returns an error if initialization fails.
     pub fn init(allocator: Allocator, role: Role, cbs: Callbacks) !Session {
         var s = Session{
             .allocator = allocator,
@@ -173,6 +205,7 @@ pub const Session = struct {
         return s;
     }
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *Session) void {
         var it = self.streams.valueIterator();
         while (it.next()) |sp| {
@@ -417,14 +450,12 @@ pub const Session = struct {
             .priorityUpdate => {
                 // RFC 9218 PRIORITY_UPDATE frame: priority advisory information received
             },
-            .pushPromise => {
-                // Server receiving PUSH_PROMISE from client is always a
-                // connection error; client may receive it only if push is
-                // enabled. Reserved states not yet fully implemented so
-                // enabled push is tolerated and ignored.
+            .pushPromise => |pp| {
+                // RFC 9113 Section 6.6 & 8.4: server receiving PUSH_PROMISE or
+                // client with ENABLE_PUSH=0 receiving PUSH_PROMISE is a connection error.
                 if (self.role == .server) return self.connError(.protocolError);
                 if (self.localSettings.enablePush == 0) return self.connError(.protocolError);
-                return;
+                try self.handlePushPromiseStart(hdr.streamId, pp.promisedStreamId, pp.block, pp.endHeaders);
             },
             .unknown => {
                 // Unknown extension frames are length-delimited and ignored
@@ -459,8 +490,10 @@ pub const Session = struct {
                     if (delta != 0) {
                         var it = self.streams.valueIterator();
                         while (it.next()) |sp| {
+                            if (sp.*.state == .closed) continue;
                             sp.*.sendWindow += delta;
-                            if (sp.*.sendWindow > frameMod.MAX_WINDOW) {
+                            // RFC 9113 Section 6.9.2: flow-control window must stay within signed 32-bit range.
+                            if (sp.*.sendWindow > frameMod.MAX_WINDOW or sp.*.sendWindow < std.math.minInt(i32)) {
                                 return self.connError(.flowControlError);
                             }
                         }
@@ -580,9 +613,109 @@ pub const Session = struct {
         }
     }
 
+    fn handlePushPromiseStart(self: *Session, associatedSid: u31, promisedSid: u31, block: []const u8, endHeaders: bool) Error!void {
+        if (associatedSid == 0 or associatedSid % 2 == 0) return self.connError(.protocolError);
+        if (associatedSid > self.largestLocalStream) return self.connError(.protocolError);
+        if (promisedSid == 0 or promisedSid % 2 != 0) return self.connError(.protocolError);
+        if (promisedSid <= self.largestPeerStream) return self.connError(.protocolError);
+        if (block.len > self.maxHeaderBlock) return self.connError(.enhanceYourCalm);
+
+        const assoc = self.streamPtr(associatedSid);
+        if (assoc) |a| {
+            if (a.state == .halfClosedRemote) return self.connError(.streamClosed);
+            if (a.requestIsConnect and a.finalResponse and a.responseStatus >= 200 and a.responseStatus < 300) {
+                return self.connError(.protocolError);
+            }
+        }
+
+        self.largestPeerStream = @max(self.largestPeerStream, promisedSid);
+
+        var discard = false;
+        var refuse: ?ErrorCode = null;
+        if (assoc == null or assoc.?.state == .closed or self.goawaySent or self.activePeerStreams >= self.localSettings.maxConcurrentStreams) {
+            discard = true;
+            refuse = .cancel;
+        }
+
+        const promised = try self.createStream(promisedSid);
+        promised.state = .reservedRemote;
+        promised.discardHeaders = discard;
+        if (!discard) {
+            self.activePeerStreams += 1;
+            promised.countedSlot = true;
+        }
+
+        if (endHeaders) {
+            try self.decodeAndDeliverPushPromise(associatedSid, promised, block, !discard);
+            if (discard) {
+                if (refuse) |code| try self.resetStream(promisedSid, code);
+                self.removeStream(promisedSid) catch {};
+            }
+        } else {
+            promised.headerBlock = .empty;
+            promised.headerBlock.?.appendSlice(self.allocator, block) catch return Error.OutOfMemory;
+            self.continuationSid = associatedSid;
+            self.continuationStream = promised;
+            self.continuationEndStream = false;
+            self.continuationRefuse = refuse;
+            self.continuationPushPromisedSid = promisedSid;
+        }
+    }
+
+    fn decodeAndDeliverPushPromise(self: *Session, associatedSid: u31, promised: *Stream, finalFrag: []const u8, deliver: bool) Error!void {
+        var owned: ?[]u8 = null;
+        defer if (owned) |b| self.allocator.free(b);
+        var block: []const u8 = finalFrag;
+        if (promised.headerBlock != null) {
+            if (finalFrag.len > 0) {
+                promised.headerBlock.?.appendSlice(self.allocator, finalFrag) catch return Error.OutOfMemory;
+            }
+            owned = promised.headerBlock.?.toOwnedSlice(self.allocator) catch return Error.OutOfMemory;
+            promised.headerBlock = null;
+            block = owned.?;
+        }
+
+        const res = self.hdec.decode(block) catch |e| switch (e) {
+            error.HeaderTooLarge => return self.connError(.enhanceYourCalm),
+            error.OutOfMemory => return Error.OutOfMemory,
+            else => return self.connError(.compressionError),
+        };
+        defer {
+            for (res.fields) |f| {
+                self.allocator.free(f.name);
+                self.allocator.free(f.value);
+            }
+            self.allocator.free(res.fields);
+        }
+
+        if (res.tooLarge) {
+            if (deliver) try self.resetStream(promised.id, .enhanceYourCalm);
+            return;
+        }
+
+        if (!deliver) return;
+        if (!validateHeaderList(res.fields, .request)) {
+            try self.resetStream(promised.id, .protocolError);
+            return;
+        }
+        if (fieldValue(res.fields, ":method")) |method| {
+            promised.requestIsHead = std.mem.eql(u8, method, "HEAD");
+        }
+        if (self.cbs.onPushPromise) |cb| {
+            cb(self.cbs.ctx, associatedSid, promised.id, res.fields) catch {
+                try self.resetStream(promised.id, .cancel);
+                return;
+            };
+        } else {
+            // No handler registered to accept pushed streams: cancel politely.
+            try self.resetStream(promised.id, .cancel);
+        }
+    }
+
     fn handleContinuation(self: *Session, sid: u31, block: []const u8, endHeaders: bool) Error!void {
         const st = self.continuationStream orelse return self.connError(.protocolError);
-        if (st.id != sid) return self.connError(.protocolError);
+        const expectedSid = self.continuationSid orelse return self.connError(.protocolError);
+        if (expectedSid != sid) return self.connError(.protocolError);
         const accumulated = st.headerBlock.?.items.len;
         if (block.len > self.maxHeaderBlock -| accumulated) return self.connError(.enhanceYourCalm);
         st.headerBlock.?.appendSlice(self.allocator, block) catch return Error.OutOfMemory;
@@ -590,9 +723,21 @@ pub const Session = struct {
 
         const endStream = self.continuationEndStream;
         const refuse = self.continuationRefuse;
+        const pushPromisedSid = self.continuationPushPromisedSid;
         self.continuationSid = null;
         self.continuationStream = null;
         self.continuationRefuse = null;
+        self.continuationPushPromisedSid = null;
+
+        if (pushPromisedSid) |promisedSid| {
+            const discard = st.discardHeaders;
+            try self.decodeAndDeliverPushPromise(sid, st, "", !discard);
+            if (discard) {
+                if (refuse) |code| try self.resetStream(promisedSid, code);
+                self.removeStream(promisedSid) catch {};
+            }
+            return;
+        }
 
         const kind: HeaderKind = if (st.headersRecv > 0) .trailers else switch (self.role) {
             .server => .request,
@@ -676,6 +821,12 @@ pub const Session = struct {
                 if (endStream or cl != null) {
                     try self.resetStream(st.id, .protocolError);
                     return;
+                }
+                if (self.cbs.onInformational) |cb| {
+                    cb(self.cbs.ctx, st.id, status, res.fields) catch {
+                        try self.resetStream(st.id, .internalError);
+                        return;
+                    };
                 }
                 return;
             }
@@ -801,7 +952,6 @@ pub const Session = struct {
         var seenRegular = false;
         var seenHost = false;
         var methodIsConnect = false;
-        var methodIsOptions = false;
         var pathValue: ?[]const u8 = null;
         var authorityValue: ?[]const u8 = null;
         var hostValue: ?[]const u8 = null;
@@ -835,7 +985,6 @@ pub const Session = struct {
                     if (seenMethod or !isTokenValue(f.value)) return false;
                     seenMethod = true;
                     methodIsConnect = std.mem.eql(u8, f.value, "CONNECT");
-                    methodIsOptions = std.mem.eql(u8, f.value, "OPTIONS");
                 } else if (std.mem.eql(u8, f.name, ":path")) {
                     if (seenPath) return false;
                     seenPath = true;
@@ -885,7 +1034,7 @@ pub const Session = struct {
                     seenHost = true;
                     hostValue = f.value;
                 }
-                if (kind == .trailers and std.mem.eql(u8, f.name, "content-length")) return false;
+                if (kind == .trailers and !http1Semantics.trailerAllowed(f.name)) return false;
                 seenRegular = true;
             }
         }
@@ -906,19 +1055,24 @@ pub const Session = struct {
                     // pseudo-headers (RFC 8441 Section 4).
                     if (!methodIsConnect) return false;
                     if (!seenScheme or !seenPath or !seenAuthority) return false;
-                    const path = pathValue.?;
-                    if (path.len == 0 or path[0] != '/') return false;
+                    // Extended CONNECT still uses an origin-form :path even
+                    // though ordinary CONNECT has no request target.
+                    if (http1Semantics.classifyTarget("GET", pathValue.?) == null) return false;
                 } else if (methodIsConnect) {
                     // Plain CONNECT uses only :method and :authority.
                     if (!seenAuthority or seenScheme or seenPath) return false;
+                    const authority = authorityValue orelse return false;
+                    if (http1Semantics.classifyTarget("CONNECT", authority) == null) return false;
                 } else {
                     if (!seenScheme or !seenPath) return false;
-                    // Asterisk-form is the only path not starting with '/'
-                    // (RFC 9113 Section 8.3.1).
-                    const path = pathValue.?;
-                    if (path.len == 0) return false;
-                    if (path[0] != '/' and !std.mem.eql(u8, path, "*")) return false;
-                    if (std.mem.eql(u8, path, "*") and !methodIsOptions) return false;
+                    // A normal request needs an origin authority. Accept
+                    // `Host` as the compatibility fallback, but never route
+                    // an authority-less request to an implicit host.
+                    if (authorityValue == null and hostValue == null) return false;
+                    // Share HTTP/1 target checks so fragments and malformed
+                    // forms cannot be routed differently across versions.
+                    const method = fieldValue(fields, ":method") orelse return false;
+                    if (http1Semantics.classifyTarget(method, pathValue.?) == null) return false;
                 }
             },
             .response => {
@@ -943,11 +1097,7 @@ pub const Session = struct {
         var result: ?u64 = null;
         for (fields) |f| {
             if (!std.mem.eql(u8, f.name, "content-length")) continue;
-            if (f.value.len == 0) return error.InvalidContentLength;
-            for (f.value) |c| {
-                if (!std.ascii.isDigit(c)) return error.InvalidContentLength;
-            }
-            const n = std.fmt.parseInt(u64, f.value, 10) catch return error.InvalidContentLength;
+            const n = parseMod.parseUint(u64, f.value) orelse return error.InvalidContentLength;
             if (result) |previous| {
                 if (previous != n) return error.InvalidContentLength;
             }
@@ -1109,7 +1259,7 @@ pub const Session = struct {
         }
         if (self.streamPtr(sid)) |st| {
             const half: i64 = @divTrunc(@as(i64, self.localSettings.initialWindowSize), 2);
-            if (st.recvPending > 0 and st.recvPending >= half and st.state != .closed) {
+            if (st.recvPending > 0 and st.recvPending >= half and st.state != .closed and st.state != .halfClosedRemote) {
                 const inc: u31 = @intCast(st.recvPending);
                 try frameMod.writeWindowUpdate(&self.outbound, self.allocator, sid, inc);
                 st.recvPending = 0;
@@ -1210,6 +1360,68 @@ pub const Session = struct {
             try list.append(allocator, .{ .name = name, .value = f.value });
         }
         return list.toOwnedSlice(allocator);
+    }
+
+    /// Sends a PUSH_PROMISE frame on `associatedSid` for a server-initiated push stream.
+    /// Returns the even promised stream identifier in `.reservedLocal` state.
+    /// Requires `peerSettings.enablePush != 0` and `role == .server` (RFC 9113 Section 8.4).
+    pub fn sendPushPromise(self: *Session, associatedSid: u31, fields: []const hpackMod.HeaderField) !u31 {
+        if (self.role != .server) return Error.ProtocolViolation;
+        if (self.closed or self.goawaySent) return Error.ProtocolViolation;
+        if (self.peerSettings.enablePush == 0) return Error.ProtocolViolation;
+        if (associatedSid == 0 or associatedSid % 2 == 0) return Error.ProtocolViolation;
+        const assoc = self.streamPtr(associatedSid) orelse return Error.StreamClosed;
+        if (assoc.state != .open and assoc.state != .halfClosedRemote) return Error.StreamClosed;
+
+        const normalized = try normalizeOutgoing(self.allocator, fields, true);
+        defer {
+            for (normalized) |f| self.allocator.free(f.name);
+            self.allocator.free(normalized);
+        }
+        if (!validateHeaderList(normalized, .request)) return Error.ProtocolViolation;
+
+        var listSize: usize = 0;
+        for (normalized) |f| {
+            listSize += hpackMod.ENTRY_OVERHEAD + f.name.len + f.value.len;
+        }
+        if (listSize > self.peerSettings.maxHeaderListSize) return Error.HeaderListTooLarge;
+
+        if (self.nextPushStreamId > 0x7FFFFFFF) return Error.ProtocolViolation;
+        const promisedSid: u31 = @intCast(self.nextPushStreamId);
+        self.nextPushStreamId += 2;
+
+        var block = std.ArrayList(u8).empty;
+        defer block.deinit(self.allocator);
+        for (normalized) |f| {
+            try self.henc.encode(&block, f.name, f.value, if (isSensitive(f.name)) .never else .incremental, false);
+        }
+
+        const promised = try self.createStream(promisedSid);
+        errdefer self.removeStream(promisedSid) catch {};
+        promised.state = .reservedLocal;
+        if (fieldValue(normalized, ":method")) |method| {
+            promised.requestIsHead = std.mem.eql(u8, method, "HEAD");
+        }
+        if (promisedSid > self.largestLocalStream) self.largestLocalStream = promisedSid;
+
+        const max = @as(usize, self.peerSettings.maxFrameSize);
+        if (max < 5) return Error.FrameSizeExceeded;
+        if (4 + block.items.len <= max) {
+            try frameMod.writePushPromise(&self.outbound, self.allocator, associatedSid, promisedSid, block.items, true);
+        } else {
+            const firstTake = max - 4;
+            try frameMod.writePushPromise(&self.outbound, self.allocator, associatedSid, promisedSid, block.items[0..firstTake], false);
+            var off: usize = firstTake;
+            while (off < block.items.len) {
+                const take = @min(max, block.items.len - off);
+                const frag = block.items[off..][0..take];
+                off += take;
+                const last = off == block.items.len;
+                try frameMod.writeHeader(&self.outbound, self.allocator, frag.len, .continuation, if (last) Flags.END_HEADERS else 0, associatedSid);
+                try self.outbound.appendSlice(self.allocator, frag);
+            }
+        }
+        return promisedSid;
     }
 
     /// Encodes and sends HEADERS, splitting into CONTINUATIONs as needed.
@@ -1324,6 +1536,7 @@ pub const Session = struct {
         }
     }
 
+    /// Sends header Block.
     pub fn sendHeaderBlock(self: *Session, sid: u31, block: []const u8, endStream: bool) !void {
         const trailers = if (self.streamPtr(sid)) |st|
             if (self.role == .server) st.finalResponseSent else st.headersSent > 0
@@ -1463,12 +1676,14 @@ pub const Session = struct {
         return sent;
     }
 
+    /// Sends rst Stream.
     pub fn sendRstStream(self: *Session, sid: u31, code: ErrorCode) !void {
         if (self.streamPtr(sid)) |st| st.onSendRst();
         try frameMod.writeRstStream(&self.outbound, self.allocator, sid, @backingInt(code));
         self.reapClosedStream(sid);
     }
 
+    /// Sends window Update.
     pub fn sendWindowUpdate(self: *Session, sid: u31, inc: u31) !void {
         if (inc == 0) return Error.ProtocolViolation;
         if (inc > frameMod.MAX_WINDOW) return Error.FlowControlError;
@@ -1493,6 +1708,7 @@ pub const Session = struct {
         try frameMod.writeWindowUpdate(&self.outbound, self.allocator, sid, inc);
     }
 
+    /// Sends ping.
     pub fn sendPing(self: *Session, opaqueData: [8]u8) !void {
         try frameMod.writePing(&self.outbound, self.allocator, false, opaqueData);
     }
@@ -1520,6 +1736,7 @@ pub const Session = struct {
         self.goawayLastSidSent = lastSid;
     }
 
+    /// Sends connection Close.
     pub fn sendConnectionClose(self: *Session, code: ErrorCode, debug: []const u8) !void {
         const candidate: u31 = if (self.role == .server) self.largestPeerStream else 0;
         const lastSid = @min(candidate, self.goawayLastSidSent);
@@ -1985,6 +2202,19 @@ test "outbound requests validate content-length before sending" {
     try std.testing.expect(!hasRstStream(server.outbound.items, 1, @backingInt(ErrorCode.protocolError)));
 }
 
+test "HTTP/2 content-length uses the shared strict decimal parser" {
+    const equivalent = [_]hpackMod.HeaderField{
+        .{ .name = "content-length", .value = "01" },
+        .{ .name = "content-length", .value = "1" },
+    };
+    try std.testing.expectEqual(@as(?u64, 1), try Session.parseContentLength(&equivalent));
+
+    const malformed = [_]hpackMod.HeaderField{
+        .{ .name = "content-length", .value = "1_0" },
+    };
+    try std.testing.expectError(error.InvalidContentLength, Session.parseContentLength(&malformed));
+}
+
 test "a received content-length mismatch resets the stream" {
     const a = std.testing.allocator;
     var client = try Session.init(a, .client, .{});
@@ -2239,6 +2469,12 @@ test "header list validation tracks CONNECT pseudo-header rules" {
     };
     try std.testing.expect(Session.validateHeaderList(&connect, .request));
 
+    const connectMissingPort = [_]hpackMod.HeaderField{
+        .{ .name = ":method", .value = "CONNECT" },
+        .{ .name = ":authority", .value = "example.com" },
+    };
+    try std.testing.expect(!Session.validateHeaderList(&connectMissingPort, .request));
+
     const connectWithPath = [_]hpackMod.HeaderField{
         .{ .name = ":method", .value = "CONNECT" },
         .{ .name = ":authority", .value = "example.com:443" },
@@ -2313,6 +2549,7 @@ test "header list validation rejects uppercase, forbidden headers and mixed pseu
         .{ .name = ":method", .value = "GET" },
         .{ .name = ":scheme", .value = "https" },
         .{ .name = ":path", .value = "/" },
+        .{ .name = ":authority", .value = "example.com" },
         .{ .name = "te", .value = "trailers" },
     };
     try std.testing.expect(Session.validateHeaderList(&goodTe, .request));
@@ -2336,6 +2573,10 @@ test "header list validation rejects uppercase, forbidden headers and mixed pseu
     try std.testing.expect(!Session.validateHeaderList(&trailerWithPseudo, .trailers));
     const plainTrailer = [_]hpackMod.HeaderField{.{ .name = "x-checksum", .value = "1" }};
     try std.testing.expect(Session.validateHeaderList(&plainTrailer, .trailers));
+    const hostTrailer = [_]hpackMod.HeaderField{.{ .name = "host", .value = "example.com" }};
+    try std.testing.expect(!Session.validateHeaderList(&hostTrailer, .trailers));
+    const expectTrailer = [_]hpackMod.HeaderField{.{ .name = "expect", .value = "100-continue" }};
+    try std.testing.expect(!Session.validateHeaderList(&expectTrailer, .trailers));
 }
 
 test "header list validation rejects malformed method, scheme, authority and Host" {
@@ -2345,6 +2586,13 @@ test "header list validation rejects malformed method, scheme, authority and Hos
         .{ .name = ":path", .value = "/" },
     };
     try std.testing.expect(!Session.validateHeaderList(&badMethod, .request));
+
+    const missingAuthority = [_]hpackMod.HeaderField{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = "/" },
+    };
+    try std.testing.expect(!Session.validateHeaderList(&missingAuthority, .request));
 
     const badScheme = [_]hpackMod.HeaderField{
         .{ .name = ":method", .value = "GET" },
@@ -2376,6 +2624,14 @@ test "header list validation rejects malformed method, scheme, authority and Hos
         .{ .name = "host", .value = "example.com bad" },
     };
     try std.testing.expect(!Session.validateHeaderList(&badHost, .request));
+
+    const fragmentPath = [_]hpackMod.HeaderField{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":path", .value = "/private#fragment" },
+        .{ .name = ":authority", .value = "example.com" },
+    };
+    try std.testing.expect(!Session.validateHeaderList(&fragmentPath, .request));
 }
 
 test "continued header blocks are rejected before exceeding configured budget" {
@@ -3035,6 +3291,7 @@ test "rapid reset mitigation terminates connection with ENHANCE_YOUR_CALM" {
     try enc.encode(&hBlock, ":method", "GET", .incremental, false);
     try enc.encode(&hBlock, ":scheme", "http", .incremental, false);
     try enc.encode(&hBlock, ":path", "/", .incremental, false);
+    try enc.encode(&hBlock, ":authority", "example.com", .incremental, false);
 
     // Stream 1: HEADERS followed by RST_STREAM (budget 2 -> 1)
     try frameMod.writeHeader(&in, a, hBlock.items.len, .headers, Flags.END_HEADERS, 1);
@@ -3059,4 +3316,224 @@ test "rapid reset mitigation terminates connection with ENHANCE_YOUR_CALM" {
     try std.testing.expectError(Error.ProtocolViolation, s.feed(in.items));
     try std.testing.expect(s.closed);
     try std.testing.expect(s.goawaySent);
+}
+
+test "SETTINGS_INITIAL_WINDOW_SIZE rejects signed 32-bit underflow" {
+    const a = std.testing.allocator;
+    var s = try Session.init(a, .client, .{});
+    defer s.deinit();
+    try s.startHandshake();
+    const st = try s.createStream(1);
+    st.state = .open;
+    st.sendWindow = std.math.minInt(i32) + 10;
+    s.peerSettings.initialWindowSize = 100;
+
+    var in = std.ArrayList(u8).empty;
+    defer in.deinit(a);
+    const settings = [_]frameMod.SettingEntry{
+        .{ .id = @backingInt(frameMod.SettingsId.initialWindowSize), .value = 0 },
+    };
+    try frameMod.writeSettings(&in, a, &settings);
+    try std.testing.expectError(Error.FlowControlError, s.feed(in.items));
+    try std.testing.expect(s.goawaySent);
+}
+
+test "maybeEmitWindowUpdates skips stream WINDOW_UPDATE on halfClosedRemote" {
+    const a = std.testing.allocator;
+    var s = try Session.init(a, .server, .{});
+    defer s.deinit();
+    const st = try s.createStream(1);
+    st.state = .halfClosedRemote;
+    st.recvPending = DEFAULT_INITIAL_WINDOW;
+    s.outbound.clearRetainingCapacity();
+
+    try s.maybeEmitWindowUpdates(1);
+    try std.testing.expectEqual(@as(usize, 0), s.outbound.items.len);
+    try std.testing.expectEqual(@as(i64, DEFAULT_INITIAL_WINDOW), st.recvPending);
+}
+
+test "multiple 1xx informational responses invoke onInformational before final response" {
+    const a = std.testing.allocator;
+    const Tracker = struct {
+        infos: [4]u16 = .{ 0, 0, 0, 0 },
+        infoCount: usize = 0,
+        finalHeadersCount: usize = 0,
+        finalStatus: [3]u8 = .{ 0, 0, 0 },
+
+        fn onInfo(ctx: ?*anyopaque, _: u31, status: u16, _: []hpackMod.HeaderField) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.infoCount < self.infos.len) self.infos[self.infoCount] = status;
+            self.infoCount += 1;
+        }
+        fn onHdrs(ctx: ?*anyopaque, _: u31, fields: []hpackMod.HeaderField, _: bool) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.finalHeadersCount += 1;
+            if (Session.fieldValue(fields, ":status")) |v| {
+                if (v.len == 3) @memcpy(&self.finalStatus, v);
+            }
+        }
+    };
+    var tracker = Tracker{};
+    var s = try Session.init(a, .client, .{
+        .ctx = &tracker,
+        .onInformational = Tracker.onInfo,
+        .onHeaders = Tracker.onHdrs,
+    });
+    defer s.deinit();
+    try s.startHandshake();
+
+    const st = try s.createStream(1);
+    st.state = .halfClosedLocal;
+
+    var enc = hpackMod.Encoder.init(a);
+    defer enc.deinit();
+    var in = std.ArrayList(u8).empty;
+    defer in.deinit(a);
+    try frameMod.writeSettings(&in, a, &.{});
+
+    const statuses = [_]struct { val: []const u8, end: bool }{
+        .{ .val = "100", .end = false },
+        .{ .val = "103", .end = false },
+        .{ .val = "200", .end = true },
+    };
+    for (statuses) |entry| {
+        var blk = std.ArrayList(u8).empty;
+        defer blk.deinit(a);
+        try enc.encode(&blk, ":status", entry.val, .incremental, false);
+        const flags: u8 = Flags.END_HEADERS | (if (entry.end) Flags.END_STREAM else 0);
+        try frameMod.writeHeader(&in, a, blk.items.len, .headers, flags, 1);
+        try in.appendSlice(a, blk.items);
+    }
+
+    _ = try s.feed(in.items);
+    try std.testing.expectEqual(@as(usize, 2), tracker.infoCount);
+    try std.testing.expectEqual(@as(u16, 100), tracker.infos[0]);
+    try std.testing.expectEqual(@as(u16, 103), tracker.infos[1]);
+    try std.testing.expectEqual(@as(usize, 1), tracker.finalHeadersCount);
+    try std.testing.expectEqualStrings("200", &tracker.finalStatus);
+    try std.testing.expect(s.streamPtr(1) == null);
+}
+
+test "PUSH_PROMISE server push end-to-end with reserved stream lifecycle" {
+    const a = std.testing.allocator;
+    const PushTracker = struct {
+        assoc: u31 = 0,
+        promised: u31 = 0,
+        path: [32]u8 = @splat(0),
+        pathLen: usize = 0,
+        pushedStatus: [3]u8 = @splat(0),
+        pushedBody: [64]u8 = @splat(0),
+        pushedBodyLen: usize = 0,
+
+        fn onPush(ctx: ?*anyopaque, assocSid: u31, promisedSid: u31, fields: []hpackMod.HeaderField) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.assoc = assocSid;
+            self.promised = promisedSid;
+            if (Session.fieldValue(fields, ":path")) |p| {
+                const n = @min(p.len, self.path.len);
+                @memcpy(self.path[0..n], p[0..n]);
+                self.pathLen = n;
+            }
+        }
+        fn onHdrs(ctx: ?*anyopaque, sid: u31, fields: []hpackMod.HeaderField, _: bool) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (sid == self.promised) {
+                if (Session.fieldValue(fields, ":status")) |st| {
+                    if (st.len == 3) @memcpy(&self.pushedStatus, st);
+                }
+            }
+        }
+        fn onData(ctx: ?*anyopaque, sid: u31, data: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (sid == self.promised) {
+                const n = @min(data.len, self.pushedBody.len - self.pushedBodyLen);
+                @memcpy(self.pushedBody[self.pushedBodyLen .. self.pushedBodyLen + n], data[0..n]);
+                self.pushedBodyLen += n;
+            }
+        }
+    };
+
+    var tracker = PushTracker{};
+    var client = try Session.init(a, .client, .{
+        .ctx = &tracker,
+        .onPushPromise = PushTracker.onPush,
+        .onHeaders = PushTracker.onHdrs,
+        .onData = PushTracker.onData,
+    });
+    defer client.deinit();
+    // Explicitly opt in to server push.
+    client.localSettings.enablePush = 1;
+
+    var server = try Session.init(a, .server, .{});
+    defer server.deinit();
+
+    try client.startHandshake();
+    try server.startHandshake();
+
+    try server.feed(client.outbound.items);
+    client.outbound.clearRetainingCapacity();
+    try client.feed(server.outbound.items);
+    server.outbound.clearRetainingCapacity();
+    try server.feed(client.outbound.items);
+    client.outbound.clearRetainingCapacity();
+
+    // Client opens stream 1.
+    const req = [_]hpackMod.HeaderField{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = "example.com" },
+        .{ .name = ":path", .value = "/" },
+    };
+    try client.sendHeaders(1, &req, true);
+    try server.feed(client.outbound.items);
+    client.outbound.clearRetainingCapacity();
+
+    // Server promises /app.js on stream 1 -> even promised stream 2.
+    const pushReq = [_]hpackMod.HeaderField{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = "example.com" },
+        .{ .name = ":path", .value = "/app.js" },
+    };
+    const promisedSid = try server.sendPushPromise(1, &pushReq);
+    try std.testing.expectEqual(@as(u31, 2), promisedSid);
+    try std.testing.expectEqual(streamMod.State.reservedLocal, server.streamPtr(2).?.state);
+
+    // Server sends pushed response on stream 2.
+    const pushResp = [_]hpackMod.HeaderField{
+        .{ .name = ":status", .value = "200" },
+        .{ .name = "content-type", .value = "application/javascript" },
+    };
+    try server.sendHeaders(promisedSid, &pushResp, false);
+    _ = try server.sendData(promisedSid, "console.log(1);", true);
+
+    try client.feed(server.outbound.items);
+    server.outbound.clearRetainingCapacity();
+
+    try std.testing.expectEqual(@as(u31, 1), tracker.assoc);
+    try std.testing.expectEqual(@as(u31, 2), tracker.promised);
+    try std.testing.expectEqualStrings("/app.js", tracker.path[0..tracker.pathLen]);
+    try std.testing.expectEqualStrings("200", &tracker.pushedStatus);
+    try std.testing.expectEqualStrings("console.log(1);", tracker.pushedBody[0..tracker.pushedBodyLen]);
+    try std.testing.expect(client.streamPtr(2) == null);
+    try std.testing.expect(server.streamPtr(2) == null);
+}
+
+test "PUSH_PROMISE rejected by default when enablePush is 0" {
+    const a = std.testing.allocator;
+    var client = try Session.init(a, .client, .{});
+    defer client.deinit();
+    try client.startHandshake();
+    try std.testing.expectEqual(@as(u32, 0), client.localSettings.enablePush);
+
+    const st = try client.createStream(1);
+    st.state = .halfClosedLocal;
+    client.largestLocalStream = 1;
+
+    var in = std.ArrayList(u8).empty;
+    defer in.deinit(a);
+    try frameMod.writeSettings(&in, a, &.{});
+    try frameMod.writePushPromise(&in, a, 1, 2, &.{}, true);
+    try std.testing.expectError(Error.ProtocolViolation, client.feed(in.items));
+    try std.testing.expect(client.goawaySent);
 }

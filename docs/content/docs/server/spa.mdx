@@ -1,0 +1,60 @@
+---
+title: Single-Page Applications (SPA)
+description: Host client-side routed SPAs with fallback to index.html and prefix exclusions for API endpoints.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "SPA"
+  - "server.spa"
+  - "fallback"
+  - "excludePrefixes"
+---
+
+`server.spa(config)` serves existing static assets directly and falls back to `fallback` (default `"index.html"`) for unknown client-side routes, while returning 404 for paths matching `excludePrefixes`.
+
+## Host an SPA with API exclusions
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{ .host = "127.0.0.1", .port = 8080 });
+    defer server.deinit();
+
+    try server.spa(.{
+        .root = "dist",
+        .fallback = "index.html",
+        .mount = "/",
+        .excludePrefixes = &.{ "/api/", "/assets/" },
+    });
+
+    server.serve();
+}
+```
+
+```text
+GET /dashboard/settings -> 200 OK (dist/index.html)
+GET /api/missing -> 404 Not Found
+```
+
+## Configuration
+
+<auto-type-table path="../../../src/lib/schemas/web.ts" name="SpaConfig" />
+
+Register API routes before mounting the SPA or include their prefixes in `excludePrefixes` so unknown API endpoints never serve HTML fallbacks.
+
+## Next steps
+
+- [Static Files](/httpx.zig/docs/server/static-files/)
+- [Site Hosting](/httpx.zig/docs/server/site-hosting/)
+- [Live Reload and Watching](/httpx.zig/docs/server/live-reload-and-watching/)
+
+## Source
+
+- [SPA server (`src/web/site/spa.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/web/site/spa.zig)

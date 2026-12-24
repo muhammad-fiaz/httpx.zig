@@ -1,0 +1,13 @@
+swagger-ui-dist 5.36.0
+Source: https://registry.npmjs.org/swagger-ui-dist/-/swagger-ui-dist-5.36.0.tgz
+Release: https://github.com/swagger-api/swagger-ui/releases/tag/v5.36.0
+Project: https://github.com/swagger-api/swagger-ui
+License: Apache-2.0 (see LICENSE, NOTICE, swagger-ui-bundle.js.LICENSE.txt,
+         swagger-ui-standalone-preset.js.LICENSE.txt)
+Files vendored: swagger-ui.css, swagger-ui-bundle.js, swagger-ui-standalone-preset.js,
+                oauth2-redirect.html, oauth2-redirect.js, favicon-16x16.png,
+                favicon-32x32.png, LICENSE, NOTICE, swagger-ui-bundle.js.LICENSE.txt,
+                swagger-ui-standalone-preset.js.LICENSE.txt
+Update: replace the runtime assets with the contents of the new swagger-ui-dist npm tarball,
+        copy the matching LICENSE/NOTICE and bundle license notices, and bump this file.
+        Never load from a CDN at runtime.

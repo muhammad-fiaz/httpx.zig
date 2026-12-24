@@ -10,26 +10,33 @@ const std = @import("std");
 const z = @import("zigantic");
 const varint = @import("varint.zig");
 
+/// QUIC protocol version identifiers.
 pub const Version = enum(u32) {
+    /// QUIC version 1.
     version1 = 0x00000001,
+    /// QUIC version 2.
     version2 = 0x6B3343CF,
+    /// Unsupported QUIC version.
     _,
-
+    /// Reports whether this value is supported.
     pub fn isSupported(v: u32) bool {
         return v == @backingInt(Version.version1) or v == @backingInt(Version.version2);
     }
 };
 
+/// QUIC long-header packet type.
 pub const LongType = enum(u2) {
+    /// Initial packet.
     initial = 0,
+    /// 0-RTT packet.
     zeroRtt = 1,
+    /// Handshake packet.
     handshake = 2,
+    /// Retry packet.
     retry = 3,
-
-    /// Wire type bits differ for QUIC v2 (RFC 9369 section 3.2).
+    /// Returns the two-bit wire type value.
     pub fn wireType(self: LongType, version: u32) u2 {
         if (version == 0x00000001) return @backingInt(self);
-        // v2 mapping: Initial=1, 0-RTT=2, Handshake=3, Retry=0
         return switch (self) {
             .initial => 1,
             .zeroRtt => 2,
@@ -37,7 +44,7 @@ pub const LongType = enum(u2) {
             .retry => 0,
         };
     }
-
+    /// Parses the value from its wire representation, or returns `null`.
     pub fn fromWire(version: u32, w: u2) LongType {
         if (version == 0x00000001) return @fromBackingInt(@intCast(w));
         return switch (w) {
@@ -49,9 +56,10 @@ pub const LongType = enum(u2) {
     }
 };
 
+/// QUIC packet header errors.
 pub const HeaderError = error{ Truncated, UnsupportedVersion, InvalidPacket, BufferTooSmall, TooLarge };
 
-/// Parsed long header fields. Slices reference the input buffer.
+/// Validation schema for `LongHeader`.
 const LongHeaderSchema = z.objectOf(.{
     .type = z.enumType(LongType, .{}),
     .version = z.integer(u32, .{}),
@@ -63,6 +71,7 @@ const LongHeaderSchema = z.objectOf(.{
     // Value of the Length varint: PN bytes + protected payload + tag.
     .length = z.withDefault(z.nonNegativeInt(u64, .{}), 0),
 }, .{});
+/// Parsed long header fields. Slices reference the input buffer.
 pub const LongHeader = LongHeaderSchema.Value;
 
 const ShortHeaderSchema = z.objectOf(.{
@@ -71,8 +80,10 @@ const ShortHeaderSchema = z.objectOf(.{
     .pnOffset = z.withDefault(z.nonNegativeInt(usize, .{}), 0),
     .pnLen = z.withDefault(z.nonNegativeInt(usize, .{}), 0),
 }, .{});
+/// Parsed QUIC short header metadata.
 pub const ShortHeader = ShortHeaderSchema.Value;
 
+/// Reports whether long Header.
 pub fn isLongHeader(firstByte: u8) bool {
     return (firstByte & 0x80) != 0;
 }
@@ -81,14 +92,17 @@ const ParseResultSchema = z.objectOf(.{
     .header = LongHeaderSchema,
     .payloadOffset = z.nonNegativeInt(usize, .{}),
 }, .{});
+/// Parsed QUIC packet header and payload offset.
 pub const ParseResult = ParseResultSchema.Value;
 
+/// Parsed QUIC version negotiation packet.
 pub const VersionNegotiation = struct {
     dcid: []const u8,
     scid: []const u8,
     /// Raw list of 32-bit versions; use `versionAt` to decode.
     versions: []const u8,
 
+    /// Returns the QUIC version at `index` in this version negotiation.
     pub fn versionAt(self: VersionNegotiation, index: usize) u32 {
         return std.mem.readInt(u32, self.versions[index * 4 ..][0..4], .big);
     }
@@ -119,6 +133,7 @@ const LongHeaderCidsSchema = z.objectOf(.{
     .dcid = z.string(.{}),
     .scid = z.string(.{}),
 }, .{});
+/// QUIC long header version and connection IDs.
 pub const LongHeaderCids = LongHeaderCidsSchema.Value;
 
 /// Parses just the version and connection IDs from a long header,
@@ -250,6 +265,7 @@ const BuildInfoSchema = z.objectOf(.{
     // Payload bytes INCLUDING the AEAD tag (Length field value minus pn).
     .protectedPayloadLen = z.nonNegativeInt(usize, .{}),
 }, .{});
+/// Parameters for building a QUIC long header packet.
 pub const BuildInfo = BuildInfoSchema.Value;
 
 /// Writes the long header up to (not including) the packet number.
@@ -314,6 +330,7 @@ const ShortBuildInfoSchema = z.objectOf(.{
     .dcid = z.string(.{}),
     .pnLen = z.nonNegativeInt(usize, .{}),
 }, .{});
+/// Parameters for building a QUIC short header packet.
 pub const ShortBuildInfo = ShortBuildInfoSchema.Value;
 
 /// Writes the short header up to the packet number. Returns bytes written.
@@ -438,6 +455,7 @@ test "long header CIDs parse without requiring a supported version" {
     try std.testing.expectEqualSlices(u8, &.{ 4, 5 }, cids.scid);
 }
 
+/// Parsed QUIC retry packet.
 pub const RetryPacket = struct {
     version: u32,
     dcid: []const u8,
@@ -482,11 +500,14 @@ pub fn parseRetry(data: []const u8) HeaderError!RetryPacket {
 /// Writes a Retry packet without its integrity tag. The caller appends
 /// the 16-byte tag computed by `crypto.retryIntegrityTag`.
 pub fn writeRetry(buf: []u8, version: u32, dcid: []const u8, scid: []const u8, token: []const u8) HeaderError!usize {
+    if (!Version.isSupported(version)) return HeaderError.UnsupportedVersion;
     if (dcid.len > 20 or scid.len > 20) return HeaderError.InvalidPacket;
     if (token.len == 0) return HeaderError.InvalidPacket;
     const needed = 5 + 1 + dcid.len + 1 + scid.len + token.len;
     if (buf.len < needed) return HeaderError.BufferTooSmall;
-    buf[0] = 0xF0;
+    // Long header + fixed bit + this version's Retry type bits (v1: 0b11,
+    // v2: 0b00 per RFC 9369 Section 3.2). The low nibble is unused.
+    buf[0] = 0xC0 | (@as(u8, LongType.retry.wireType(version)) << 4);
     std.mem.writeInt(u32, buf[1..5], version, .big);
     var pos: usize = 5;
     buf[pos] = @intCast(dcid.len);
@@ -502,6 +523,18 @@ pub fn writeRetry(buf: []u8, version: u32, dcid: []const u8, scid: []const u8, t
     return pos;
 }
 
+test "retry writes the version-specific long header type bits" {
+    var buf: [64]u8 = undefined;
+    for ([_]u32{ 0x00000001, 0x6B3343CF }) |version| {
+        const n = try writeRetry(buf[0..], version, &.{ 1, 2 }, &.{ 3, 4, 5 }, "tok");
+        // parseRetry expects the trailing 16-byte integrity tag.
+        @memset(buf[n..][0..16], 0);
+        const retry = try parseRetry(buf[0 .. n + 16]);
+        try std.testing.expectEqual(version, retry.version);
+        try std.testing.expectEqualStrings("tok", retry.token);
+        try std.testing.expectEqualSlices(u8, &.{ 3, 4, 5 }, retry.scid);
+    }
+}
 test "retry packet parses RFC 9001 Appendix A.4 header and token" {
     const wire = [_]u8{
         0xff, 0x00, 0x00, 0x00, 0x01, 0x00, 0x08, 0xf0, 0x67, 0xa5,

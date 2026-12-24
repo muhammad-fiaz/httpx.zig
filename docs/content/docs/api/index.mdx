@@ -1,0 +1,44 @@
+---
+title: Public API Map
+description: Every public export of the httpx facade, organized by type and namespace.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Public API Map"
+  - "api"
+  - "download"
+  - "cookies"
+  - "ftp"
+  - "Router"
+  - "Context"
+---
+
+The public facade is `src/httpx.zig`. Import it as `@import("httpx")`. Internal modules are not part of the public surface unless re-exported here.
+
+## Root exports
+
+<auto-type-table path="../../../src/lib/schemas/core.ts" name="ArchitectureLayerMap" />
+
+## Conventions
+
+- Stateful types take `(allocator, io, .{ ... })` in `init` and expose `deinit()`.
+- Client and server initializers use different signatures: `Client.init(...) Client` (no error) and `Server.init(...) !Server` (can fail binding or validation).
+- Client and server config names are intentionally not exported as `Config` on the root client/server facades; pass anonymous struct literals.
+- Errors are Zig error values; there are no exceptions.
+- Ownership is explicit: values returned by `resolve`, `download`, `jsonAlloc`, `listAlloc`, and similar APIs are caller-owned unless documented as borrowed.
+
+## Detailed sections
+
+- [Client API](/httpx.zig/docs/api/client/)
+- [Server API](/httpx.zig/docs/api/server/)
+- [Router API](/httpx.zig/docs/api/router/)
+- [Web API](/httpx.zig/docs/api/web/)
+
+## Next steps
+
+- [Reference: configuration](/httpx.zig/docs/reference/configuration/)
+- [Examples](/httpx.zig/docs/examples/)
+
+## Source
+
+- [Root public facade (`src/httpx.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/httpx.zig)

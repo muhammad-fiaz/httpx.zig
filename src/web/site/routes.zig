@@ -6,13 +6,15 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const uri = @import("../../common/uri.zig");
-const parseMod = @import("../../common/parse.zig");
-const patternMod = @import("../router/routePattern.zig");
+const uri = @import("../../common/http/root.zig").uri;
+const parseMod = @import("../../common/root.zig").parse;
+const patternMod = @import("../http/router/root.zig").routePattern;
 const z = @import("zigantic");
 
+/// URL style used when generating site routes.
 pub const UrlStyle = enum { clean, extension, both };
 
+/// File-to-route mapping entry.
 pub const FileRoute = struct {
     /// Logical file path, e.g. `blog/hello-world.html` (owned).
     file: []const u8,
@@ -33,6 +35,7 @@ pub const FileRoute = struct {
     rank: u8,
 };
 
+/// Route collision detected while indexing files.
 pub const Collision = struct {
     route: []const u8,
     winner: []const u8,
@@ -44,6 +47,7 @@ const CustomRouteSchema = z.objectOf(.{
     .route = z.string(.{ .min = 1 }),
     .name = z.optional(z.string(.{})),
 }, .{});
+/// Custom route mapping to a static file.
 pub const CustomRoute = CustomRouteSchema.Value;
 
 const OptionsSchema = z.objectOf(.{
@@ -52,15 +56,18 @@ const OptionsSchema = z.objectOf(.{
     .indexBase = z.withDefault(z.string(.{ .min = 1 }), "index"),
     .custom = z.withDefault(z.array(CustomRouteSchema, .{}), &.{}),
 }, .{});
+/// Static site route generation options.
 pub const Options = OptionsSchema.Value;
 
 const ShapeEntry = struct { shape: []u8, idx: usize };
 const ShapeList = std.ArrayList(ShapeEntry);
 
+/// Build result result.
 pub const BuildResult = struct {
     routes: []FileRoute,
     collisions: []Collision,
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *BuildResult, allocator: Allocator) void {
         for (self.routes) |r| freeRoute(allocator, r);
         allocator.free(self.routes);

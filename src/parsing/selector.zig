@@ -25,11 +25,13 @@ const PseudoKind = enum {
 const Pseudo = struct {
     kind: PseudoKind = .none,
     nthN: i32 = 0,
+    /// Nth of. Defaults to `0`.
     nthOf: i32 = 0,
 };
 
 const Simple = struct {
     tag: ?[]const u8 = null,
+    /// Optional identifier. Defaults to `null`.
     id: ?[]const u8 = null,
     classes: []const []const u8 = &.{},
     attrs: []const AttrSel = &.{},
@@ -48,21 +50,25 @@ const Sequence = struct {
     combinators: []const Combinator,
 };
 
+/// Compiled CSS selector chain.
 pub const ParsedSelector = struct {
     arena: std.heap.ArenaAllocator,
     sequences: []const Sequence,
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *ParsedSelector) void {
         self.arena.deinit();
     }
 };
 pub const Selector = ParsedSelector;
 
+/// CSS selector errors.
 pub const SelectorError = error{
     OutOfMemory,
     InvalidSelector,
 };
 
+/// Parses selector.
 pub fn parseSelector(allocator: Allocator, sel: []const u8) SelectorError!ParsedSelector {
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
@@ -71,6 +77,7 @@ pub fn parseSelector(allocator: Allocator, sel: []const u8) SelectorError!Parsed
     return .{ .arena = arena, .sequences = sequences };
 }
 
+/// Returns all nodes matching `selector` in tree order.
 pub fn selectAll(
     allocator: Allocator,
     tree: *const Tree,
@@ -78,6 +85,7 @@ pub fn selectAll(
     sel: *const ParsedSelector,
 ) ![]const u32 {
     var out: std.ArrayList(u32) = .empty;
+    errdefer out.deinit(allocator);
     var w = try tree.walk(allocator, rootIdx);
     defer w.deinit();
     while (w.next()) |idx| {
@@ -88,6 +96,7 @@ pub fn selectAll(
     return out.toOwnedSlice(allocator);
 }
 
+/// Returns the first node matching `selector`, or `null`.
 pub fn selectFirst(
     allocator: Allocator,
     tree: *const Tree,
@@ -102,6 +111,7 @@ pub fn selectFirst(
     return null;
 }
 
+/// Reports whether node `nodeIdx` matches `sel`.
 pub fn matchesSelector(tree: *const Tree, nodeIdx: u32, sel: *const ParsedSelector) bool {
     for (sel.sequences) |seq| {
         if (matchesSequence(tree, nodeIdx, &seq)) return true;

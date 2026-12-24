@@ -1,0 +1,218 @@
+@import 'tailwindcss';
+@import 'fumadocs-ui/css/neutral.css';
+@import 'fumadocs-ui/css/preset.css';
+@import 'fumadocs-twoslash/twoslash.css';
+@import 'tw-animate-css';
+
+/* Map shadcn/ui tokens to the Fumadocs light/dark theme. */
+@theme inline {
+  --font-sans: 'Inter', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-heading: 'Inter', ui-sans-serif, system-ui, sans-serif;
+
+  --color-background: var(--color-fd-background);
+  --color-foreground: var(--color-fd-foreground);
+  --color-card: var(--color-fd-card);
+  --color-card-foreground: var(--color-fd-card-foreground);
+  --color-popover: var(--color-fd-popover);
+  --color-popover-foreground: var(--color-fd-popover-foreground);
+  --color-primary: var(--color-fd-primary);
+  --color-primary-foreground: var(--color-fd-primary-foreground);
+  --color-secondary: var(--color-fd-secondary);
+  --color-secondary-foreground: var(--color-fd-secondary-foreground);
+  --color-muted: var(--color-fd-muted);
+  --color-muted-foreground: var(--color-fd-muted-foreground);
+  --color-accent: var(--color-fd-accent);
+  --color-accent-foreground: var(--color-fd-accent-foreground);
+  --color-destructive: var(--color-fd-error, #dc2626);
+  --color-destructive-foreground: #ffffff;
+  --color-border: var(--color-fd-border);
+  --color-input: var(--color-fd-border);
+  --color-ring: var(--color-fd-ring);
+
+  --radius-sm: 0.375rem;
+  --radius-md: 0.5rem;
+  --radius-lg: 0.625rem;
+  --radius-xl: 0.875rem;
+}
+
+:root {
+  color-scheme: light dark;
+  --httpx-gold: light-dark(#b45309, #f7a41d);
+  --fd-layout-width: 100vw;
+  --httpx-accent: light-dark(#2563eb, #60a5fa);
+  --httpx-accent-soft: light-dark(rgba(37, 99, 235, 0.08), rgba(96, 165, 250, 0.14));
+}
+
+html {
+  scrollbar-gutter: stable;
+  accent-color: var(--httpx-accent);
+}
+
+html > body[data-scroll-locked] {
+  margin-right: 0px !important;
+  --removed-body-scroll-bar-size: 0px !important;
+}
+
+/* Branded Mermaid diagrams. Mermaid uses the base theme with themeVariables;
+   these rules refine geometry, labels, and contrast in both color schemes. */
+.httpx-mermaid {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.httpx-mermaid-canvas {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.httpx-mermaid svg {
+  display: block;
+  margin-inline: auto;
+  font-family: var(--font-sans) !important;
+}
+
+.httpx-mermaid svg .node rect,
+.httpx-mermaid svg .node circle,
+.httpx-mermaid svg .node ellipse,
+.httpx-mermaid svg .node polygon,
+.httpx-mermaid svg .node path {
+  rx: 8px;
+  ry: 8px;
+}
+
+.httpx-mermaid svg .nodeLabel,
+.httpx-mermaid svg .label,
+.httpx-mermaid svg .edgeLabel,
+.httpx-mermaid svg .messageText,
+.httpx-mermaid svg .actor,
+.httpx-mermaid svg .cluster-label {
+  font-family: var(--font-sans) !important;
+  font-weight: 500;
+}
+
+.httpx-mermaid svg .edgeLabel {
+  border-radius: 6px;
+  padding: 2px 6px;
+}
+
+.httpx-mermaid svg .edgePath path,
+.httpx-mermaid svg .flowchart-link,
+.httpx-mermaid svg .messageLine0,
+.httpx-mermaid svg .messageLine1 {
+  fill: none !important;
+  stroke-width: 1.75px !important;
+}
+
+.httpx-mermaid svg .cluster rect {
+  rx: 14px;
+  ry: 14px;
+}
+
+.httpx-mermaid svg .actor {
+  rx: 10px;
+  ry: 10px;
+}
+
+/* Prevent horizontal overflow in docs layouts and responsive containers */
+#nd-docs-layout,
+#nd-docs-layout article,
+#nd-page {
+  min-width: 0;
+  max-width: 100%;
+}
+
+#nd-docs-layout article {
+  overflow-x: clip;
+}
+
+#nd-docs-layout article table {
+  display: table;
+  width: 100%;
+  max-width: 100%;
+}
+
+.httpx-table-scroll {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  border-radius: var(--radius-md);
+}
+
+.httpx-table-scroll table {
+  min-width: 36rem;
+  margin-block: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.httpx-table-scroll th,
+.httpx-table-scroll td {
+  white-space: nowrap;
+}
+
+/* Keep the docs sidebar compact while preserving mobile drawer and desktop collapse. */
+@media (min-width: 768px) {
+  #nd-docs-layout {
+    --fd-sidebar-width: 248px;
+  }
+
+  #nd-docs-layout article {
+    padding-inline: 1.5rem;
+  }
+}
+
+/* Highlighted build-time code blocks on the homepage. */
+.httpx-code pre.shiki {
+  margin: 0;
+  padding: 0.875rem 1rem;
+  overflow-x: auto;
+  background-color: transparent !important;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  line-height: 1.65;
+}
+
+.httpx-code pre.shiki code {
+  font-family: inherit;
+}
+
+.dark .httpx-code pre.shiki,
+.dark .httpx-code pre.shiki span {
+  color: var(--shiki-dark) !important;
+  background-color: transparent !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Replace Fumadocs HomeLayout mobile menu ChevronDown with a clean hamburger/close icon */
+button[aria-label="Toggle Menu"] svg {
+  display: none;
+}
+
+button[aria-label="Toggle Menu"]::before {
+  content: "";
+  display: block;
+  width: 1.25rem;
+  height: 1.25rem;
+  background-color: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cline x1='4' x2='20' y1='6' y2='6'/%3E%3Cline x1='4' x2='20' y1='12' y2='12'/%3E%3Cline x1='4' x2='20' y1='18' y2='18'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cline x1='4' x2='20' y1='6' y2='6'/%3E%3Cline x1='4' x2='20' y1='12' y2='12'/%3E%3Cline x1='4' x2='20' y1='18' y2='18'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+
+button[aria-label="Toggle Menu"][aria-expanded="true"]::before {
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 6 6 18'/%3E%3Cpath d='m6 6 12 12'/%3E%3C/svg%3E") center / contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 6 6 18'/%3E%3Cpath d='m6 6 12 12'/%3E%3C/svg%3E") center / contain no-repeat;
+}

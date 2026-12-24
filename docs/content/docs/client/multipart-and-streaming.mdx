@@ -1,0 +1,90 @@
+---
+title: Multipart and Streaming
+description: Upload multipart form data with files and fields, stream request bodies, and consume streaming responses.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Multipart and Streaming"
+  - "client"
+  - "subtype"
+  - "boundary"
+  - "parts"
+  - "fields"
+  - "files"
+---
+
+## Multipart forms
+
+Use `.multipart` for `multipart/form-data` uploads. The builder accepts generic `.parts`, the `.fields` + `.files` shorthand, a single `.file`, or a bare single-part struct with `.name` and `.data`/`.value`.
+
+```zig
+var res = try client.post("https://example.com/upload", .{
+    .multipart = .{
+        .fields = .{
+            .{ .name = "title", .value = "Quarterly report" },
+            .{ .name = "public", .value = "true" },
+        },
+        .files = .{
+            .{
+                .name = "document",
+                .filename = "report.txt",
+                .contentType = "text/plain",
+                .data = "report contents",
+            },
+        },
+    },
+});
+defer res.deinit();
+```
+
+Supported multipart options:
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="MultipartOptions" />
+
+Part and field names, filenames, and content types are validated and escaped so that boundaries and quotes cannot break the encoded body.
+
+## Streaming request bodies
+
+HTTP/1.1, HTTP/2, and HTTP/3 support streaming request bodies via `BodySource`. You can build one from a `SliceReader` or `CallbackReader`, or pass your own `BodySource`.
+
+```zig
+var reader = httpx.Client.SliceReader.init(largeBuffer);
+var res = try client.put("https://example.com/upload", .{
+    .body = reader.source(),
+    .contentType = "application/octet-stream",
+});
+defer res.deinit();
+```
+
+A `CallbackReader` invokes a callback to produce chunks on demand, which is useful when data is generated or read from disk incrementally. A streaming body is not replayable unless its source supports reset; retries for non-replayable streaming requests fail with `error.InvalidRequestOptions` or skip retry automatically.
+
+## Streaming responses
+
+`client.requestStream` returns a `ResponseStream` that exposes the status line, headers, and incremental reads without buffering the whole body.
+
+```zig
+var stream = try client.requestStream("https://example.com/stream", .{});
+defer stream.deinit();
+
+std.debug.print("status={d} type={s}\n", .{
+    stream.status,
+    stream.contentType(),
+});
+```
+
+Use streaming for large files, log tails, SSE feeds, or responses that exceed the buffered response size limit. For disk downloads with atomic writes and verification, prefer [client downloads](/httpx.zig/docs/client/downloads/).
+
+## Large downloads
+
+`client.download` streams to a file, supports resume and checksum verification, and avoids loading the body into memory. See [Downloads](/httpx.zig/docs/client/downloads/).
+
+## Next steps
+
+- [Downloads](/httpx.zig/docs/client/downloads/)
+- [Responses](/httpx.zig/docs/client/responses/)
+- [Server multipart](/httpx.zig/docs/server/handlers-and-responses/)
+
+## Source
+
+- [HTTP client (`src/client/http/core.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/core.zig)
+- [Request builder (`src/client/http/request.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/request.zig)

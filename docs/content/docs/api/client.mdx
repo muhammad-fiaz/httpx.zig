@@ -1,0 +1,66 @@
+---
+title: Client API
+description: Members and signatures of httpx.Client, RequestBuilder, Response, ResponseStream, downloads, and related types.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Client API"
+  - "api"
+  - "Client.init"
+  - "error.InvalidConfig"
+  - "deinit"
+  - "config"
+  - "Config"
+---
+
+`httpx.Client` is initialized with `Client.init(allocator, io, config) Client` and released with `client.deinit()`. Request methods take a URL and an options literal; unknown option fields fail at compile time.
+
+## Client members
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="ClientMethods" />
+
+`BatchRequest` fields (`BatchRequestItem`):
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="BatchRequestItem" />
+
+## RequestBuilder
+
+`client.builder(method, url)` returns a fluent builder. Methods return the builder for chaining; call `deinit()` on it.
+
+`header`, `headers`, `query`, `timeoutMs`, `maxRetries`, `retryMs`, `retryStatusCodes`, `retryUnsafeMethods`, `bearerAuth`, `basicAuth`, `cancel`, `body`, `contentType`, `form`, `json`, `send`, `sendStream`.
+
+## Response
+
+`httpx.Response` / `httpx.Client.Response`:
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="ResponseApiMethods" />
+
+### ResponseStream
+
+`requestStream` returns `ResponseStream` with `deinit()`, `header(name)`, `contentType()`, `status`, and incremental body reading.
+
+## Errors and option types
+
+- `httpx.client.http.Error`: request error set.
+- `httpx.client.http.Client.RequestOptions`: schema-derived reference for option names (use anonymous literals at call sites).
+- `httpx.client.http.TlsOptions`: `verify`, `caBundle`, `caPem`, `clientCertPem`, `clientKeyPem`, `allowTruncation`.
+- `httpx.client.downloads.DownloadOptions`, `DownloadResult`, `DownloadError`, `ProgressInfo`, `ProgressState`, `ProgressMode`, `ExistingFilePolicy`, `ChecksumAlgorithm`, `VerifyOptions`, `UpdateOptions`, `RemoteFileInfo`.
+- `httpx.client.http.ResolvedAddresses`, `httpx.client.cache.Cache`, `httpx.client.cookies.Jar`, `httpx.client.pool.Pool`.
+- `httpx.client.ftp.Connection`, `httpx.client.ftp.Downloader`, `httpx.client.ftp.Options`, `httpx.client.ftp.Error`.
+- `httpx.common.http.bodySource.BodySource`, `SliceReader`, `CallbackReader`.
+
+## Convenience methods
+
+- `client.ws(url, config) !ws.Session`: opens a WebSocket session reusing the client's allocator and `std.Io`.
+- `client.sse(url) Error!ResponseStream`: opens an incremental SSE stream with `Accept: text/event-stream` and `Cache-Control: no-cache` (no options argument required).
+- `.responseSink` option on HTTP/3 requests: streams informational headers, final headers, body chunks, trailers, and completion incrementally without buffering `Response.body`.
+
+## Namespaces
+
+`httpx.client` exposes independent features directly: `httpx.client.http`, `httpx.client.ftp`, `httpx.client.cache`, `httpx.client.cookies`, `httpx.client.downloads`, and `httpx.client.pool`. HTTP client construction uses `httpx.client.http.Client.init(allocator, io, .{})`; FTP connections use `httpx.client.ftp.init(allocator, io, .{})`.
+
+See [Client configuration](/httpx.zig/docs/client/configuration/), [Downloads](/httpx.zig/docs/client/downloads/), and [Downloads examples](/httpx.zig/docs/examples/downloads/).
+
+## Source
+
+- [Root public facade (`src/httpx.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/httpx.zig)

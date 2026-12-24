@@ -1,0 +1,62 @@
+---
+title: Static Files
+description: Serve local or embedded asset directories with MIME detection, ETag/304 conditional responses, and path-traversal protection.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Static Files"
+  - "server.static"
+  - "httpx.static"
+  - "ETag"
+---
+
+`server.static(config)` and `httpx.static.files.register(&server.router, config)` serve static files with automatic MIME detection, `ETag` / `If-None-Match` (`304 Not Modified`), `HEAD` handling, and canonicalized `safeJoin` path traversal checks.
+
+## Serve a directory
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{ .host = "127.0.0.1", .port = 8080 });
+    defer server.deinit();
+
+    try server.static(.{
+        .root = "public",
+        .mount = "/",
+        .indexFile = "index.html",
+        .cacheControl = "public, max-age=3600",
+    });
+
+    server.serve();
+}
+```
+
+```text
+GET /style.css -> 200 OK (Content-Type: text/css, ETag: "...")
+GET /style.css (If-None-Match: "...") -> 304 Not Modified
+```
+
+## Embedded assets
+
+Use `httpx.staticEmbedded` with `.filesystem = false` to serve compiled-in assets without filesystem access at runtime.
+
+## Configuration
+
+<auto-type-table path="../../../src/lib/schemas/web.ts" name="StaticFilesConfig" />
+
+## Next steps
+
+- [Single-Page Applications (SPA)](/httpx.zig/docs/server/spa/)
+- [Site Hosting](/httpx.zig/docs/server/site-hosting/)
+- [Live Reload and Watching](/httpx.zig/docs/server/live-reload-and-watching/)
+
+## Source
+
+- [Static files (`src/web/site/static.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/web/site/static.zig)

@@ -1,10 +1,34 @@
 //! QUIC variable-length integer encoding (RFC 9000 section 16).
-//! 2-bit length prefix: 00=1byte(6bit) 01=2bytes(14bit) 10=4bytes(30bit) 11=8bytes(62bit)
+//!
+//! The two most significant bits of the first byte encode the total length:
+//! `00` = 1 byte (6-bit value), `01` = 2 bytes (14-bit), `10` = 4 bytes
+//! (30-bit), `11` = 8 bytes (62-bit). This is the only integer encoding used
+//! by QUIC frames, transport parameters and packet numbers.
 
 const std = @import("std");
 
-pub const Error = error{ BufferTooSmall, Truncated, TooLarge };
+/// Failures reported by [`encode`] and [`decode`].
+pub const Error = error{
+    /// The destination slice is shorter than the encoded integer.
+    BufferTooSmall,
+    /// `data` ends before the complete integer, or `offset` is past the end.
+    Truncated,
+    /// The value exceeds the 62-bit range representable by this encoding.
+    TooLarge,
+};
 
+/// Writes `value` in the shortest valid QUIC varint form to `buf`.
+///
+/// Returns the number of bytes written (1, 2, 4 or 8). The encoded length is
+/// chosen from the value's magnitude; callers cannot force a wider form, for
+/// example to reserve space.
+///
+/// Errors:
+/// - `BufferTooSmall` if `buf` cannot hold the chosen encoding.
+/// - `TooLarge` if `value` is greater than 2^62 - 1.
+///
+/// `buf` is written only on success; a failing call does not write a partial
+/// integer.
 pub fn encode(buf: []u8, value: u64) Error!usize {
     if (value <= 0x3F) {
         if (buf.len < 1) return Error.BufferTooSmall;
@@ -37,7 +61,17 @@ pub fn encode(buf: []u8, value: u64) Error!usize {
     return Error.TooLarge;
 }
 
-/// Returns decoded value; offset advanced past consumed bytes.
+/// Reads a QUIC varint from `data` starting at `offset.*`.
+///
+/// On success returns the decoded value and advances `offset.*` past the
+/// consumed bytes. The caller-provided offset lets a decoder walk consecutive
+/// integers in one buffer.
+///
+/// Errors:
+/// - `Truncated` if `offset.*` is outside `data` or fewer than the indicated
+///   number of bytes remain.
+///
+/// Values above 2^62 - 1 cannot be encoded and therefore are never returned.
 pub fn decode(data: []const u8, offset: *usize) Error!u64 {
     if (offset.* >= data.len) return Error.Truncated;
     const first: u64 = data[offset.*];

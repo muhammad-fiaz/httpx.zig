@@ -7,11 +7,11 @@
 //! the same state machine the server uses.
 //!
 //! Scope (documented, not hidden):
-//!   * The transport multiplexes requests with `startRequest`/`waitAll`;
-//!     the high-level client still opens one QUIC connection per request
-//!     (no H3 pooling yet).
-//!   * Request bodies are sent as buffered DATA frames; streaming uploads are
-//!     not provided by this one-shot client API.
+//!   * Connection pooling is provided via `PooledConn` and `client.pool`
+//!     (`acquireH3`/`releaseH3`), reusing live QUIC connections across
+//!     requests.
+//!   * Streaming request uploads are supported via `startRequestStreaming`
+//!     and `requestStreaming` with flow control, backpressure, and trailers.
 //!   * A GOAWAY before opening a stream fails new requests. A GOAWAY that
 //!     arrives after streams are open marks every exchange above its
 //!     last-stream identifier as rejected; it is never retried on a new
@@ -24,8 +24,6 @@
 const std = @import("std");
 const z = @import("zigantic");
 
-/// Schema for a value zigantic cannot inspect structurally (function
-/// pointers, opaque pointers, fixed byte arrays). Type-checked only.
 fn typedSchema(comptime T: type) type {
     return z.custom(T, .{ .check = struct {
         fn accept(_: T) bool {
@@ -41,16 +39,17 @@ const quicHs = @import("../quic/handshake.zig");
 const h3conn = @import("connection.zig");
 const h3qpack = @import("qpack.zig");
 const h3frame = @import("frame.zig");
-const clockMod = @import("../../common/clock.zig");
-const transportTls = @import("../tls/tlsTransport.zig");
-const tlsSession = @import("../tls/tlsSession.zig");
-const bodySourceMod = @import("../../common/bodySource.zig");
-const semanticsMod = @import("../http1/semantics.zig");
-const headersMod = @import("../../common/headers.zig");
+const clockMod = @import("../../common/root.zig").clock;
+const transportTls = @import("../tls/root.zig").transport;
+const tlsSession = @import("../tls/root.zig").session;
+const bodySourceMod = @import("../../common/http/root.zig").bodySource;
+const semanticsMod = @import("../http1/common/semantics.zig");
+const headersMod = @import("../../common/http/root.zig").headers;
 pub const BodySource = bodySourceMod.BodySource;
 pub const SliceReader = bodySourceMod.SliceReader;
 pub const CallbackReader = bodySourceMod.CallbackReader;
 
+/// HTTP/3 transport errors.
 pub const Error = error{
     HandshakeFailed,
     AlpnMismatch,
@@ -65,6 +64,7 @@ pub const Error = error{
 
 pub const Header = headersMod.Header;
 
+/// Represents HTTP/3 Response.
 pub const H3Response = struct {
     status: u16,
     headers: []Header,
@@ -72,6 +72,7 @@ pub const H3Response = struct {
     body: []u8,
     allocator: Allocator,
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *H3Response) void {
         freeHeaders(self.allocator, self.headers);
         freeHeaders(self.allocator, self.trailers);
@@ -87,6 +88,18 @@ fn freeHeaders(allocator: Allocator, headers: []Header) void {
     allocator.free(headers);
 }
 
+/// Streaming response sink for HTTP/3 requests. When attached to a request,
+/// response headers, chunks, trailers, and informational responses are delivered
+/// incrementally without buffering the body in memory.
+pub const ResponseSink = struct {
+    ctx: ?*anyopaque = null,
+    onInformational: ?*const fn (ctx: ?*anyopaque, sid: u64, status: u16, fields: []const h3qpack.FieldLine) void = null,
+    onHeaders: ?*const fn (ctx: ?*anyopaque, sid: u64, status: u16, fields: []const h3qpack.FieldLine) anyerror!void = null,
+    onData: ?*const fn (ctx: ?*anyopaque, sid: u64, data: []const u8) anyerror!void = null,
+    onTrailers: ?*const fn (ctx: ?*anyopaque, sid: u64, fields: []const h3qpack.FieldLine) anyerror!void = null,
+    onComplete: ?*const fn (ctx: ?*anyopaque, sid: u64) void = null,
+};
+
 /// Accumulates one response stream's events. Field strings and body
 /// bytes are copied because the H3 callback slices are borrowed.
 const RespState = struct {
@@ -96,15 +109,22 @@ const RespState = struct {
     trailers: std.ArrayList(Header) = .empty,
     body: std.ArrayList(u8) = .empty,
     headerBytes: usize = 0,
+    /// Maximum bytes. Defaults to `64 * 1024 * 1024`.
     maxBytes: usize = 64 * 1024 * 1024,
+    /// Maximum header. Defaults to `1024 * 1024`.
     maxHeader: usize = 1024 * 1024,
     done: bool = false,
     failed: bool = false,
     overflow: bool = false,
     oom: bool = false,
     resetCode: ?u64 = null,
+    /// Optional HTTP/3 Error. Defaults to `null`.
     h3Error: ?h3frame.H3Error = null,
     goawayRejected: bool = false,
+    /// Optional incremental sink; when set, body bytes bypass `body`.
+    sink: ?ResponseSink = null,
+    /// Error returned by a streaming sink callback (triggers cancellation).
+    sinkError: ?anyerror = null,
 
     fn deinit(self: *RespState, allocator: Allocator) void {
         for (self.headers.items) |h| {
@@ -120,16 +140,26 @@ const RespState = struct {
         self.body.deinit(allocator);
     }
 };
+/// HTTP/3 client over an established QUIC connection.
 pub const Client = struct {
     allocator: Allocator,
     ep: *quicEp.Endpoint,
+    /// HTTP/3.
     h3: h3conn.Connection,
     controlDone: bool = false,
+    /// Responses keyed by stream ID.
     responses: std.AutoHashMap(u64, RespState),
+    /// Maximum bytes. Defaults to `64 * 1024 * 1024`.
     maxBytes: usize = 64 * 1024 * 1024,
+    /// Maximum header. Defaults to `1024 * 1024`.
     maxHeader: usize = 1024 * 1024,
     ioError: ?anyerror = null,
+    /// Optional callback invoked when a 1xx informational response arrives.
+    onInformational: ?*const fn (ctx: ?*anyopaque, sid: u64, status: u16, fields: []const h3qpack.FieldLine) void = null,
+    /// Opaque context pointer passed to `onInformational`.
+    informationalCtx: ?*anyopaque = null,
 
+    /// Creates a new `Client` from `ep`.
     pub fn init(allocator: Allocator, ep: *quicEp.Endpoint) Client {
         return .{
             .allocator = allocator,
@@ -139,6 +169,7 @@ pub const Client = struct {
         };
     }
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *Client) void {
         var it = self.responses.valueIterator();
         while (it.next()) |r| r.deinit(self.allocator);
@@ -146,6 +177,7 @@ pub const Client = struct {
         self.h3.deinit();
     }
 
+    /// Connects HTTP/3 client callbacks to the QUIC connection.
     pub fn wireCallbacks(self: *Client) void {
         self.h3.cbs = .{
             .ctx = self,
@@ -197,7 +229,22 @@ pub const Client = struct {
         const self: *Client = @ptrCast(@alignCast(ctx.?));
         const r = self.responses.getPtr(sid) orelse return;
         if (r.failed) return;
-        if (interim) return; // 1xx metadata is informational only.
+        if (interim) {
+            var infoStatus: u16 = 0;
+            for (fields) |f| {
+                if (std.mem.eql(u8, f.name, ":status")) {
+                    infoStatus = std.fmt.parseInt(u16, f.value, 10) catch 0;
+                    break;
+                }
+            }
+            if (infoStatus >= 100 and infoStatus < 200) {
+                if (r.sink) |s| {
+                    if (s.onInformational) |cb| cb(s.ctx, sid, infoStatus, fields);
+                }
+                if (self.onInformational) |cb| cb(self.informationalCtx, sid, infoStatus, fields);
+            }
+            return;
+        }
 
         var status: ?[]const u8 = null;
         for (fields) |f| {
@@ -211,6 +258,15 @@ pub const Client = struct {
             r.failed = true;
             return;
         };
+        if (r.sink) |s| {
+            if (s.onHeaders) |cb| {
+                cb(s.ctx, sid, r.status, fields) catch |err| {
+                    r.failed = true;
+                    r.sinkError = err;
+                };
+            }
+            return;
+        }
         self.copyFields(r, &r.headers, fields);
     }
 
@@ -218,6 +274,15 @@ pub const Client = struct {
         const self: *Client = @ptrCast(@alignCast(ctx.?));
         const r = self.responses.getPtr(sid) orelse return;
         if (r.failed) return;
+        if (r.sink) |s| {
+            if (s.onData) |cb| {
+                cb(s.ctx, sid, data) catch |err| {
+                    r.failed = true;
+                    r.sinkError = err;
+                };
+            }
+            return;
+        }
         if (data.len > r.maxBytes -| r.body.items.len) {
             r.overflow = true;
             return;
@@ -231,6 +296,15 @@ pub const Client = struct {
         const self: *Client = @ptrCast(@alignCast(ctx.?));
         const r = self.responses.getPtr(sid) orelse return;
         if (r.failed) return;
+        if (r.sink) |s| {
+            if (s.onTrailers) |cb| {
+                cb(s.ctx, sid, fields) catch |err| {
+                    r.failed = true;
+                    r.sinkError = err;
+                };
+            }
+            return;
+        }
         self.copyFields(r, &r.trailers, fields);
     }
 
@@ -238,6 +312,9 @@ pub const Client = struct {
         const self: *Client = @ptrCast(@alignCast(ctx.?));
         const r = self.responses.getPtr(sid) orelse return;
         r.done = true;
+        if (r.sink) |s| {
+            if (s.onComplete) |cb| cb(s.ctx, sid);
+        }
     }
 
     fn onH3Error(ctx: ?*anyopaque, sid: u64, code: h3frame.H3Error) void {
@@ -412,7 +489,7 @@ pub const Client = struct {
         _ = try self.ep.flush(dest);
 
         const sid = try self.h3.openRequestStream();
-        errdefer self.discardResponse(sid);
+        errdefer self.cancelRequest(sid, dest);
         try self.responses.put(sid, .{
             .sid = sid,
             .maxBytes = @min(maxBytes, 64 * 1024 * 1024),
@@ -478,6 +555,12 @@ pub const Client = struct {
             const hasKnownZeroLen = bs.contentLength != null and bs.contentLength.? == 0;
 
             if (hasKnownZeroLen) {
+                // A declared zero length is still a contract to verify. Do
+                // not silently discard bytes from a faulty or adversarial
+                // source just because this path can send HEADERS immediately.
+                var probe: [1]u8 = undefined;
+                const produced = bs.read(&probe) catch |e| return e;
+                if (produced != 0) return error.ProtocolViolation;
                 const rawTrailers = try bs.getTrailers(a);
                 defer if (rawTrailers) |t| a.free(t);
                 if (rawTrailers != null and rawTrailers.?.len > 0) {
@@ -488,7 +571,7 @@ pub const Client = struct {
                         qtrailers.deinit(a);
                     }
                     for (rawTrailers.?) |th| {
-                        if (!semanticsMod.trailerAllowed(th.name)) continue;
+                        if (!semanticsMod.trailerAllowed(th.name)) return error.ProtocolViolation;
                         const lower = try a.alloc(u8, th.name.len);
                         for (th.name, 0..) |c, i| lower[i] = std.ascii.toLower(c);
                         try qtrailers.append(a, .{ .name = lower, .value = th.value });
@@ -512,13 +595,13 @@ pub const Client = struct {
 
                 while (true) {
                     const nRead = bs.read(&readBuf) catch |e| return e;
+                    if (nRead > readBuf.len) return error.ProtocolViolation;
                     if (nRead > 0) {
+                        const nextTotal = std.math.add(u64, totalProduced, nRead) catch return error.ProtocolViolation;
                         if (bs.contentLength) |expected| {
-                            if (totalProduced + nRead > expected) {
-                                return error.ProtocolViolation;
-                            }
+                            if (nextTotal > expected) return error.ProtocolViolation;
                         }
-                        totalProduced += nRead;
+                        totalProduced = nextTotal;
 
                         var fh: [16]u8 = undefined;
                         const fhLen = try h3frame.encodeFrameHeader(&fh, @backingInt(h3frame.FrameType.data), nRead);
@@ -539,7 +622,7 @@ pub const Client = struct {
                                 qtrailers.deinit(a);
                             }
                             for (rawTrailers.?) |th| {
-                                if (!semanticsMod.trailerAllowed(th.name)) continue;
+                                if (!semanticsMod.trailerAllowed(th.name)) return error.ProtocolViolation;
                                 const lower = try a.alloc(u8, th.name.len);
                                 for (th.name, 0..) |c, i| lower[i] = std.ascii.toLower(c);
                                 try qtrailers.append(a, .{ .name = lower, .value = th.value });
@@ -594,7 +677,7 @@ pub const Client = struct {
         dest: std.Io.net.IpAddress,
         deadlineMs: u64,
     ) !H3Response {
-        errdefer self.discardResponse(sid);
+        errdefer self.cancelRequest(sid, dest);
         const start: u64 = @intCast(clockMod.monotonicMillis(self.ep.io));
         while (true) {
             if (self.h3.fatalError != null) return error.ProtocolViolation;
@@ -602,15 +685,8 @@ pub const Client = struct {
             const r = self.responses.getPtr(sid) orelse return error.ProtocolViolation;
             if (r.oom) return error.OutOfMemory;
             if (r.overflow) return error.ResponseTooLarge;
+            if (r.sinkError) |err| return err;
             if (r.failed) {
-                if (r.resetCode) |_| {
-                    const resetNow: u64 = @intCast(clockMod.monotonicMillis(self.ep.io));
-                    self.h3.resetStream(self.ep.conn, sid, .requestCancelled, resetNow) catch {};
-                    // Cancellation feedback must be sent promptly after the
-                    // local reset so the peer can release QPACK references.
-                    self.h3.pumpQpack(self.ep.conn, resetNow) catch {};
-                    _ = self.ep.flush(dest) catch {};
-                }
                 return error.ProtocolViolation;
             }
             if (r.done) break;
@@ -659,6 +735,7 @@ pub const Client = struct {
         return out;
     }
 
+    /// Frees responses.
     pub fn freeResponses(self: *Client, responses: []H3Response) void {
         for (responses) |*r| r.deinit();
         self.allocator.free(responses);
@@ -715,12 +792,61 @@ pub const Client = struct {
         return self.waitResponse(sid, pump, dest, deadlineMs);
     }
 
+    /// Executes a bidirectional streaming HTTP/3 exchange where response
+    /// informational headers, final headers, body chunks, and trailers are
+    /// delivered directly to `sink` without buffering the response body.
+    /// Returns the final HTTP status code once the stream completes.
+    pub fn requestStreamed(
+        self: *Client,
+        method: []const u8,
+        scheme: []const u8,
+        authority: []const u8,
+        path: []const u8,
+        extra: []const Header,
+        bodySource: ?BodySource,
+        sink: ResponseSink,
+        pump: *quicEp.Pump,
+        dest: std.Io.net.IpAddress,
+        deadlineMs: u64,
+    ) !u16 {
+        const sid = try self.startRequestStreaming(
+            method,
+            scheme,
+            authority,
+            path,
+            extra,
+            bodySource,
+            pump,
+            dest,
+            deadlineMs,
+            0,
+        );
+        if (self.responses.getPtr(sid)) |r| r.sink = sink;
+        var resp = try self.waitResponse(sid, pump, dest, deadlineMs);
+        defer resp.deinit();
+        return resp.status;
+    }
+
     fn discardResponse(self: *Client, sid: u64) void {
         if (self.responses.fetchRemove(sid)) |kv| {
             var r = kv.value;
             r.deinit(self.allocator);
         }
         self.h3.discardRequestStream(sid);
+    }
+
+    /// Resets an unfinished request before releasing its protocol state. A
+    /// timeout, body producer error, or invalid trailer must not leave a
+    /// partially sent request stream open on a reusable QUIC connection.
+    fn cancelRequest(self: *Client, sid: u64, dest: std.Io.net.IpAddress) void {
+        const isComplete = if (self.responses.get(sid)) |response| response.done else true;
+        if (!isComplete) {
+            const now: u64 = @intCast(clockMod.monotonicMillis(self.ep.io));
+            self.h3.resetStream(self.ep.conn, sid, .requestCancelled, now) catch {};
+            self.h3.pumpQpack(self.ep.conn, now) catch {};
+            _ = self.ep.flush(dest) catch {};
+        }
+        self.discardResponse(sid);
     }
 
     fn toResponse(self: *Client, sid: u64) !H3Response {
@@ -759,6 +885,7 @@ pub const PooledConn = struct {
     pump: quicEp.Pump,
     client: *Client,
     dest: std.Io.net.IpAddress,
+    /// Time the connection was created, in milliseconds.
     createdAtMs: i64,
     id: usize,
     handshakeCount: u32 = 1,
@@ -774,8 +901,10 @@ pub const PooledConn = struct {
         // supplied by `quic.Connection.Config`.
         .quic = z.withDefault(quicConn.ConfigSchema, .{}),
     }, .{});
+    /// HTTP/3 connection verification and session options.
     pub const ConnectOptions = ConnectOptionsSchema.Value;
 
+    /// Opens a connection.
     pub fn connect(
         allocator: Allocator,
         io: std.Io,
@@ -784,6 +913,11 @@ pub const PooledConn = struct {
         dest: std.Io.net.IpAddress,
         opts: ConnectOptions,
     ) !*PooledConn {
+        {
+            var scratch: [4096]u8 = undefined;
+            const issue = z.checkFirst(ConnectOptionsSchema, opts, &scratch, .{}) catch return error.InvalidConfig;
+            if (issue != null) return error.InvalidConfig;
+        }
         _ = port;
         const self = try allocator.create(PooledConn);
         errdefer allocator.destroy(self);
@@ -846,6 +980,7 @@ pub const PooledConn = struct {
         return self;
     }
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *PooledConn) void {
         // Tell the peer this session is ending instead of vanishing at the
         // transport layer: a UDP peer otherwise has to wait out its idle
@@ -863,6 +998,7 @@ pub const PooledConn = struct {
         self.allocator.destroy(self);
     }
 
+    /// Reports whether reusable.
     pub fn isReusable(self: *PooledConn) bool {
         // Drain any incoming datagrams with zero timeout to catch peer CONNECTION_CLOSE
         const nowMs: u64 = @intCast(clockMod.monotonicMillis(self.io));
@@ -891,6 +1027,7 @@ pub const PooledConn = struct {
         return true;
     }
 
+    /// Sends a complete HTTP/3 request and returns the decoded response.
     pub fn request(
         self: *PooledConn,
         method: []const u8,
@@ -916,6 +1053,7 @@ pub const PooledConn = struct {
         );
     }
 
+    /// Starts a streaming HTTP/3 request and returns a response handle.
     pub fn requestStreaming(
         self: *PooledConn,
         method: []const u8,
@@ -938,6 +1076,34 @@ pub const PooledConn = struct {
             self.dest,
             deadlineMs,
             maxBytes,
+        );
+    }
+
+    /// Executes a bidirectional streaming HTTP/3 exchange over this pooled
+    /// QUIC connection, delivering response chunks directly to `sink` without
+    /// buffering the entire body.
+    pub fn requestStreamed(
+        self: *PooledConn,
+        method: []const u8,
+        scheme: []const u8,
+        authority: []const u8,
+        path: []const u8,
+        extra: []const Header,
+        bodySource: ?BodySource,
+        sink: ResponseSink,
+        deadlineMs: u64,
+    ) !u16 {
+        return self.client.requestStreamed(
+            method,
+            scheme,
+            authority,
+            path,
+            extra,
+            bodySource,
+            sink,
+            &self.pump,
+            self.dest,
+            deadlineMs,
         );
     }
 };
@@ -979,6 +1145,134 @@ test "http3 response collector caps header bytes and copies fields" {
     };
     Client.onHeaders(&client, 0, &more, false);
     try std.testing.expect(r.overflow);
+}
+
+test "http3 client delivers multiple 1xx informational responses before final response" {
+    const a = std.testing.allocator;
+    const Tracker = struct {
+        infos: [4]u16 = .{ 0, 0, 0, 0 },
+        count: usize = 0,
+        fn onInfo(ctx: ?*anyopaque, _: u64, status: u16, _: []const h3qpack.FieldLine) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.count < self.infos.len) self.infos[self.count] = status;
+            self.count += 1;
+        }
+    };
+    var tracker = Tracker{};
+    var endpoint: quicEp.Endpoint = undefined;
+    var client = Client.init(a, &endpoint);
+    defer client.deinit();
+    client.onInformational = Tracker.onInfo;
+    client.informationalCtx = &tracker;
+    try client.responses.put(0, .{ .sid = 0 });
+
+    const info100 = [_]h3qpack.FieldLine{.{ .name = ":status", .value = "100" }};
+    const info103 = [_]h3qpack.FieldLine{
+        .{ .name = ":status", .value = "103" },
+        .{ .name = "link", .value = "</style.css>; rel=preload; as=style" },
+    };
+    const final200 = [_]h3qpack.FieldLine{.{ .name = ":status", .value = "200" }};
+
+    Client.onHeaders(&client, 0, &info100, true);
+    Client.onHeaders(&client, 0, &info103, true);
+    try std.testing.expectEqual(@as(u16, 0), client.responses.getPtr(0).?.status);
+    Client.onHeaders(&client, 0, &final200, false);
+
+    try std.testing.expectEqual(@as(usize, 2), tracker.count);
+    try std.testing.expectEqual(@as(u16, 100), tracker.infos[0]);
+    try std.testing.expectEqual(@as(u16, 103), tracker.infos[1]);
+    try std.testing.expectEqual(@as(u16, 200), client.responses.getPtr(0).?.status);
+}
+
+test "http3 response sink streams chunks incrementally without buffering body" {
+    const a = std.testing.allocator;
+    const SinkCtx = struct {
+        infos: usize = 0,
+        status: u16 = 0,
+        bytes: usize = 0,
+        chunks: usize = 0,
+        trailers: usize = 0,
+        completed: bool = false,
+        fn onInfo(ctx: ?*anyopaque, _: u64, st: u16, _: []const h3qpack.FieldLine) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (st == 103) self.infos += 1;
+        }
+        fn onHdrs(ctx: ?*anyopaque, _: u64, st: u16, _: []const h3qpack.FieldLine) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.status = st;
+        }
+        fn onData(ctx: ?*anyopaque, _: u64, data: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.bytes += data.len;
+            self.chunks += 1;
+        }
+        fn onTrl(ctx: ?*anyopaque, _: u64, fields: []const h3qpack.FieldLine) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.trailers += fields.len;
+        }
+        fn onDone(ctx: ?*anyopaque, _: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.completed = true;
+        }
+    };
+    var sc = SinkCtx{};
+    var endpoint: quicEp.Endpoint = undefined;
+    var client = Client.init(a, &endpoint);
+    defer client.deinit();
+    try client.responses.put(0, .{
+        .sid = 0,
+        .maxBytes = 0,
+        .sink = .{
+            .ctx = &sc,
+            .onInformational = SinkCtx.onInfo,
+            .onHeaders = SinkCtx.onHdrs,
+            .onData = SinkCtx.onData,
+            .onTrailers = SinkCtx.onTrl,
+            .onComplete = SinkCtx.onDone,
+        },
+    });
+
+    const info103 = [_]h3qpack.FieldLine{.{ .name = ":status", .value = "103" }};
+    const final200 = [_]h3qpack.FieldLine{.{ .name = ":status", .value = "200" }};
+    const trls = [_]h3qpack.FieldLine{.{ .name = "x-digest", .value = "abc" }};
+
+    Client.onHeaders(&client, 0, &info103, true);
+    Client.onHeaders(&client, 0, &final200, false);
+    Client.onData(&client, 0, "hello ");
+    Client.onData(&client, 0, "streaming world");
+    Client.onTrailers(&client, 0, &trls);
+    Client.onMessageEnd(&client, 0);
+
+    const r = client.responses.getPtr(0).?;
+    try std.testing.expectEqual(@as(usize, 0), r.body.items.len);
+    try std.testing.expectEqual(@as(usize, 0), r.headers.items.len);
+    try std.testing.expectEqual(@as(usize, 0), r.trailers.items.len);
+    try std.testing.expectEqual(@as(usize, 1), sc.infos);
+    try std.testing.expectEqual(@as(u16, 200), sc.status);
+    try std.testing.expectEqual(@as(usize, 21), sc.bytes);
+    try std.testing.expectEqual(@as(usize, 2), sc.chunks);
+    try std.testing.expectEqual(@as(usize, 1), sc.trailers);
+    try std.testing.expect(sc.completed);
+}
+
+test "http3 response sink error cancels stream cleanly" {
+    const a = std.testing.allocator;
+    const FailCtx = struct {
+        fn onData(_: ?*anyopaque, _: u64, _: []const u8) anyerror!void {
+            return error.StreamCancelled;
+        }
+    };
+    var endpoint: quicEp.Endpoint = undefined;
+    var client = Client.init(a, &endpoint);
+    defer client.deinit();
+    try client.responses.put(0, .{
+        .sid = 0,
+        .sink = .{ .onData = FailCtx.onData },
+    });
+    Client.onData(&client, 0, "payload");
+    const r = client.responses.getPtr(0).?;
+    try std.testing.expect(r.failed);
+    try std.testing.expectEqual(@as(?anyerror, error.StreamCancelled), r.sinkError);
 }
 
 /// Maps QUIC/driver failures onto the H3 error set, preserving the

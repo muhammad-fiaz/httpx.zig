@@ -1,0 +1,41 @@
+---
+title: XML-RPC
+description: Recursive XML-RPC Value parser and serializer with int, boolean, string, double, array, struct, faults, and HTTP client/server.
+keywords:
+  - "httpx.zig"
+  - "XML-RPC"
+  - "Value"
+  - "fault"
+---
+
+`httpx.rpc.xmlrpc` implements XML-RPC method calls, responses, faults, recursive `Value` parsing (`int`/`i4`, `boolean`, `string`, `double`, `array`, `struct`), and HTTP client/server dispatching.
+
+## Serialization flow
+
+```mermaid
+flowchart LR
+    V["xmlrpc.Value"] -->|"formatCall / writeValue"| X["XML Payload"]
+    X -->|"HTTP POST"| D["xmlrpc.Dispatcher"]
+    D -->|"parseValue -> handler -> formatResponse"| R["XML Response / Fault"]
+```
+
+## Sample XML payloads
+
+**Method call**
+
+```xml
+<?xml version="1.0"?><methodCall><methodName>ping</methodName><params></params></methodCall>
+```
+
+**Fault detection**
+
+`xmlrpc.isFault(xmlBody)` returns `true` when the response contains `<fault>`.
+
+## Ownership and cleanup
+
+Values returned by `parseValue(allocator, xml)` allocate nested slices for strings, arrays, and struct members. Always release them with `freeValue(allocator, value)`. Dispatchers are released with `defer dispatcher.deinit()`.
+
+## Related documentation
+
+- [RPC overview](/httpx.zig/docs/protocols/rpc/)
+- [XML parsing](/httpx.zig/docs/parsing/xml/)

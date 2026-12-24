@@ -1,0 +1,132 @@
+---
+title: TLS and Certificates
+description: Configure HTTPS verification, custom CA bundles, mutual TLS client certificates, ALPN, and TLS 1.3 session resumption.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "TLS and Certificates"
+  - "client"
+  - "verify"
+  - "caBundle"
+  - "caPem"
+  - "client.session"
+  - "NewSessionTicket"
+---
+
+HTTPS requests require TLS configuration. By default the client verifies peers against the system CA bundle (`verify = .caBundle`) and rejects truncated TLS streams. TLS is negotiated by the native engine (no `std.crypto.tls` fallback); TLS 1.3 is the default and native TLS 1.2 supports ECDHE-ECDSA and ECDHE-RSA suites.
+
+## Verification modes
+
+```zig
+var client = httpx.Client.init(allocator, io, .{
+    .tls = .{
+        .verify = .caBundle,
+    },
+});
+defer client.deinit();
+```
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="ClientTlsOptions" />
+
+## Custom CA certificate
+
+Provide a PEM string for a private CA:
+
+```zig
+var res = try client.get("https://127.0.0.1:8443/health", .{
+    .tls = .{
+        .verify = .caBundle,
+        .caPem = demoCertPem,
+    },
+});
+defer res.deinit();
+```
+
+Or pass a parsed `*std.crypto.Certificate.Bundle` as `.caBundle`.
+
+## TLS version selection
+
+Select or bound the native TLS version per client or request. Both default to TLS 1.3.
+
+```zig
+.tls = .{
+    .verify = .caBundle,
+    .minVersion = .tls12,
+    .maxVersion = .tls13,
+}
+```
+
+TLS 1.2 supports ECDSA P-256 and RSA (up to 4096-bit) server certificates, session-ID resumption, and RFC 5077 session tickets. The unified TLS client and the high-level HTTP client cache automatically offer and capture TLS 1.2 tickets for HTTPS over HTTP/1.1 and HTTP/2. TLS 1.3 ticket resumption and 0-RTT early data support all three TLS 1.3 cipher suites, including AES-256-GCM/SHA-384 with SHA-384 early secret derivation. See [tracked TLS limitations](/httpx.zig/docs/protocols/tls/#tracked-tls-limitations) for the full list, including extra signature schemes and the pending independent security review.
+
+## Mutual TLS (mTLS)
+
+Supply a client certificate chain and its private key as PEM strings:
+
+```zig
+.tls = .{
+    .verify = .caBundle,
+    .caPem = caCertPem,
+    .clientCertPem = clientCertPem,
+    .clientKeyPem = clientKeyPem,
+},
+```
+
+The TLS client engine (`httpx.tls`) parses X.509 certificates and validates the handshake signature, validity window, and key usage. Invalid or expired peer certificates fail the connection.
+
+## ALPN and protocol selection
+
+TLS connections negotiate ALPN. With `.http2 = true` the client offers `h2` and `http/1.1`; for HTTP/3 the QUIC transport negotiates HTTP/3 directly. `.httpVersion = .http2` forces HTTP/2, while `.auto` chooses based on enabled protocols and negotiated ALPN.
+
+```zig
+var res = try client.get("https://example.com/", .{
+    .httpVersion = .http2,
+    .tls = .{ .verify = .caBundle },
+});
+defer res.deinit();
+```
+
+## TLS 1.3 session resumption and 0-RTT
+
+The client caches TLS sessions per origin and ALPN policy (`client.session`). On a cold handshake the server's `NewSessionTicket` is stored. After closing idle connections, a later handshake can resume and send early data when the server accepts it.
+
+```zig
+var res1 = try client.get("https://127.0.0.1:8443/initial", .{
+    .httpVersion = .http3,
+    .tls = .{ .verify = .caBundle, .caPem = demoCertPem },
+});
+defer res1.deinit();
+
+client.close();
+
+var res2 = try client.get("https://127.0.0.1:8443/early-data", .{
+    .httpVersion = .http3,
+    .tls = .{ .verify = .caBundle, .caPem = demoCertPem },
+    .earlyData = .{ .enabled = true },
+});
+defer res2.deinit();
+```
+
+Early-data defaults are conservative: `.enabled = false` and `.allowUnsafeMethods = false`. Enable only for replay-safe operations. See [HTTP/3 and QUIC](/httpx.zig/docs/protocols/http3-and-quic/) and [TLS protocol](/httpx.zig/docs/protocols/tls/).
+
+## TLS 1.2 session tickets
+
+RFC 5077 TLS 1.2 tickets work through both the low-level API and the unified paths. `httpx.tls.tls12.client.connect(...)` sends the empty `session_ticket` extension by default, captures a server ticket in `exportSession()` (`tls12.client.ClientSession`), and offers it on a later connection with `.resumeSession = &session`. The unified `httpx.tls.Client` accepts `.tls12Session` and exposes `takeCapturedTls12Session()`, including when it negotiates TLS 1.2 from a combined TLS 1.3/1.2 ClientHello. The TLS 1.2 server issues, renews, and accepts tickets when `ticketKeys` is configured; the unified server forwards `ticketKeys` and `ticketLifetimeSecs` to TLS 1.2 connections. HTTPS requests over HTTP/1.1 and HTTP/2 reuse TLS 1.2 tickets automatically through `client.session`; TLS 1.2 tickets do not support 0-RTT.
+
+## Session inspection
+
+`client.session.cache(host, port, .{ .alpn = "h2" })` returns an owned cached TLS 1.3 session or `null`; `client.session.store(...)` stores one. `client.session.cacheTls12(host, port, .{ .alpn = "http/1.1" })` and `client.session.storeTls12(...)` inspect or populate the TLS 1.2 ticket cache. Use `client.session.deinit()` only if you own a standalone `Session`.
+
+## Low-level TLS client
+
+For direct TLS control, `httpx.tls.Client.init(allocator, io, config)` connects over a socket and returns a `Connection` with `read`, `writeAll`, `alpn()`, `resumed()`, `takeCapturedSession()`, `takeCapturedTls12Session()`, `version()`, and `deinit()`. The high-level client uses the same engine internally.
+
+## Next steps
+
+- [Proxies](/httpx.zig/docs/client/proxies/)
+- [TLS protocol reference](/httpx.zig/docs/protocols/tls/)
+- [HTTPS example](/httpx.zig/docs/examples/protocols/)
+
+## Source
+
+- [HTTP client (`src/client/http/core.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/core.zig)
+- [Request builder (`src/client/http/request.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/request.zig)

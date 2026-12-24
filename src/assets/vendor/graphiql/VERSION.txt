@@ -1,0 +1,44 @@
+graphiql 6.1.1
+Source: https://registry.npmjs.org/graphiql/-/graphiql-6.1.1.tgz
+Release: https://github.com/graphql/graphiql/releases/tag/graphiql%406.1.1
+Project: https://github.com/graphql/graphiql
+Package: graphiql 6.1.1
+Runtime: react 19.3.1, react-dom 19.3.1, graphql 17.1.0, monaco-editor 0.58.0,
+         monaco-graphql 2.0.1, @graphiql/react 1.2.0, @graphiql/toolkit 1.1.0
+License: MIT (see LICENSE)
+Built with bun (esbuild IIFE):
+  bun add graphiql@6.1.1 react@19.3.1 react-dom@19.3.1 graphql@17.1.0 \
+    monaco-editor@0.58.0 monaco-graphql@2.0.1 @graphiql/toolkit@1.1.0
+  bun build entry.js --outdir=out --minify --target browser --format iife \
+    --define 'import.meta.url=document.baseURI'
+  cp out/entry.js graphiql.js
+  cp out/entry.css graphiql.css
+  cp out/codicon-jdswhhtn.ttf codicon-jdswhhtn.ttf
+  bun build node_modules/monaco-editor/esm/vs/editor/editor.worker.js --outfile=editor.worker.js --minify --target browser
+  bun build node_modules/monaco-editor/esm/vs/language/json/json.worker.js --outfile=json.worker.js --minify --target browser
+  bun build node_modules/monaco-graphql/esm/graphql.worker.js --outfile=graphql.worker.js --minify --target browser
+Files vendored:
+- graphiql.js (IIFE bundle; sets window.renderGraphiQL(element, options) where options are
+  { endpoint, defaultQuery?, editorTheme?, headers?, shouldPersistHeaders?,
+  inputValueDeprecation?, schemaDescription?, isHeadersEditorEnabled? }; headers is a JSON
+  object merged over Content-Type: application/json for every request)
+- graphiql.css (bundle CSS; graphiql/style.css aggregate stylesheet with GraphiQL, default
+  plugin, and Monaco styles; codicon font referenced by relative URL)
+- codicon-jdswhhtn.ttf (Monaco icon font referenced by graphiql.css)
+- editor.worker.js (Monaco editor module worker)
+- json.worker.js (Monaco JSON language module worker)
+- graphql.worker.js (monaco-graphql language service module worker)
+- LICENSE (upstream MIT license)
+Notes:
+- The upstream graphiql npm package ships React components, not a standalone browser build.
+  entry.js imports graphiql, @graphiql/toolkit, and the aggregate graphiql/style.css
+  stylesheet (which includes @graphiql/react and default plugin styles), then renders
+  GraphiQL into the supplied element.
+- entry.js uses @graphiql/toolkit createTransport (GraphiQL 6 transport API) and lowercases
+  configured header names so they override the toolkit defaults instead of duplicating them.
+- entry.js configures globalThis.MonacoEnvironment.getWorker to load the three local module
+  workers from document.baseURI and maps the legacy string editorTheme option to GraphiQL 6's
+  { dark, light } object.
+- Monaco worker URLs are resolved with --define import.meta.url=document.baseURI because a classic
+  IIFE script cannot use import.meta. The served page pins <base> to the GraphiQL route so the
+  workers load from the mounted asset paths.

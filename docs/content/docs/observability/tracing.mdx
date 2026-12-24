@@ -1,0 +1,79 @@
+---
+title: Tracing
+description: Zero-allocation W3C Trace Context Level 1 (traceparent) parsing and formatting in httpx.observability.trace.
+keywords:
+  - "httpx.zig"
+  - "W3C Trace Context"
+  - "traceparent"
+  - "observability"
+---
+
+`httpx.observability.trace` provides zero-allocation parsing and formatting for W3C Trace Context Level 1 `traceparent` headers (`00-<32 lower hex trace-id>-<16 lower hex parent-id>-<2 lower hex flags>`, 55 ASCII bytes).
+
+## Imports and constants
+
+- `const trace = httpx.observability.trace;`
+- `trace.headerName`: `"traceparent"`
+- `trace.formattedLen`: `55`
+- `trace.parse(headerValue: []const u8) ParseError!Context`
+- `Context.isSampled(self) bool`
+- `Context.format(self, out: *[55]u8) []const u8`
+
+## `trace.Context` fields
+
+<auto-type-table path="../../../src/lib/schemas/core.ts" name="TraceContext" />
+
+## Complete example
+
+Parse an incoming `traceparent` header, inspect the sampling flag, and format it back into a fixed 55-byte stack buffer.
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    const trace = httpx.observability.trace;
+
+    const raw = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const ctx = try trace.parse(raw);
+
+    var out: [trace.formattedLen]u8 = undefined;
+    const formatted = ctx.format(&out);
+    std.debug.print("sampled={} {s}={s}\n", .{
+        ctx.isSampled(),
+        trace.headerName,
+        formatted,
+    });
+}
+```
+
+**Expected output**
+
+```bash
+sampled=true traceparent=00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+```
+
+**Explanation**
+
+`trace.parse` validates the exact 55-byte wire format, hyphen separators, lowercase hexadecimal encoding, version byte, and non-zero trace/parent IDs without allocating. `ctx.isSampled()` checks bit `0x01` of `ctx.flags`, and `ctx.format(&out)` writes the canonical lowercase header value into caller-owned stack memory.
+
+## Validation rules and errors
+
+`parse()` requires no allocator or `std.Io` and rejects invalid input with:
+
+- `error.InvalidLength` — lengths other than 55 bytes.
+- `error.InvalidFormat` — missing `-` separators or uppercase/non-hex characters.
+- `error.UnsupportedVersion` — version `0xff`.
+- `error.InvalidTraceId` — all-zero 16-byte `traceId`.
+- `error.InvalidParentId` — all-zero 8-byte `parentId`.
+
+## Ownership and cleanup
+
+Stateless: no allocator, no `std.Io`, and no `deinit()` are required. The slice returned by `format()` borrows the caller's `[55]u8` buffer.
+
+## Related documentation
+
+- [Observability overview](/httpx.zig/docs/observability/)
+- [Structured logging](/httpx.zig/docs/observability/logging/)
+- [Prometheus metrics](/httpx.zig/docs/observability/metrics/)
+- Source: [`src/observability/trace.zig`](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/observability/trace.zig)

@@ -1,0 +1,26 @@
+---
+import Layout from '@/layouts/Layout.astro';
+import { Home } from '@/components/home';
+import Footer from '@/components/Footer.astro';
+import NotFoundContent from '@/components/NotFoundContent.astro';
+import { source } from '@/lib/source';
+import { defaultKeywords, mergeKeywords, normalizePageHref, withBase } from '@/lib/shared';
+
+const routes = source.getPages().map((page) => ({
+  title: page.data.title,
+  description: page.data.description ?? '',
+  href: withBase(normalizePageHref(page.url)),
+}));
+---
+
+<Layout
+  title="Page Not Found (404)"
+  description="The requested httpx.zig documentation page could not be found. Search docs or browse all primary sections."
+  keywords={mergeKeywords(defaultKeywords, ['404', 'page not found', 'error'])}
+  noindex
+>
+  <Home client:load pathname={Astro.url.pathname} params={Astro.params}>
+    <NotFoundContent routes={routes} />
+  </Home>
+  <Footer />
+</Layout>

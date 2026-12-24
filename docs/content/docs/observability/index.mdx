@@ -1,0 +1,52 @@
+---
+title: Observability
+description: Structured logging, client and server event callbacks, Prometheus metrics, and runtime snapshots.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Observability"
+  - "observability"
+---
+
+The library never prints to stdout or stderr on its own. Connect logging callbacks, event callbacks, and metrics when you need runtime visibility.
+
+## Available primitives
+
+- **Structured logging (`httpx.logging`)**: `Logger`, `Level`, `Record`, `.logging.callback` in `Server.init()`.
+- **Client and server events**: `ClientEventCallback`, `ServerEventCallback`, and `server.setRequestObserver()`.
+- **Metrics registry (`httpx.metrics`)**: `Registry`, `Counter`, `Gauge`, `Histogram`, `ServerSnapshot`, and `server.metrics("/metrics")`.
+
+## Server metrics snapshot
+
+<auto-type-table path="../../../src/lib/schemas/core.ts" name="ServerMetricsSnapshot" />
+
+## Guides in this section
+
+<Cards>
+  <Card
+    title="Structured Logging"
+    description="Opt-in server log callbacks, severity levels, and log record types."
+    href="/httpx.zig/docs/observability/logging/"
+  />
+  <Card
+    title="Client and Server Events"
+    description="Client telemetry callbacks, server request observers, and custom error/status hooks."
+    href="/httpx.zig/docs/observability/events/"
+  />
+  <Card
+    title="Metrics"
+    description="Prometheus text exposition, counters, gauges, histograms, and runtime snapshots."
+    href="/httpx.zig/docs/observability/metrics/"
+  />
+</Cards>
+
+## Next steps
+
+- [Structured Logging](/httpx.zig/docs/observability/logging/)
+- [Client and Server Events](/httpx.zig/docs/observability/events/)
+- [Metrics](/httpx.zig/docs/observability/metrics/)
+
+## Source
+
+- [Logging (`src/observability/logging.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/observability/logging.zig)
+- [Metrics (`src/observability/metrics/registry.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/observability/metrics/registry.zig)

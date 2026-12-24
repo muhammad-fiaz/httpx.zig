@@ -1,8 +1,0 @@
-redoc 3.3.0
-Source: https://registry.npmjs.org/redoc/-/redoc-3.3.0.tgz
-File:   bundles/redoc.standalone.js
-Project: https://github.com/Redocly/redoc
-License: MIT
-Note:   ReDoc 3 ships an ES module (export { RedocStandalone, hydrate, init }).
-        src/web/docs/ui.zig loads it with <script type="module"> and calls init().
-Update: fetch the version-pinned npm tarball, copy bundles/redoc.standalone.js, bump this file.

@@ -1,0 +1,87 @@
+---
+title: DOM and CSS Selectors
+description: Query parsed HTML/XML trees with CSS selectors, inspect NodeHandle attributes and text, and mutate DOM nodes.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "DOM"
+  - "CSS Selectors"
+  - "NodeHandle"
+  - "NodeList"
+  - "select"
+  - "selectFirst"
+---
+
+Both `parseHtml` and `parseXml` return a `Document` backed by an internal DOM tree. Query elements with CSS selectors via `doc.select(selector)`, `doc.selectFirst(selector)`, or `doc.getElementById(id)`.
+
+## Supported CSS selectors
+
+- **Simple selectors**: tag (`h1`), class (`.post`), ID (`#content`), universal (`*`)
+- **Attribute selectors**: presence (`a[href]`) and exact value (`article[data-id=101]`)
+- **Combinators**: descendant (`nav a`), child (`main > article`), adjacent sibling (`h2 + p`), general sibling (`h2 ~ p`)
+- **Selector lists**: comma-separated groups (`h1, h2.subtitle`)
+- **Pseudo-classes**: structural and state pseudo-classes supported by `src/parsing/selector.zig`
+
+## Query and mutate nodes
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const html =
+        \\<main id="app">
+        \\  <article data-id="101">
+        \\    <h1 class="title">httpx.zig</h1>
+        \\    <a class="nav-link" href="/docs">Docs</a>
+        \\  </article>
+        \\</main>
+    ;
+
+    var doc = try httpx.parsing.init(allocator, .{}).parseHtml(html);
+    defer doc.deinit();
+
+    var links = try doc.select("main#app > article a.nav-link");
+    defer links.deinit();
+
+    var i: usize = 0;
+    while (i < links.len()) : (i += 1) {
+        var node = links.get(i).?;
+        std.debug.print("{s} -> {s}\n", .{ try node.text(), node.attr("href") orelse "" });
+        try node.setAttr("rel", "noopener");
+    }
+
+    if (try doc.selectFirst("h1.title")) |h1| {
+        std.debug.print("tag={s} text={s}\n", .{ h1.tag(), try h1.text() });
+    }
+}
+```
+
+```text
+Docs -> /docs
+tag=h1 text=httpx.zig
+```
+
+## Ownership and NodeHandle methods
+
+- `doc.select(selector)` returns a `NodeList` whose backing slice is owned by the caller; always call `defer links.deinit()`.
+- `NodeHandle` borrows from the `Document` arena and remains valid until `doc.deinit()`.
+- `NodeHandle` exposes `tag()`, `attr(name)`, `text()`, `innerHtml()`, `outerHtml()`, `parent()`, `children()`, and `setAttr(name, value)`.
+
+<auto-type-table path="../../../src/lib/schemas/core.ts" name="DocumentMethods" />
+
+## Next steps
+
+- [HTML Parsing](/httpx.zig/docs/parsing/html/)
+- [XML Parsing](/httpx.zig/docs/parsing/xml/)
+- [Networking and parsing examples](/httpx.zig/docs/examples/networking-and-parsing/)
+
+## Source
+
+- [CSS selector engine (`src/parsing/selector.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/parsing/selector.zig)
+- [DOM (`src/parsing/dom.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/parsing/dom.zig)

@@ -1,0 +1,84 @@
+---
+title: Proxies and SOCKS
+description: HTTP CONNECT, SOCKS4, SOCKS5, and SOCKS5h tunneling with authentication and remote DNS resolution.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Proxies and SOCKS"
+  - "networking"
+  - "CONNECT"
+  - "ProxyConfig"
+  - "std.Io"
+---
+
+`httpx.net` includes proxy tunneling implementations used by `httpx.Client` when `.proxy` is set on the client or on a request.
+
+<auto-type-table path="../../../src/lib/schemas/core.ts" name="ProxyUrlStrategy" />
+
+```mermaid
+flowchart LR
+    Url(["parseProxyUrl(url)"]) --> Kind{"ProxyKind"}
+    Kind -->|direct| LocalDns["Local DNS + tcp.connect"]
+    Kind -->|httpConnect| HttpTunnel["HTTP CONNECT + Proxy-Authorization"]
+    Kind -->|socks4 / socks4a| Socks4["httpx.net.socks4 (IPv4 or remote host)"]
+    Kind -->|socks5| Socks5Local["Local DNS + httpx.net.socks5"]
+    Kind -->|socks5h| Socks5Remote["httpx.net.socks5 (remoteDns = true)"]
+    HttpTunnel --> Tls["End-to-end TLS inside tunnel"]
+    Socks4 --> Tls
+    Socks5Local --> Tls
+    Socks5Remote --> Tls
+```
+
+## Client usage
+
+```zig
+var client = httpx.Client.init(allocator, io, .{
+    .proxy = "socks5h://user:pass@127.0.0.1:1080",
+});
+defer client.deinit();
+
+var res = try client.get("https://example.com/", .{});
+defer res.deinit();
+```
+
+Per-request overrides:
+
+```zig
+var res = try client.get("https://example.com/", .{
+    .proxy = "http://127.0.0.1:8080",
+});
+defer res.deinit();
+```
+
+## Authentication
+
+- HTTP proxy: `Proxy-Authorization: Basic ...` is generated from URL credentials.
+- SOCKS5: username/password authentication method (RFC 1929) is negotiated when credentials are present and the server requests authentication.
+
+## Behavior
+
+- Encrypted HTTPS destinations keep TLS end-to-end: the client tunnels raw bytes through the proxy and performs its own TLS handshake with the destination.
+- Proxy connection failures and invalid proxy URLs return errors without retrying unless the retry policy applies.
+- SOCKS5h sends the hostname to the proxy, so the local resolver is not used and DNS leaks are avoided.
+- Address type selection handles IPv4, IPv6, and domain names for SOCKS5.
+
+## Direct APIs
+
+The tunnel modules can be used directly:
+
+- `httpx.net.proxy`: proxy URL parsing (`ProxyUrl`, `DialStrategy`, `parseProxyUrl`) and HTTP CONNECT establishment.
+- `httpx.net.socks4`: SOCKS4/4a handshake and connect request (`connectWith(allocator, io, ConnectOptions)` with `.{}` defaults).
+- `httpx.net.socks5`: SOCKS5 greeting, authentication, connect request (`connectWith(allocator, io, ConnectOptions)` with `.{}` defaults), and reply parsing.
+
+Each helper takes explicit `std.Io` and returns typed errors. See `examples/client/proxy.zig` for a complete local proxy demonstration.
+
+## Next steps
+
+- [Client proxies](/httpx.zig/docs/client/proxies/)
+- [Sockets](/httpx.zig/docs/networking/sockets/)
+- [DNS](/httpx.zig/docs/networking/dns/)
+
+## Source
+
+- [Networking & DNS (`src/net/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/net/)
+- [TCP/UDP sockets (`src/sockets/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/sockets/)

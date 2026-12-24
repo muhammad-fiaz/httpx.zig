@@ -1,0 +1,75 @@
+---
+title: TCP and UDP Sockets
+description: Cross-platform socket wrappers over std.Io for TCP streams, listeners, and UDP datagrams.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "TCP and UDP Sockets"
+  - "networking"
+  - "std.Io"
+  - "Client"
+  - "Server"
+  - "Config"
+  - "net.address"
+---
+
+The socket layer lives in `src/sockets/` and is exported through the public facade:
+
+- `httpx.tcp`: TCP sockets and listeners.
+- `httpx.udp`: UDP sockets for datagram I/O (used by QUIC and DNS).
+- `httpx.sys`: platform-specific socket setup, error mapping, and handle helpers.
+
+All operations take a `std.Io` explicitly. No background I/O thread or global handle is hidden inside the socket types.
+
+## TCP
+
+`httpx.tcp` provides:
+
+- Socket creation, connect, bind, listen, accept, read, write/writeAll, close, and shutdown helpers.
+- Listener with accept loops and an `io`-driven poll/wait model.
+- Configurable socket options (reuse address, no-delay, non-blocking mode, deadlines) through `.{}` config schemas.
+- Cross-platform behavior for Linux, Windows (Winsock), macOS, and BSDs.
+
+The high-level `Client` and `Server` use `httpx.tcp` internally. Use it directly when you need a custom protocol or a loopback test without HTTP.
+
+```zig
+// Local TCP example pattern (see examples/networking/tcpLocal.zig for the complete program)
+// create a socket with an explicit allocator and io, connect, write, read, close
+```
+
+## UDP
+
+`httpx.udp` provides datagram sockets with `Config` options, bind/connect, send/receive, and close. QUIC (`httpx.quic`) and the DNS resolver use UDP directly. `examples/networking/udpLocal.zig` demonstrates a local UDP exchange.
+
+`receiveTimeout(buf, timeout)` bounds a datagram receive with a readiness poll. On Windows the `std.Io.net` socket is an AFD-backed handle rather than a Winsock socket, so the poll cannot time out and the call reports `error.TimeoutUnsupported`; deadline-driven code there should receive on a QUIC pump reader thread instead of calling it where a quiet peer could stall the caller.
+
+## System layer
+
+`httpx.sys` wraps platform differences:
+
+- Winsock startup and cleanup (`sys.startup()` / `sys.deinit()` on Windows).
+- Socket handles, error codes mapped to portable Zig errors, and close helpers.
+- Socket address conversion helpers used by `net.address`.
+
+On Windows, programs that link `httpx` include the required system libraries through the package's build definition. When writing custom build steps, link `ws2_32` and `mswsock`.
+
+## Deadlines and cancellation
+
+Reads and writes accept deadlines or rely on the configured timeouts of the caller. Client and server loops check cancellation flags and deadlines regularly so blocked operations do not outlive shutdown requests.
+
+## Examples
+
+- `examples/networking/tcpLocal.zig`: local TCP client/server.
+- `examples/networking/udpLocal.zig`: local UDP exchange.
+- `examples/client/connectivity.zig`: reachability check using sockets and connectivity helpers.
+
+## Next steps
+
+- [DNS](/httpx.zig/docs/networking/dns/)
+- [Proxies and SOCKS](/httpx.zig/docs/networking/proxies-and-socks/)
+- [HTTP/3 and QUIC](/httpx.zig/docs/protocols/http3-and-quic/)
+
+## Source
+
+- [Networking & DNS (`src/net/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/net/)
+- [TCP/UDP sockets (`src/sockets/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/sockets/)

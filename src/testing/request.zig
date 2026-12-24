@@ -45,6 +45,7 @@ pub const CapturedRequest = struct {
     bodyTruncated: bool,
     headersTruncated: bool,
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *CapturedRequest) void {
         self.allocator.free(self.path);
         self.allocator.free(self.query);
@@ -70,20 +71,25 @@ pub fn freeCaptured(allocator: Allocator, requests: []CapturedRequest) void {
     allocator.free(requests);
 }
 
+/// Ring buffer of captured requests.
 pub const Capture = struct {
     allocator: Allocator,
     io: std.Io,
     mutex: std.Io.Mutex = .init,
     config: CaptureConfig,
+    /// Total number of captured requests.
     total: std.atomic.Value(usize) = .init(0),
+    /// Ring buffer of captured requests.
     ring: []CapturedRequest = &.{},
     head: usize = 0,
     len: usize = 0,
 
+    /// Creates a new `Capture` from `config`. Returns an error if initialization fails.
     pub fn init(allocator: Allocator, io: std.Io, config: CaptureConfig) !Capture {
         return .{ .allocator = allocator, .io = io, .config = try validate(config) };
     }
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *Capture) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -92,6 +98,7 @@ pub const Capture = struct {
         self.ring = &.{};
     }
 
+    /// Converts to tal Count.
     pub fn totalCount(self: *const Capture) usize {
         return self.total.load(.acquire);
     }

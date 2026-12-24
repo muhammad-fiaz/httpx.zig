@@ -1,0 +1,55 @@
+---
+title: Security Headers (Helmet)
+description: Apply defensive HTTP response headers with httpx.middleware.helmet and build custom Content-Security-Policy middleware.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Security Headers"
+  - "helmet"
+  - "securityHeadersMiddleware"
+  - "CSP"
+---
+
+`httpx.middleware.helmet` (`securityHeadersMiddleware`) attaches defensive security headers to every response.
+
+## Default Helmet middleware
+
+```zig
+try server.use(httpx.middleware.helmet);
+```
+
+Response headers added:
+
+```text
+X-Content-Type-Options: nosniff
+X-Frame-Options: DENY
+Referrer-Policy: strict-origin-when-cross-origin
+Content-Security-Policy: default-src 'self'
+```
+
+## Custom CSP middleware
+
+```zig
+fn customSecurityHeaders(ctx: *httpx.router.Context, next: httpx.router.NextFn) anyerror!httpx.router.Response {
+    var resp = try next(ctx);
+    const extra = try ctx.allocator.alloc(httpx.router.Header, resp.headers.len + 2);
+    @memcpy(extra[0..resp.headers.len], resp.headers);
+    extra[resp.headers.len] = .{ .name = "X-Content-Type-Options", .value = "nosniff" };
+    extra[resp.headers.len + 1] = .{
+        .name = "Content-Security-Policy",
+        .value = "default-src 'self'; img-src 'self' data:",
+    };
+    resp.headers = extra;
+    return resp;
+}
+```
+
+## Next steps
+
+- [CORS Policy](/httpx.zig/docs/security/cors/)
+- [CSRF Protection](/httpx.zig/docs/security/csrf/)
+- [Rate Limiting](/httpx.zig/docs/security/rate-limiting/)
+
+## Source
+
+- [Security middleware (`src/web/http/middleware/security.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/web/http/middleware/security.zig)

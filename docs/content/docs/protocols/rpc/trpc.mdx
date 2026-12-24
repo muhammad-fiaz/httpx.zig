@@ -1,0 +1,43 @@
+---
+title: tRPC
+description: tRPC v10/v11 HTTP queries, mutations, and ?batch=1 batching via httpx.rpc.trpc.
+keywords:
+  - "httpx.zig"
+  - "tRPC"
+  - "batching"
+---
+
+`httpx.rpc.trpc` provides a tRPC v10/v11 server dispatcher (`registerQuery`, `registerMutation`, `?batch=1` comma-separated batching) and HTTP client (`query`, `mutate`, `batchQuery`).
+
+## Batching flow
+
+```mermaid
+sequenceDiagram
+    participant C as trpc.Client
+    participant D as trpc.Dispatcher
+    C->>D: GET /trpc/a,b?batch=1
+    D-->>C: [{"result":{"data":...}},{"result":{"data":...}}]
+```
+
+## Sample envelopes
+
+**Success response**
+
+```json
+{"result":{"data":{"hello":"world"}}}
+```
+
+**Error response**
+
+```json
+{"error":{"message":"not found"}}
+```
+
+## Ownership and cleanup
+
+Initialize `trpc.Dispatcher.init(allocator)` and release with `defer dispatcher.deinit()`. `trpc.Client.init(&http, baseUrl)` borrows the `*httpx.Client` and returns owned `httpx.Response` values that must be freed with `defer res.deinit()`.
+
+## Related documentation
+
+- [RPC overview](/httpx.zig/docs/protocols/rpc/)
+- [Server & Router API](/httpx.zig/docs/api/server/)

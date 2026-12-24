@@ -15,8 +15,6 @@ const Allocator = std.mem.Allocator;
 const sysMod = @import("sys.zig");
 const z = @import("zigantic");
 
-/// Schema for a value zigantic cannot inspect structurally (function
-/// pointers, opaque pointers, fixed byte arrays). Type-checked only.
 fn typedSchema(comptime T: type) type {
     return z.custom(T, .{ .check = struct {
         fn accept(_: T) bool {
@@ -27,14 +25,16 @@ fn typedSchema(comptime T: type) type {
 
 pub const MAX_DATAGRAM: usize = 65527; // max UDP payload (64KiB - 8 header - 20 IP)
 
+/// Bound UDP socket.
 pub const Socket = struct {
-    /// Socket configuration. `address` binds that explicit local address;
-    /// null binds the `port` on all IPv4 interfaces. `port = 0` lets the
-    /// OS choose an ephemeral port.
+    /// Validation schema for `Config`.
     const ConfigSchema = z.objectOf(.{
         .address = z.optional(typedSchema(net.IpAddress)),
         .port = z.withDefault(z.integer(u16, .{}), 0),
     }, .{});
+    /// Socket configuration. `address` binds that explicit local address;
+    /// null binds the `port` on all IPv4 interfaces. `port = 0` lets the
+    /// OS choose an ephemeral port.
     pub const Config = ConfigSchema.Value;
 
     socket: net.Socket,
@@ -44,6 +44,7 @@ pub const Socket = struct {
     /// prefer `init(allocator, io, .{})` so ownership is always explicit.
     allocator: Allocator = undefined,
     defaultDest: ?net.IpAddress = null,
+    /// Whether the socket is closed.
     closed: std.atomic.Value(bool) = .init(false),
 
     /// Creates a UDP socket from an explicit allocator, `std.Io`, and one
@@ -114,7 +115,9 @@ pub const Socket = struct {
     }
 
     /// Receives one datagram before the supplied timeout. A readiness poll
-    /// avoids requiring concurrent `std.Io` operations on Windows.
+    /// avoids requiring concurrent `std.Io` operations on POSIX backends.
+    /// Windows std.Io uses AFD handles, not Winsock sockets, so the readiness
+    /// poll below is not applicable and the timeout path is unsupported.
     pub fn receiveTimeout(
         self: *Socket,
         buffer: []u8,
@@ -160,7 +163,7 @@ test "udp bind and local datagram echo" {
     defer _ = gpaState.deinit();
     const gpa = gpaState.allocator();
 
-    var ctx = try @import("../sockets/tcp.zig").IoContext.init(gpa);
+    var ctx = try @import("tcp.zig").IoContext.init(gpa);
     defer ctx.deinit();
 
     var a = try Socket.bind(ctx.io, 0);
@@ -183,7 +186,7 @@ test "udp bind and local datagram echo" {
 }
 
 test "udp ipv6 bind accepts loopback datagrams" {
-    var ctx = try @import("../sockets/tcp.zig").IoContext.init(std.testing.allocator);
+    var ctx = try @import("tcp.zig").IoContext.init(std.testing.allocator);
     defer ctx.deinit();
 
     var server = try Socket.bindIp6(ctx.io, 0);
@@ -206,7 +209,7 @@ test "udp ipv6 bind accepts loopback datagrams" {
 }
 
 test "udp receive rejects a datagram larger than the supplied buffer" {
-    var ctx = try @import("../sockets/tcp.zig").IoContext.init(std.testing.allocator);
+    var ctx = try @import("tcp.zig").IoContext.init(std.testing.allocator);
     defer ctx.deinit();
 
     var server = try Socket.bind(ctx.io, 0);
@@ -226,7 +229,7 @@ test "udp receive rejects a datagram larger than the supplied buffer" {
 }
 
 test "udp timed receive rejects a datagram larger than the supplied buffer" {
-    var ctx = try @import("../sockets/tcp.zig").IoContext.init(std.testing.allocator);
+    var ctx = try @import("tcp.zig").IoContext.init(std.testing.allocator);
     defer ctx.deinit();
 
     var server = try Socket.bind(ctx.io, 0);
@@ -254,7 +257,7 @@ test "udp timed receive rejects a datagram larger than the supplied buffer" {
 }
 
 test "udp receive timeout returns timeout or reports backend limitation" {
-    var ctx = try @import("../sockets/tcp.zig").IoContext.init(std.testing.allocator);
+    var ctx = try @import("tcp.zig").IoContext.init(std.testing.allocator);
     defer ctx.deinit();
     var socket = try Socket.bind(ctx.io, 0);
     defer socket.close();

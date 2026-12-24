@@ -1,0 +1,112 @@
+---
+title: Server Overview
+description: Create an httpx.Server, register routes, serve HTTP/1.0 through HTTP/3, and shut down cleanly.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Server Overview"
+  - "server"
+  - "Server.init"
+  - "std.Thread"
+  - "std.Io"
+  - "std.Thread.spawn"
+  - "get"
+---
+
+`httpx.Server` owns the listener, router, connection handling, and protocol engines. `Server.init(allocator, io, config)` validates the options, binds the TCP listener, and returns an error on failure. The server does not print to stdout or stderr unless you provide a logging callback.
+
+## Minimal server
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn hello(_: *httpx.router.Context) anyerror!httpx.router.Response {
+    return .{
+        .status = 200,
+        .body = "hello from httpx.zig",
+        .contentType = "text/plain; charset=utf-8",
+    };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 8080,
+    });
+    defer server.deinit();
+
+    try server.get("/hello", hello);
+    server.serve();
+}
+```
+
+`port = 0` asks the operating system for a free port; read it with `server.localPort()` after `Server.init`. `server.localAddress()` returns the bound address.
+
+## Lifecycle
+
+<auto-type-table path="../../../src/lib/schemas/server.ts" name="ServerMethods" />
+
+`httpx.Server` uses explicit `std.Io`. For a background thread use `server.start()` or `std.Thread.spawn` calling `server.run()`, then call `server.requestShutdown()` and join the thread.
+
+## Registration helpers
+
+- `get`, `post`, `put`, `patch`, `delete`, `head`, `options` register a route for a method with a raw handler or an options literal.
+- `add(method, path, handler, opts)` registers a route on `server`.
+- `group(prefix, opts)` creates a route group with a shared prefix.
+- `mount(prefix, &router, opts)` mounts a standalone `httpx.Router`.
+- `use(middleware)` adds a global middleware function.
+- `static(config)` and `spa(config)` mount static asset or SPA directories.
+- `metrics(path)` exposes Prometheus metrics at `path`.
+- `rest()` returns a typed `Rest` registrar; `graphql(config)` mounts a GraphQL endpoint; `templates()` accesses the template engine.
+
+`server.router` is public (`httpx.router.Router`) for direct access to route tables, URL reversal, and router-level middleware. See [Routing](/httpx.zig/docs/server/routing/).
+
+## Protocols
+
+The server supports HTTP/1.0, HTTP/1.1, HTTP/2, and HTTP/3. Configure them through `.protocols`:
+
+```zig
+var server = try httpx.Server.init(allocator, io, .{
+    .host = "0.0.0.0",
+    .port = 8080,
+    .protocols = .{
+        .http11 = true,
+        .http2 = true,
+        .http3 = false,
+    },
+});
+defer server.deinit();
+```
+
+`server.isTls()` reports whether TLS is configured. `server.setTls(...)` installs a TLS server config. `server.isHttp3Ready()` reports whether the HTTP/3 endpoint is active. See [Protocols](/httpx.zig/docs/protocols/) and [TLS](/httpx.zig/docs/protocols/tls/).
+
+## Error handlers
+
+```zig
+server.setNotFoundHandler(notFoundHandler);
+server.setErrorHandler(errorHandler);
+try server.setStatusHandler(405, methodNotAllowedHandler);
+server.setRequestObserver(observerFn);
+```
+
+- The not-found handler runs when no route matches (default 404).
+- The error handler runs when a handler returns an error (default 500).
+- Status handlers customize responses for a specific status, such as 405 with an `Allow` header.
+- The request observer receives request lifecycle information for custom logging or metrics.
+
+## Test servers
+
+`httpx.testing.Server` shares the same configuration schema as `httpx.Server` with loopback and ephemeral-port defaults. It supports `start()`, `stop()`, `route(...)`, `url()`, `capture()`, `requestCount()`, `requests()`, `lastRequest()`, and `resetRequests()`. See [Observability: metrics](/httpx.zig/docs/observability/metrics/) and the testing example.
+
+## Next steps
+
+- [Server configuration](/httpx.zig/docs/server/configuration/)
+- [Routing](/httpx.zig/docs/server/routing/)
+- [Handlers and responses](/httpx.zig/docs/server/handlers-and-responses/)
+- [REST and OpenAPI](/httpx.zig/docs/server/rest-and-openapi/)

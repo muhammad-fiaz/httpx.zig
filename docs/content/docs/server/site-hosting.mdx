@@ -1,0 +1,73 @@
+---
+title: Site Hosting
+description: Use httpx.Host to serve a file-based website with HTML pages through templates, static assets, embedded files, and live reload.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Site Hosting"
+  - "server"
+  - "Host"
+  - "filesystem"
+  - "embedded"
+  - "base"
+  - "urls"
+---
+
+`httpx.Host` (in `httpx.web.site`) discovers a website from a filesystem directory or an embedded-file manifest, builds a deterministic route table, renders HTML pages through the template engine, and serves other assets through the static/SPA pipeline.
+
+## Mount a site
+
+```zig
+var server = try httpx.Server.init(allocator, io, .{
+    .host = "127.0.0.1",
+    .port = 8080,
+});
+defer server.deinit();
+
+var site = try httpx.Host.init(allocator, io, .{
+    .filesystem = "dist",
+});
+defer site.deinit();
+
+try site.mount(&server);
+server.serve();
+```
+
+`Host` owns its discovered file table; keep it alive until after the server stops, then call `site.deinit()`. Mount the site last, after explicit API routes: exact file routes outscore static wildcards by router priority.
+
+## SiteConfig
+
+<auto-type-table path="../../../src/lib/schemas/web.ts" name="SiteHostConfig" />
+
+Exactly one of `filesystem` or `embedded` must be set; otherwise `Host.init` returns `error.InvalidFilePath`.
+
+## Pages and assets
+
+- HTML page files render through the shared `httpx.templates.Engine`. Page front matter/variables are passed as template data; if a page has no template syntax, it is rendered as-is.
+- All other files (CSS, JS, images, fonts) flow through the static files pipeline, including MIME detection, ETag/304 handling, range requests, and traversal protection.
+- The site's page table is deterministic, so route ordering and URLs are stable between runs.
+- `site.mount(&server)` registers routes and creates the template engine owned by the server.
+- `site.urlFor(...)` and `site.staticUrl(path)` build URLs for generated pages and assets; both return caller-owned slices when allocation is needed.
+- `site.deinit()` releases routes, discovery data, and the file table.
+
+## Embedded production builds
+
+Use `.embedded` to serve files compiled into the binary. Provide a manifest of embedded files; the site host uses the same route table and template conventions as filesystem mode. This lets you ship a single binary that serves a complete static website with no runtime file dependencies.
+
+## Live reload in development
+
+With `watch = true` and `reload = true`, changes under the site directory trigger the live-reload stream and update pages without restarting the server. Disable both in production. See [Live reload and watching](/httpx.zig/docs/server/live-reload-and-watching/).
+
+## Relationship with static and SPA
+
+- `server.static(...)` serves one directory under a mount prefix.
+- `server.spa(...)` serves a built SPA with fallback to an entry HTML file.
+- `httpx.Host` adds page discovery, template rendering, and site-wide URL helpers on top of both pipelines.
+
+Use `Host` for multi-page sites with templates, `spa(...)` for single-page apps, and `static(...)` for raw asset directories.
+
+## Next steps
+
+- [Static Files](/httpx.zig/docs/server/static-files/) and [SPA Hosting](/httpx.zig/docs/server/spa/)
+- [Templates](/httpx.zig/docs/server/templates/)
+- [Site hosting example](/httpx.zig/docs/examples/server/)

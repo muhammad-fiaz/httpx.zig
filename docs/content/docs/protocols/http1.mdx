@@ -1,0 +1,97 @@
+---
+title: HTTP/1.0 and HTTP/1.1
+description: HTTP/1.x parsing, framing, keep-alive, chunked transfer encoding, trailers, and LF line-ending tolerance.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "HTTP/1.0 and HTTP/1.1"
+  - "protocols"
+  - "Client"
+  - "Server"
+  - "Connection"
+  - "maxRequestsPerConn"
+  - "HEAD"
+---
+
+The HTTP/1.x engine implements HTTP/1.0 and HTTP/1.1 for both client and server. It is exported under `httpx.http1` for direct use, and the high-level `Client` and `Server` use it for `http://` connections and as the fallback protocol over TLS.
+
+## Scope
+
+- Request and response line parsing with method, target, and version validation.
+- Header parsing with case-insensitive names, duplicate header preservation, and CRLF injection rejection.
+- `Content-Length` and `Transfer-Encoding: chunked` body framing.
+- Trailers after a chunked body.
+- Keep-alive connection reuse with `Connection` header handling and `maxRequestsPerConn` enforcement.
+- `HEAD` responses and 204/304 responses never include a body.
+- For a `HEAD` request, the [server response writer](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/server/http/core.zig) reports the selected `GET` representation's negotiated content coding and length while omitting its bytes.
+- A handler that supplies `Content-Encoding` marks its body as already encoded; automatic response compression preserves that representation across HTTP versions.
+- HTTP/1.0 defaults to close unless keep-alive is negotiated with `Connection: keep-alive`.
+
+## Line endings and strictness
+
+By default the parser requires CRLF (`\r\n`) line endings. Set `allowLfLineEndings = true` on the client or server config to accept bare LF (`\n`) from non-compliant peers. The parser rejects conflicting `Content-Length` and `Transfer-Encoding`, invalid chunk sizes, and malformed header names.
+
+## Client behavior
+
+- `client.get(...)` etc. use HTTP/1.1 by default; HTTP/1.0 is available with `.httpVersion = .http10` or `.http10 = true`.
+- Redirect handling for 301/302/303 switches to GET and 307/308 preserves the method.
+- A response that forbids persistence (`Connection: close`, or HTTP/1.0 without `keep-alive`) is never returned to the connection pool, including streaming responses.
+- IPv6 literal origins (`http://[::1]:8080/`) keep the brackets only in the `Host` header; dialing, DNS, SNI, and pool keys use the plain address text.
+- Headers such as `Host`, `Connection`, `Content-Length`, and `Transfer-Encoding` are managed by the transport unless explicitly required.
+- URL scheme `http://` uses plain TCP; `https://` requires TLS configuration.
+
+## Server behavior
+
+- `Server` accepts HTTP/1.0 and HTTP/1.1 on the TCP listener unless disabled in `.protocols`.
+- When `keepAlive = true`, connections are reused up to `maxRequestsPerConn` and bounded by `.timeouts.keepAliveIdle`.
+- `Expect: 100-continue` is handled before reading the request body.
+- Response bodies are framed based on status, content length, and chunked transfer when streaming.
+
+## Low-level module & parser options
+
+`httpx.http1` contains parsers, writers, semantics helpers, and framing codecs. Most applications use `Client` and `Server`; use `httpx.http1` directly when you need custom transport integration or protocol testing.
+
+<auto-type-table path="../../../src/lib/schemas/protocols.ts" name="Http1ParserOptions" />
+
+## Example: HTTP/1.1 client with keep-alive and version pinning
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var client = httpx.Client.init(allocator, io, .{
+        .httpVersion = .http11,
+        .allowLfLineEndings = false,
+    });
+    defer client.deinit();
+
+    var res = try client.get("http://127.0.0.1:8080/health", .{
+        .timeoutMs = 5_000,
+    });
+    defer res.deinit();
+
+    std.debug.print("status={d} body={s}\n", .{ res.status, res.bytes() });
+}
+```
+
+```text
+status=200 body={"status":"ok"}
+```
+
+See [Protocol examples](/httpx.zig/docs/examples/protocols/) for runnable HTTP/1.x, HTTP/2, HTTP/3, and FTPS exchanges.
+
+## Next steps
+
+- [HTTP/2](/httpx.zig/docs/protocols/http2/)
+- [HTTP/3 and QUIC](/httpx.zig/docs/protocols/http3-and-quic/)
+- [Request lifecycle](/httpx.zig/docs/fundamentals/request-lifecycle/)
+
+## Source
+
+- [Protocol engines (`src/protocols/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/protocols/)

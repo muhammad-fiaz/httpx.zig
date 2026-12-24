@@ -1,0 +1,170 @@
+---
+title: Authentication and Security
+description: Protect routes with bearer and basic auth, security headers, CORS, CSRF, rate limiting, body limits, and trusted proxy handling.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Authentication and Security"
+  - "server"
+  - "auth"
+  - "std.crypto.timing_safe"
+  - "CorsConfig"
+  - "isOriginAllowed"
+  - "isOriginAllowedAlloc"
+---
+
+`httpx.Server` gives you the primitives to secure HTTP endpoints. Combine them through middleware, handler checks, and configuration.
+
+## Request authentication
+
+Read credentials from the request context:
+
+```zig
+fn protected(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    const token = ctx.bearerToken() orelse {
+        return .{
+            .status = 401,
+            .body = "missing bearer token",
+            .contentType = "text/plain; charset=utf-8",
+            .headers = &.{.{ .name = "WWW-Authenticate", .value = "Bearer" }},
+        };
+    };
+    if (!std.mem.eql(u8, token, expectedToken)) {
+        return ctx.textStatus(403, "forbidden");
+    }
+    return ctx.text("ok");
+}
+```
+
+- `ctx.bearerToken()` parses `Authorization: Bearer <token>`.
+- `ctx.basicAuth()` parses `Authorization: Basic ...` and returns the decoded credentials.
+- `httpx.auth` provides Basic and Bearer formatting/parsing helpers for client and server code.
+- WebSocket handshake authentication is configured through the `auth` field of `httpx.websocket.accept`.
+
+Constant-time comparison is available via `httpx.middleware.verifyCsrfToken` for fixed-length tokens, or `std.crypto.timing_safe` for custom secrets.
+
+## JWT and RBAC Authorization
+
+`httpx.auth.jwt` implements RFC 7519 HMAC-SHA256/384/512 (`HS256`, `HS384`, `HS512`) token signing and constant-time verification with registered claim validation (`exp`, `nbf`, `iss`, `aud`, configurable `leewaySecs`). `httpx.auth.rbac` provides declarative `Role`/`Policy` permission matching (including `*` and `resource:*` wildcards) and the `enforcePermission` middleware helper.
+
+```mermaid
+flowchart TD
+    R[Incoming Request] --> B[Extract Bearer Token]
+    B --> V[httpx.auth.jwt.verify]
+    V -->|Invalid / Expired| U[401 Unauthorized]
+    V -->|Valid Claims| P[httpx.auth.rbac.enforcePermission]
+    P -->|Missing Permission| F[403 Forbidden]
+    P -->|Allowed| H[Route Handler]
+```
+
+```zig
+const tok = try httpx.auth.jwt.sign(allocator, .hs256, "{\"iss\":\"httpx\",\"sub\":\"u1\",\"exp\":4102444800}", secret);
+defer allocator.free(tok);
+
+var verified = try httpx.auth.jwt.verify(allocator, io, tok, .hs256, secret, .{
+    .expectedIssuer = "httpx",
+    .requireExp = true,
+});
+defer verified.deinit();
+
+const policy: httpx.auth.rbac.Policy = .{
+    .roles = &.{
+        .{ .name = "editor", .permissions = &.{"posts:*"} },
+    },
+};
+const allowed = policy.allows(&.{"editor"}, "posts:write");
+```
+
+## Security headers
+
+Register the Helmet middleware:
+
+```zig
+try server.use(httpx.middleware.helmet);
+```
+
+It sets:
+
+- `X-Content-Type-Options: nosniff`
+- `X-Frame-Options: DENY`
+- `Referrer-Policy: strict-origin-when-cross-origin`
+- `Content-Security-Policy: default-src 'self'`
+
+For a custom CSP or frame policy, write your own middleware that calls `next(ctx)` and appends headers. Do not blindly apply `default-src 'self'` to pages that require inline scripts, CDN assets, or embedded frames; adjust the policy instead.
+
+## CORS
+
+`httpx.middleware.cors` is deny-by-default and allows no cross-origin access. Configure a policy with `httpx.middleware.corsConfig` (`corsMiddlewareConfig`) and `CorsConfig`; use `isOriginAllowed`, `isOriginAllowedAlloc`, and `isMethodAllowed` for custom checks. `corsIsSafe` rejects wildcard origins combined with credentials, and the middleware rejects such combinations at request time. Allowed preflight `OPTIONS` requests return 204 with the configured methods and headers without invoking handlers; disallowed preflights return 403. See [Middleware](/httpx.zig/docs/server/middleware/).
+
+## CSRF
+
+Use double-submit cookie CSRF protection for browser sessions:
+
+```zig
+try server.use(httpx.middleware.csrfMiddleware);
+```
+
+Safe methods mint a token cookie when absent. Unsafe methods require both the cookie and the `X-CSRF-Token` header with a constant-time match. Configure names and flags with `csrfMiddlewareConfig`:
+
+```zig
+try server.use(struct {
+    fn mw(ctx: *httpx.router.Context, next: httpx.router.NextFn) anyerror!httpx.router.Response {
+        return httpx.middleware.csrfMiddlewareConfig(ctx, next, .{
+            .cookieSecure = true,
+            .cookieSameSite = "Strict",
+        });
+    }
+}.mw);
+```
+
+## Rate limiting
+
+`httpx.RateLimiter` provides fixed-window counters with per-key dimensions:
+
+```zig
+var limiter = httpx.RateLimiter.init(allocator, io, .{
+    .policy = .{ .limit = 100, .windowMs = 60_000, .burst = 0, .ttlMs = 300_000 },
+    .maxEntries = 10_000,
+});
+defer limiter.deinit();
+
+// In middleware or handler:
+const result = try limiter.checkDetailed("ip:" ++ clientIp);
+if (!result.allowed) {
+    return result.toResponse(ctx);
+}
+```
+
+Dimensions include global, client IP, user ID, API key, route, user-and-route, IP-and-route, and custom keys. Use `check` for a simple remaining count and `clear` to reset entries. See [Rate limiting](/httpx.zig/docs/security/rate-limiting/).
+
+## Limits and parsing safety
+
+- `.maxBody` caps request bodies (default 8 MiB); oversized bodies are rejected before buffering further data.
+- `.timeouts` bound header read, body read, write, initial request, and idle keep-alive waits.
+- `.limits` bound active and queued connections and workers.
+- Header values with CR or LF are rejected; request smuggling defenses include strict `Content-Length`/`Transfer-Encoding` handling.
+- Multipart parsing validates boundaries and enforces body limits.
+- Static file serving canonicalizes paths and rejects traversal.
+
+## Proxies and forwarded headers
+
+By default `trustForwardedHeaders = false` and `trustedProxies = &.{}`. Do not trust `X-Forwarded-For`, `X-Forwarded-Proto`, or `X-Forwarded-Host` unless the server is behind a trusted reverse proxy. When enabled, set `trustedProxies` to CIDR ranges so untrusted clients cannot spoof client IP or scheme.
+
+## TLS and HTTPS
+
+Configure `.tls` to serve HTTPS. The native TLS server defaults to TLS 1.3 and supports X.509 validation, ALPN, and optional client certificates. TLS 1.2 is available when `minVersion = .tls12` and the identity uses an ECDSA P-256 or RSA (up to 4096-bit) certificate. Configure `.tls.ticketKeys` (and optionally `.tls.ticketLifetimeSecs`) to issue and accept RFC 5077 TLS 1.2 session tickets as well as TLS 1.3 tickets. For production, use valid certificates, keep private keys out of source control, and redirect HTTP to HTTPS at your edge or with a handler. See [TLS protocol](/httpx.zig/docs/protocols/tls/) and [tracked TLS limitations](/httpx.zig/docs/protocols/tls/#tracked-tls-limitations).
+
+## Operational hygiene
+
+- Disable or protect docs UIs (`/docs`, `/redoc`, `/scalar`, `/graphiql`, `/openapi.json`) in production if they reveal internal schemas.
+- Disable introspection in GraphQL for public production endpoints when not needed.
+- Keep `signals.enabled` as desired and provide a logging callback instead of relying on stdout.
+- Use `.maxCompressionInput` to avoid compressing very large responses.
+
+## Next steps
+
+- [Security](/httpx.zig/docs/security/)
+- [Security Headers (Helmet)](/httpx.zig/docs/security/headers/)
+- [CORS Policy](/httpx.zig/docs/security/cors/)
+- [CSRF Protection](/httpx.zig/docs/security/csrf/)
+- [Rate limiting](/httpx.zig/docs/security/rate-limiting/)

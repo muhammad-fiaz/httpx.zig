@@ -1,0 +1,20 @@
+{
+  "title": "Documentation",
+  "pages": [
+    "index",
+    "getting-started",
+    "fundamentals",
+    "client",
+    "server",
+    "protocols",
+    "networking",
+    "parsing",
+    "compression",
+    "security",
+    "observability",
+    "examples",
+    "api",
+    "reference",
+    "contributing"
+  ]
+}

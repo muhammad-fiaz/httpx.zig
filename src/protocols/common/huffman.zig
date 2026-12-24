@@ -14,8 +14,9 @@
 //! QPACK.
 
 const std = @import("std");
-pub const table = @import("huffmanTable.zig");
+pub const table = @import("huffmantable.zig");
 
+/// Huffman decoding errors.
 pub const Error = error{
     InvalidHuffmanCode,
     BufferTooSmall,
@@ -284,6 +285,7 @@ pub const Decoder = struct {
     /// Any symbol decoded (rejects pure-EOS/empty inputs at finish()).
     emittedAny: bool = false,
 
+    /// Creates a new `Decoder`.
     pub fn init() Decoder {
         return .{};
     }

@@ -1,0 +1,113 @@
+---
+title: JSON-RPC 2.0
+description: Complete JSON-RPC 2.0 server dispatcher and HTTP client supporting single calls, notifications, batch requests, and standard error codes.
+keywords:
+  - "httpx.zig"
+  - "JSON-RPC 2.0"
+  - "Dispatcher"
+  - "RPC"
+---
+
+`httpx.rpc.jsonrpc` implements the JSON-RPC 2.0 specification over HTTP using `httpx.Router` and `httpx.Client`.
+
+## How it works
+
+```mermaid
+sequenceDiagram
+    participant C as jsonrpc.Client
+    participant S as httpx.Server
+    participant D as jsonrpc.Dispatcher
+    C->>S: POST /jsonrpc {"jsonrpc":"2.0","method":"add","params":[2,3],"id":1}
+    S->>D: d.handleHttp(ctx)
+    D-->>S: 200 {"jsonrpc":"2.0","result":5,"id":1}
+    S-->>C: Verify id == 1, return Response
+```
+
+## Sample payloads
+
+**Request**
+
+```json
+{"jsonrpc":"2.0","method":"add","params":[2,3],"id":1}
+```
+
+**Response**
+
+```json
+{"jsonrpc":"2.0","result":5,"id":1}
+```
+
+**Notification (no `id` field)** — server returns HTTP `204 No Content` with an empty body:
+
+```json
+{"jsonrpc":"2.0","method":"ping","params":{"ok":true}}
+```
+
+## Complete server and client example
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn addHandler(ctx: *httpx.router.Context, params: ?std.json.Value) anyerror![]u8 {
+    const p = params orelse return error.InvalidParams;
+    const arr = p.array.items;
+    return std.fmt.allocPrint(ctx.allocator, "{d}", .{arr[0].integer + arr[1].integer});
+}
+
+fn jsonRpcRoute(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    const d: *httpx.rpc.jsonrpc.Dispatcher = @ptrCast(@alignCast(ctx.userData.?));
+    return d.handleHttp(ctx);
+}
+
+pub fn main(init: std.process.Init) !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    var dispatcher = httpx.rpc.jsonrpc.Dispatcher.init(allocator);
+    defer dispatcher.deinit();
+    try dispatcher.register("add", addHandler);
+
+    var server = try httpx.Server.init(allocator, init.io, .{ .host = "127.0.0.1", .port = 0 });
+    defer server.deinit();
+    try server.router.add(.POST, "/jsonrpc", jsonRpcRoute, .{ .userData = &dispatcher });
+
+    var thread = try std.Thread.spawn(.{}, httpx.Server.serve, .{&server});
+    defer {
+        server.stop();
+        thread.join();
+    }
+
+    var urlBuf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/jsonrpc", .{server.localPort()});
+
+    var http = httpx.Client.init(allocator, init.io, .{});
+    defer http.deinit();
+
+    var rpc = httpx.rpc.jsonrpc.Client.init(&http, url);
+    var res = try rpc.call(allocator, "add", "[2,3]");
+    defer res.deinit();
+    std.debug.print("status={d} body={s}\n", .{ res.status, res.body });
+}
+```
+
+**Expected output**
+
+```bash
+status=200 body={"jsonrpc":"2.0","result":5,"id":1}
+```
+
+**Explanation**
+
+`Dispatcher.init(allocator)` owns only its method hash map and requires no `std.Io`. Injecting `&dispatcher` via `userData` avoids global state so multiple servers can coexist. `Client.call()` assigns a monotonically increasing atomic `id`, verifies the returned `id` matches, and returns `error.MismatchedRpcId`, `error.InvalidRpcResponse`, or `error.RpcError` on failure. Call `defer res.deinit()` to release the owned response body.
+
+## Error handling
+
+`jsonrpc.ErrorCode` defines standard codes: `.parseError` (`-32700`), `.invalidRequest` (`-32600`), `.methodNotFound` (`-32601`), `.invalidParams` (`-32602`), and `.internalError` (`-32603`). Handler errors are formatted as JSON-RPC error objects automatically.
+
+## Related documentation
+
+- [RPC overview](/httpx.zig/docs/protocols/rpc/)
+- [Client API](/httpx.zig/docs/api/client/)
+- [Server & Router API](/httpx.zig/docs/api/server/)

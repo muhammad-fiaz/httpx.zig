@@ -1,0 +1,143 @@
+---
+title: Your First Server
+description: Create an httpx.Server, register routes, start the server on a background thread, and shut it down gracefully.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Your First Server"
+  - "getting started"
+  - "init"
+---
+
+`httpx.Server.init` validates the configuration and binds the TCP listener during `init`. You can read the assigned port immediately and then start serving on a thread.
+
+## Minimal server
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn hello(_: *httpx.router.Context) anyerror!httpx.router.Response {
+    return .{
+        .status = 200,
+        .body = "hello from httpx.zig",
+        .contentType = "text/plain; charset=utf-8",
+    };
+}
+
+fn greet(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    const name = ctx.param("name") orelse "world";
+    return ctx.json(.{
+        .message = try std.fmt.allocPrint(ctx.allocator, "hello, {s}", .{name}),
+    });
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 8080, // use 0 for an OS-assigned port
+    });
+    defer server.deinit();
+
+    try server.get("/hello", hello);
+    try server.get("/greet/{name}", greet);
+    try server.metrics("/metrics");
+
+    std.debug.print("listening on http://127.0.0.1:{d}\n", .{server.localPort()});
+    server.serve(); // blocks until shutdown
+}
+```
+
+### Expected output
+
+```text
+listening on http://127.0.0.1:8080
+```
+
+## Server lifecycle
+
+<auto-type-table path="../../../src/lib/schemas/server.ts" name="ServerMethods" />
+
+If you start the server with `server.start()`, join the thread:
+
+```zig
+const thread = try server.start();
+defer {
+    server.requestShutdown();
+    thread.join();
+}
+```
+
+## Background server with a client
+
+```zig
+var server = try httpx.Server.init(allocator, io, .{
+    .host = "127.0.0.1",
+    .port = 0,
+});
+defer server.deinit();
+
+try server.get("/hello", hello);
+
+const port = server.localPort();
+const thread = try server.start();
+
+var client = httpx.Client.init(allocator, io, .{});
+defer client.deinit();
+
+const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/hello", .{port});
+defer allocator.free(url);
+
+var res = try client.get(url, .{});
+defer res.deinit();
+std.debug.print("{d} {s}\n", .{ res.status, res.bytes() });
+
+server.requestShutdown();
+thread.join();
+```
+
+## Configuration highlights
+
+```zig
+var server = try httpx.Server.init(allocator, io, .{
+    .host = "0.0.0.0",
+    .port = 8080,
+    .portStrategy = .strict,
+    .maxBody = 8 * 1024 * 1024,
+    .keepAlive = true,
+    .limits = .{
+        .maxConnections = 1024,
+        .maxActive = 128,
+        .maxQueued = 128,
+        .workers = 0,
+    },
+    .timeouts = .{
+        .initialRequest = 5_000,
+        .headerRead = 10_000,
+        .requestBody = 30_000,
+        .write = 30_000,
+        .keepAliveIdle = 30_000,
+    },
+    .protocols = .{ .http2 = true, .http3 = false },
+    .logging = .{ .callback = onServerEvent, .level = .info },
+});
+```
+
+All fields and defaults are listed in the [Configuration reference](/httpx.zig/docs/reference/configuration/). The production defaults bind `0.0.0.0:8080`. `httpx.testing.Server` uses `127.0.0.1:0`.
+
+## Next steps
+
+- [Server guide](/httpx.zig/docs/server/)
+- [Routing](/httpx.zig/docs/server/routing/)
+- [Handlers and responses](/httpx.zig/docs/server/handlers-and-responses/)
+- [Testing](/httpx.zig/docs/contributing/)
+
+## Source
+
+- [Build configuration (`build.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/build.zig)
+- [Package manifest (`build.zig.zon`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/build.zig.zon)

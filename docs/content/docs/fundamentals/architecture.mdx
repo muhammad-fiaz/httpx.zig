@@ -1,0 +1,133 @@
+---
+title: Architecture
+description: How the public modules, protocol engines, web layer, client, and server compose in httpx.zig.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Architecture"
+  - "fundamentals"
+  - "Router"
+  - "Context"
+  - "Response"
+  - "Result"
+  - "quic"
+---
+
+`httpx.zig` has one root file, `src/httpx.zig`, that exports every public namespace. Internal modules are reachable only through that facade.
+
+## Public module map
+
+<auto-type-table path="../../../src/lib/schemas/core.ts" name="ArchitectureLayerMap" />
+
+## Client architecture
+
+```mermaid
+flowchart TB
+    Call(["client.get / post / request / batch"]) --> Validate["validateRequestOptions"]
+    Validate --> RetryCheck{"Retryable error or status?"}
+    RetryCheck -->|execute| Pool["httpx.client.pool.acquire"]
+    RetryCheck -->|retry with backoff| Pool
+    Pool -->|cache miss| Dns["httpx.net.dnsCache / resolve"]
+    Pool -->|proxy configured| Proxy["httpx.net.proxy (CONNECT / SOCKS)"]
+    Pool -->|HTTPS| Tls["httpx.tls.SessionCache"]
+    Pool --> Engine["http1 | http2 | http3 | client.ftp"]
+    Dns --> Engine
+    Proxy --> Engine
+    Tls --> Engine
+    Engine -->|success| Resp(["httpx.Response / ResponseStream"])
+    Engine -->|failure| Err(["httpx.client.http.Error"])
+```
+
+- `Client.init` stores the allocator, `std.Io`, and config. It initializes the pool, DNS cache (when enabled), and TLS session cache.
+- Each request validates its options literal at compile time, resolves per-request overrides, and runs retries when configured.
+- `Client.request` reuses a pooled connection when possible. `Client.batch` multiplexes same-origin HTTP/2 or HTTP/3 requests over one connection when retries are disabled.
+- `deinit` frees the pool, DNS cache, and session cache.
+
+## Server architecture
+
+```mermaid
+flowchart TB
+    Accept(["httpx.tcp.Listener / httpx.quic.Endpoint"]) --> TlsTerm["Optional httpx.tls.Server (SNI + ALPN)"]
+    TlsTerm --> Proto["http1 | http2 | http3 Request Handler"]
+    Proto --> Ctx["httpx.router.Context"]
+    Ctx --> Match{"httpx.Router match?"}
+    Match -->|404 / 405| ErrorResp["Default or Custom Error Handler"]
+    Match -->|matched| Mw["Router & Route Middleware"]
+    Mw --> Handler["Handler -> Response or Result(T)"]
+    Handler -->|ctx.takeOver| Upgrade["httpx.websocket / Stream"]
+    Handler -->|normal| Writer["httpx.compression & Response Writer"]
+    ErrorResp --> Writer
+    Writer --> Metrics(["httpx.metrics.Registry & ServerEvent"])
+```
+
+- `Server.init` validates config, binds TCP, optionally loads TLS identities, initializes templates, and starts an HTTP/3 UDP endpoint when enabled.
+- Requests pass through protocol-specific handling, the router, middleware, the handler, and response serialization.
+- `server.router` is public so you can register routes directly. The `server.get/post/...` helpers accept typed REST handlers and raw handlers.
+
+## Source layout
+
+```files
+src
+├── assets
+│   └── vendor
+│       ├── graphiql
+│       ├── redoc
+│       ├── scalar
+│       └── swagger-ui
+├── client
+│   ├── http
+│   │   ├── client.zig
+│   │   └── request.zig
+│   ├── ftp
+│   ├── cache
+│   ├── cookies
+│   ├── downloads
+│   └── pool
+├── common
+│   └── http
+├── compression
+├── concurrency
+├── net
+├── observability
+│   └── metrics
+├── parsing
+├── protocols
+│   ├── http1
+│   ├── http2
+│   ├── http3
+│   ├── quic
+│   ├── tls
+│   └── websocket
+├── server
+│   ├── http
+│   └── ftp
+├── signals
+├── sockets
+├── testing
+├── utils
+├── watcher
+│   └── backends
+├── web
+│   ├── http
+│   │   ├── auth
+│   │   ├── middleware
+│   │   ├── multipart
+│   │   ├── router
+│   │   └── sse
+│   ├── api
+│   │   └── graphql
+│   └── site
+│       └── templates
+└── httpx.zig
+```
+
+## Next steps
+
+- [Allocators and I/O](/httpx.zig/docs/fundamentals/allocators-and-io/)
+- [Errors and ownership](/httpx.zig/docs/fundamentals/errors-and-ownership/)
+- [Request lifecycle](/httpx.zig/docs/fundamentals/request-lifecycle/)
+
+## Source
+
+- [Root public facade (`src/httpx.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/httpx.zig)
+- [Error sets (`src/common/errors.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/common/errors.zig)

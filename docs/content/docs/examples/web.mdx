@@ -1,0 +1,626 @@
+---
+title: Web Examples
+description: Complete runnable web examples covering static files, GraphQL and GraphiQL, cookies, sessions, Server-Sent Events, live reload, file watching, and Prometheus metrics.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Web Examples"
+  - "static.files"
+  - "graphql"
+  - "sse.Writer"
+  - "Watcher"
+  - "server.metrics"
+---
+
+The web examples combine `httpx.Server` with static file serving, GraphQL, cookies, sessions, Server-Sent Events, debounced file watching, live reload injection, and Prometheus metrics.
+
+## Static files with mount path and ETag support
+
+Mount a directory at `/static` with MIME detection, ETag/If-None-Match validation, `index.html` resolution, and traversal rejection:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn healthHandler(_: *httpx.router.Context) anyerror!httpx.router.Response {
+    return .{ .status = 200, .body = "ok" };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .limits = .{ .maxConnections = 1 },
+    });
+    defer server.deinit();
+
+    try server.router.add(.GET, "/healthz", &healthHandler, .{});
+    try httpx.static.files.register(&server.router, .{
+        .root = "examples/web/static",
+        .mount = "/static",
+        .indexFile = "index.html",
+    });
+
+    const port = server.localPort();
+    std.debug.print("serving examples/web/static on http://127.0.0.1:{d}/static\n", .{port});
+
+    const thread = try server.start();
+    defer thread.join();
+
+    var spin: usize = 0;
+    while (spin < 1000) : (spin += 1) std.Thread.yield() catch {};
+
+    var urlBuf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/static/index.html", .{port});
+
+    var response = try client.get(url, .{});
+    defer response.deinit();
+
+    std.debug.print("GET /static/index.html -> {d} ({d} bytes)\n", .{ response.status, response.body.len });
+}
+```
+
+### Expected output
+
+```text
+serving examples/web/static on http://127.0.0.1:54321/static
+GET /static/index.html -> 200 (512 bytes)
+```
+
+## GraphQL server, GraphiQL IDE, and typed client query
+
+Expose typed GraphQL queries, enums, input filters, offline GraphiQL/OpenAPI UIs, and decode responses with `httpx.graphql.Payload(T)`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+const Scalar = httpx.graphql.Scalar;
+const graphqlEndpoint = "/graphql";
+
+const Role = enum { ADMIN, USER };
+const RoleEnum = httpx.graphql.Enum("Role", Role);
+
+const User = struct {
+    id: []const u8,
+    name: []const u8,
+    email: []const u8,
+    role: Role,
+};
+
+const UserType = httpx.graphql.Type("User", .{
+    .id = Scalar.id,
+    .name = Scalar.string,
+    .email = Scalar.string,
+    .role = RoleEnum,
+});
+
+const UserFilter = httpx.graphql.Input("UserFilter", .{
+    .role = RoleEnum,
+});
+
+const UsersArgs = struct {
+    filter: ?struct { role: ?Role = null } = null,
+    limit: u16 = 10,
+};
+
+const resolvers = struct {
+    pub fn getMe(ctx: *httpx.graphql.Context) !User {
+        _ = ctx;
+        return .{
+            .id = "usr_101",
+            .name = "Example User",
+            .email = "user@example.com",
+            .role = .ADMIN,
+        };
+    }
+
+    pub fn getUsers(ctx: *httpx.graphql.Context, args: UsersArgs) ![]const User {
+        _ = ctx;
+        const wanted = if (args.filter) |f| f.role orelse .USER else .USER;
+        _ = args.limit;
+        return switch (wanted) {
+            .ADMIN => &.{
+                .{ .id = "1", .name = "Alice Cooper", .email = "alice@example.com", .role = .ADMIN },
+            },
+            .USER => &.{
+                .{ .id = "2", .name = "Bob Dylan", .email = "bob@example.com", .role = .USER },
+            },
+        };
+    }
+};
+
+const QueryRoot = httpx.graphql.Query(.{
+    .me = .{ .type = UserType, .description = "Current authenticated user", .resolve = resolvers.getMe },
+    .users = .{
+        .type = UserType,
+        .list = true,
+        .description = "List users, filtered by role",
+        .args = .{
+            .filter = UserFilter,
+            .limit = .{ .type = Scalar.int, .default = "10" },
+        },
+        .resolve = resolvers.getUsers,
+    },
+});
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .logging = .{},
+        .limits = .{ .maxConnections = 5 },
+    });
+    defer server.deinit();
+
+    try server.graphql(.{
+        .query = QueryRoot,
+        .types = &.{UserType},
+        .enums = &.{RoleEnum},
+        .inputs = &.{UserFilter},
+        .introspection = true,
+        .endpoint = graphqlEndpoint,
+    });
+
+    var docs = httpx.docs.init(allocator, &server.router);
+    try docs.mount(.{
+        .title = "HTTPX GraphQL & REST API",
+        .version = httpx.version,
+        .openapi = .{ .enabled = true, .route = "/openapi.json" },
+        .swagger = .{ .enabled = true, .route = "/docs" },
+        .redoc = .{ .enabled = true, .route = "/redoc" },
+        .scalar = .{ .enabled = true, .route = "/scalar" },
+        .graphiql = .{
+            .enabled = true,
+            .route = "/graphiql",
+            .graphqlEndpoint = graphqlEndpoint,
+            .defaultQuery = "{ me { id name role } }",
+        },
+    });
+    defer docs.deinit();
+
+    const port = server.localPort();
+    const thread = try server.start();
+    defer {
+        server.requestShutdown();
+        thread.join();
+    }
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var gqlBuf: [128]u8 = undefined;
+    const urlGraphql = try std.fmt.bufPrint(&gqlBuf, "http://127.0.0.1:{d}" ++ graphqlEndpoint, .{port});
+
+    const query = "{ me { id name role } users(filter: { role: ADMIN }, limit: 2) { id name role } }";
+    var gqlRes = try client.graphql(urlGraphql, query, null, .{});
+    defer gqlRes.deinit();
+    std.debug.print("POST /graphql -> status={d}, body={s}\n", .{ gqlRes.status, gqlRes.body });
+
+    const MeQuery = struct {
+        me: struct { id: []const u8, name: []const u8, role: []const u8 },
+    };
+    const payload = try gqlRes.json(httpx.graphql.Payload(MeQuery));
+    if (payload.data) |data| {
+        std.debug.print("typed me -> id={s} name={s} role={s}\n", .{ data.me.id, data.me.name, data.me.role });
+    }
+}
+```
+
+### Expected output
+
+```text
+POST /graphql -> status=200, body={"data":{"me":{"id":"usr_101","name":"Example User","role":"ADMIN"},"users":[{"id":"1","name":"Alice Cooper","role":"ADMIN"}]}}
+typed me -> id=usr_101 name=Example User role=ADMIN
+```
+
+## Server-Sent Events (SSE)
+
+Format `text/event-stream` responses using `httpx.sse.Writer`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn sseHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    var writer = httpx.sse.Writer.init(ctx.allocator);
+    defer writer.deinit();
+    try writer.writeEvent(&.{"Connected to SSE live stream"}, .{ .event = "status", .id = 1, .retryMs = 5000 });
+    try writer.writeEvent(&.{"First data packet"}, .{ .event = "message", .id = 2 });
+    const body = try ctx.allocator.dupe(u8, writer.buffered());
+
+    return .{
+        .status = 200,
+        .body = body,
+        .contentType = "text/event-stream; charset=utf-8",
+        .headers = try ctx.allocator.dupe(httpx.router.Header, &[_]httpx.router.Header{
+            .{ .name = "Cache-Control", .value = "no-cache" },
+            .{ .name = "Connection", .value = "keep-alive" },
+        }),
+    };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .limits = .{ .maxConnections = 5 },
+    });
+    defer server.deinit();
+
+    try server.get("/events", sseHandler);
+
+    const port = server.localPort();
+    const thread = try server.start();
+    defer {
+        server.requestShutdown();
+        thread.join();
+    }
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var urlBuf: [128]u8 = undefined;
+    const urlEvents = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/events", .{port});
+    var res = try client.get(urlEvents, .{});
+    defer res.deinit();
+    std.debug.print("GET /events -> status={d}, body={s}\n", .{ res.status, res.body });
+}
+```
+
+### Expected output
+
+```text
+GET /events -> status=200, body=event: status
+id: 1
+retry: 5000
+data: Connected to SSE live stream
+
+event: message
+id: 2
+data: First data packet
+```
+
+## Live reload server
+
+Inject the live reload client into HTML responses and watch static directories with `.liveReload`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn indexHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    const htmlContent =
+        \\<!DOCTYPE html>
+        \\<html>
+        \\<head>
+        \\  <title>Live Reload Demo</title>
+        \\  <link rel="stylesheet" href="/style.css">
+        \\</head>
+        \\<body>
+        \\  <h1>Live Reload with HTTPX</h1>
+        \\  <p>Modify files to see instant reload.</p>
+        \\</body>
+        \\</html>
+    ;
+    return ctx.html(htmlContent);
+}
+
+fn styleHandler(_: *httpx.router.Context) anyerror!httpx.router.Response {
+    return .{
+        .status = 200,
+        .body = "body { background: #1e1e2e; color: #cdd6f4; font-family: sans-serif; }",
+        .contentType = "text/css; charset=utf-8",
+    };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .limits = .{ .maxConnections = 4 },
+        .liveReload = .{
+            .enabled = true,
+            .watch = true,
+            .watchDir = "examples/web/static",
+        },
+    });
+    defer server.deinit();
+
+    try server.get("/", indexHandler);
+    try server.get("/style.css", styleHandler);
+
+    const port = server.localPort();
+    const thread = try server.start();
+    defer {
+        server.requestShutdown();
+        thread.join();
+    }
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    const rootUrl = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/", .{port});
+    defer allocator.free(rootUrl);
+
+    var res = try client.get(rootUrl, .{});
+    defer res.deinit();
+    std.debug.print("GET / returned status {d} (Content-Type: {s})\n", .{ res.status, res.contentType() });
+
+    var doc = try httpx.parsing.init(allocator, .{}).parseHtml(res.body);
+    defer doc.deinit();
+    std.debug.print("Parsed Page Title: '{s}'\n", .{try doc.title()});
+}
+```
+
+### Expected output
+
+```text
+GET / returned status 200 (Content-Type: text/html; charset=utf-8)
+Parsed Page Title: 'Live Reload Demo'
+```
+
+## Debounced file watcher
+
+Monitor files with `httpx.Watcher`, configure debounce/poll intervals, and consume queued events via `watcher.next()`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn onFileChanged(event: httpx.WatchEvent, _: ?*anyopaque) void {
+    std.debug.print("File event: {s} | Strategy: {s} | Kind: {s}\n", .{
+        event.path,
+        @tagName(event.strategy),
+        @tagName(event.kind),
+    });
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const watchTarget = "watcher_demo_asset.txt";
+    try httpx.fs.writeFile(watchTarget, "Version 1");
+    defer httpx.fs.deleteFile(watchTarget) catch {};
+
+    var watcher = try httpx.Watcher.init(allocator, io, .{
+        .dirPath = ".",
+        .debounceMs = 50,
+        .pollMs = 50,
+        .onChange = onFileChanged,
+    });
+    defer watcher.deinit();
+
+    try watcher.watchFile(watchTarget);
+    try watcher.start();
+
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(100), .awake) catch {};
+    try httpx.fs.writeFile(watchTarget, "Version 2 (Modified)");
+    std.Io.sleep(io, std.Io.Duration.fromMilliseconds(200), .awake) catch {};
+
+    var eventCount: usize = 0;
+    while (watcher.next()) |event| {
+        eventCount += 1;
+        std.debug.print("Dequeued event #{d}: path='{s}', kind={s}\n", .{
+            eventCount,
+            event.path,
+            @tagName(event.kind),
+        });
+    }
+
+    std.debug.print("Total changes captured: {d} (dequeued: {d})\n", .{
+        watcher.changeCount(),
+        eventCount,
+    });
+}
+```
+
+### Expected output
+
+```text
+File event: watcher_demo_asset.txt | Strategy: poll | Kind: modified
+Dequeued event #1: path='watcher_demo_asset.txt', kind=modified
+Total changes captured: 1 (dequeued: 1)
+```
+
+## Prometheus metrics and snapshots
+
+Expose Prometheus text metrics at `/metrics` with `server.metrics("/metrics")` and inspect atomic counters via `server.snapshot()`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn dataHandler(_: *httpx.router.Context) anyerror!httpx.router.Response {
+    return .{ .status = 200, .body = "{\"data\":\"some value\",\"count\":42}", .contentType = "application/json" };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .limits = .{ .maxConnections = 5 },
+    });
+    defer server.deinit();
+
+    try server.get("/api/data", dataHandler);
+    try server.metrics("/metrics");
+
+    const port = server.localPort();
+    const thread = try server.start();
+    defer {
+        server.requestShutdown();
+        thread.join();
+    }
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var urlBuf: [128]u8 = undefined;
+    const urlData = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/api/data", .{port});
+    var res1 = try client.get(urlData, .{});
+    res1.deinit();
+
+    const urlMetrics = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/metrics", .{port});
+    var resMetrics = try client.get(urlMetrics, .{});
+    defer resMetrics.deinit();
+    std.debug.print("GET /metrics -> status={d}, size={d} bytes\n", .{ resMetrics.status, resMetrics.body.len });
+
+    const snap = server.snapshot();
+    std.debug.print("Snapshot: uptime={d}ms, requestsTotal={d}, errorRate={d:.2}%\n", .{
+        snap.uptimeMs,
+        snap.requestsTotal,
+        httpx.metrics.serverErrorRate(snap) * 100.0,
+    });
+}
+```
+
+### Expected output
+
+```text
+GET /metrics -> status=200, size=... bytes
+Snapshot: uptime=1ms, requestsTotal=2, errorRate=0.00%
+```
+
+## Cookie and session route handlers
+
+Inspect query parameters and cookies in request handlers alongside stateful session endpoints:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn setCookieHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    const name = ctx.queryParam("name") orelse "guest";
+    _ = name;
+    return .{ .status = 200, .body = "{\"message\":\"Cookie set\"}", .contentType = "application/json" };
+}
+
+fn getCookieHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    const username = ctx.cookie("username") orelse "anonymous";
+    _ = username;
+    return .{ .status = 200, .body = "{\"username\":\"anonymous\"}", .contentType = "application/json" };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .limits = .{ .maxConnections = 5 },
+    });
+    defer server.deinit();
+
+    try server.get("/set", setCookieHandler);
+    try server.get("/get", getCookieHandler);
+
+    const port = server.localPort();
+    const thread = try server.start();
+    defer {
+        server.requestShutdown();
+        thread.join();
+    }
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var urlBuf: [128]u8 = undefined;
+    const urlGet = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/get", .{port});
+    var res = try client.get(urlGet, .{});
+    defer res.deinit();
+    std.debug.print("GET /get -> status={d}, body={s}\n", .{ res.status, res.body });
+}
+```
+
+### Expected output
+
+```text
+GET /get -> status=200, body={"username":"anonymous"}
+```
+
+## Rate limiting and template rendering
+
+Enforce a bounded fixed-window `httpx.RateLimiter` in middleware and render an HTML response with `httpx.templates.Engine`.
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var limiter = httpx.RateLimiter.init(allocator, io, .{
+        .policy = .{ .limit = 2, .windowMs = 60_000, .burst = 0, .ttlMs = 300_000 },
+        .maxEntries = 1024,
+    });
+    defer limiter.deinit();
+
+    const first = try limiter.checkDetailed("ip:127.0.0.1");
+    const second = try limiter.checkDetailed("ip:127.0.0.1");
+    const third = try limiter.checkDetailed("ip:127.0.0.1");
+    std.debug.print("allowed: {}, {}, {}\n", .{ first.allowed, second.allowed, third.allowed });
+
+    var engine = try httpx.templates.Engine.init(allocator, io, .{ .enabled = false });
+    defer engine.deinit();
+
+    const rendered = try engine.renderString("<h1>Hello {{ name }}</h1>", .{ .name = "httpx.zig" });
+    defer allocator.free(rendered);
+    std.debug.print("rendered: {s}\n", .{rendered});
+}
+```
+
+### Expected output
+
+```text
+allowed: true, true, false
+rendered: <h1>Hello httpx.zig</h1>
+```
+
+## Related guides
+
+- [Static Files](/httpx.zig/docs/server/static-files/) and [SPA Hosting](/httpx.zig/docs/server/spa/)
+- [GraphQL](/httpx.zig/docs/server/graphql/)
+- [WebSocket Server](/httpx.zig/docs/server/websockets/) and [Server-Sent Events (SSE)](/httpx.zig/docs/server/sse/)
+- [Observability metrics](/httpx.zig/docs/observability/metrics/)
+
+## Source
+
+- [Web modules (`src/web/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/web/)
+- [Examples directory (`examples/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/examples/)

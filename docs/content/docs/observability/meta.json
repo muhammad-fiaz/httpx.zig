@@ -1,0 +1,11 @@
+{
+  "title": "Observability",
+  "description": "Structured logging, client/server events, Prometheus metrics, and W3C Trace Context propagation.",
+  "pages": [
+    "index",
+    "logging",
+    "events",
+    "metrics",
+    "tracing"
+  ]
+}

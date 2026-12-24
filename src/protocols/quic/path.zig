@@ -10,10 +10,15 @@ pub const MAX_PROBES_PER_ROUND = 2;
 pub const MAX_ROUNDS = 10;
 pub const CHALLENGE_LEN = 8;
 
+/// QUIC path validation state.
 pub const State = enum {
+    /// Idle path.
     idle,
+    /// Path validation in progress.
     validating,
+    /// Path validated.
     validated,
+    /// Path validation failed.
     failed,
 };
 
@@ -28,10 +33,12 @@ pub const PathValidator = struct {
     answerHead: usize = 0,
     len: usize = 0,
     round: u32 = 0,
+    /// Started ts in milliseconds. Defaults to `0`.
     startedTsMs: u64 = 0,
 
     ptoBaseMs: u64,
 
+    /// Creates a new `PathValidator` from `ptoBaseMs`.
     pub fn init(ptoBaseMs: u64) PathValidator {
         return .{ .ptoBaseMs = @max(ptoBaseMs, 1) };
     }
@@ -175,14 +182,17 @@ pub const PathValidator = struct {
         return 3 * self.ptoBaseMs;
     }
 
+    /// Converts to tal milliseconds.
     pub fn totalMs(self: *const PathValidator) u64 {
         return 3 * self.probeMs();
     }
 
+    /// Reports whether validated.
     pub fn isValidated(self: *const PathValidator) bool {
         return self.state == .validated;
     }
 
+    /// Restarts path validation from the unvalidated state.
     pub fn reset(self: *PathValidator) void {
         self.* = .{ .ptoBaseMs = self.ptoBaseMs };
     }

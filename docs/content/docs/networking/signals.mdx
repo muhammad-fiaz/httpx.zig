@@ -1,0 +1,95 @@
+---
+title: Signals
+description: Subscribe to process signals cross-platform and integrate them with graceful server shutdown.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Signals"
+  - "networking"
+  - "Server.init"
+  - "drainMs"
+  - "Event"
+  - "count"
+  - "requestShutdown"
+---
+
+`httpx.signals` provides cross-platform signal delivery (POSIX signals and Windows console/CRT handlers). Callbacks run on normal execution context, never inside an asynchronous signal handler, so they can safely call server APIs.
+
+## Automatic server handling
+
+By default `Server.init` installs signal handling with `.signals = .{}`:
+
+```zig
+.signals = .{
+    .enabled = true,
+    .interrupt = true,
+    .terminate = true,
+    .close = true,
+    .logoff = false,
+    .shutdown = true,
+    .drainMs = 10_000,
+    .onSignal = onSignal,
+    .ctx = userContext,
+},
+```
+
+- Handling is installed when the first server runs and restored when the last server stops.
+- On the first signal the server requests a graceful shutdown and drains active work for up to `drainMs`.
+- A second signal can force a stop.
+- Set `.enabled = false` to keep full ownership of process signals.
+
+## Manual subscriptions
+
+```zig
+fn onSignal(context: ?*anyopaque, event: httpx.signals.Event) void {
+    const server: *httpx.Server = @ptrCast(@alignCast(context.?));
+    if (event.count >= 2) {
+        server.stop();
+    } else {
+        server.requestShutdown();
+    }
+}
+
+var server = try httpx.Server.init(allocator, io, .{
+    .host = "127.0.0.1",
+    .port = 8080,
+    .signals = .{ .enabled = false },
+});
+defer server.deinit();
+
+var subscription = try httpx.signals.register(&server, onSignal, .{
+    .interrupt = true,
+    .terminate = true,
+    .close = true,
+    .logoff = true,
+    .shutdown = true,
+});
+defer subscription.unregister();
+
+server.run();
+```
+
+`register(context, callback, config)` returns a subscription. `unregister()` waits for any in-flight callback to finish before returning, so it is safe to destroy resources afterwards. `Event` carries the signal kind and a coalesced `count` for repeated delivery.
+
+## Platform support
+
+- Linux, macOS, and BSDs use POSIX signal handling.
+- Windows uses console control handlers and CRT signal handlers.
+- Unsupported platforms fall back to a no-op backend.
+
+## Examples
+
+- `examples/server/signals/manual.zig`: manual subscription driving `requestShutdown` and `stop`.
+- `examples/server/signals/default.zig`: server-integrated signal handling.
+- `examples/server/signals/custom.zig`: custom signal callback configuration.
+
+## Next steps
+
+- [Server overview](/httpx.zig/docs/server/)
+- [Server configuration](/httpx.zig/docs/server/configuration/)
+- [Concurrency](/httpx.zig/docs/networking/concurrency/)
+
+## Source
+
+- [Networking & DNS (`src/net/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/net/)
+- [TCP/UDP sockets (`src/sockets/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/sockets/)

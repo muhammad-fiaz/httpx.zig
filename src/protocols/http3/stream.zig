@@ -23,47 +23,71 @@ const Allocator = std.mem.Allocator;
 const frameMod = @import("frame.zig");
 const qpackMod = @import("qpack.zig");
 const quicVarint = @import("../quic/varint.zig");
-const parseMod = @import("../../common/parse.zig");
+const parseMod = @import("../../common/root.zig").parse;
+const http1Semantics = @import("../http1/common/semantics.zig");
 
 pub const H3Error = frameMod.H3Error;
 pub const FieldLine = qpackMod.FieldLine;
 
+/// Upper bound for a single control-stream frame payload that is buffered
+/// before dispatch. Defined control frames are much smaller; this prevents a
+/// peer from making the stream buffer grow without bound with a large frame.
+pub const MAX_CONTROL_FRAME_PAYLOAD: u64 = 64 * 1024;
+
+/// Endpoint role in an HTTP/3 connection.
 pub const Role = enum { client, server };
 
 /// Which half of the exchange this stream receives.
 pub const StreamMode = enum {
-    /// Server side: the peer sends a request.
+    /// Client request receive stream.
     requestRecv,
-    /// Client side: the peer sends a response.
+    /// Server response receive stream.
     responseRecv,
-    /// Unidirectional stream; the type varint is parsed from the stream.
+    /// Unidirectional stream.
     uni,
 };
 
 /// HTTP message phase on a request/response stream.
 pub const HttpState = enum {
+    /// Waiting for response headers.
     needHeaders,
+    /// Receiving response headers.
     headers,
+    /// Receiving response body data.
     data,
+    /// Receiving trailing headers.
     trailers,
+    /// Response complete.
     done,
 };
 
 /// Unidirectional stream kind once the type varint is parsed.
 pub const UniKind = enum {
+    /// Stream role not yet determined.
     undecided,
+    /// Control stream.
     control,
+    /// QPACK encoder stream.
     qpackEncoder,
+    /// QPACK decoder stream.
     qpackDecoder,
+    /// Push stream.
     push,
+    /// Unrecognized unidirectional stream.
     unknown,
 };
 
+/// HTTP/3 stream event callbacks.
 pub const Callbacks = struct {
+    /// Opaque pointer passed through to callbacks.
     ctx: ?*anyopaque = null,
+    /// Callback invoked when headers arrive.
     onHeaders: ?*const fn (ctx: ?*anyopaque, sid: u64, fields: []const FieldLine, interim: bool) void = null,
+    /// Callback invoked when data arrives.
     onData: ?*const fn (ctx: ?*anyopaque, sid: u64, data: []const u8) void = null,
+    /// Callback invoked when trailers arrive.
     onTrailers: ?*const fn (ctx: ?*anyopaque, sid: u64, fields: []const FieldLine) void = null,
+    /// Callback invoked when a message completes.
     onMessageEnd: ?*const fn (ctx: ?*anyopaque, sid: u64) void = null,
     /// A complete control-stream frame ready for connection state.
     onControlFrame: ?*const fn (ctx: ?*anyopaque, sid: u64, frameType: u64, payload: []const u8) void = null,
@@ -71,10 +95,13 @@ pub const Callbacks = struct {
     /// other processing, so the connection layer can reject duplicate
     /// critical streams via `failExtern`.
     onUniType: ?*const fn (ctx: ?*anyopaque, sid: u64, streamType: u64) void = null,
+    /// Callback invoked when a stream is reset.
     onReset: ?*const fn (ctx: ?*anyopaque, sid: u64, code: u64) void = null,
+    /// Callback invoked on a protocol or stream error.
     onError: ?*const fn (ctx: ?*anyopaque, sid: u64, code: H3Error) void = null,
 };
 
+/// HTTP/3 stream errors.
 pub const Error = error{
     StreamClosed,
     OutOfMemory,
@@ -117,6 +144,7 @@ pub fn findField(fields: []const FieldLine, name: []const u8) ?[]const u8 {
     return null;
 }
 
+/// HTTP/3 request or control stream state.
 pub const Stream = struct {
     allocator: Allocator,
     id: u64,
@@ -126,6 +154,7 @@ pub const Stream = struct {
     qdec: *qpackMod.Decoder,
     qenc: *qpackMod.Encoder,
 
+    /// Byte buffer.
     buf: std.ArrayList(u8) = .empty,
     /// Parse cursor: bytes before it are delivered or skipped.
     off: usize = 0,
@@ -164,6 +193,7 @@ pub const Stream = struct {
     /// A final response status whose semantics forbid message content.
     responseBodyForbidden: bool = false,
 
+    /// Creates a new `Stream` from `id`, `mode`, `role`, `cbs`, `qdec`, and `qenc`.
     pub fn init(
         allocator: Allocator,
         id: u64,
@@ -184,6 +214,7 @@ pub const Stream = struct {
         };
     }
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *Stream) void {
         self.buf.deinit(self.allocator);
         self.decoderAck.deinit(self.allocator);
@@ -332,6 +363,10 @@ pub const Stream = struct {
                     return;
                 },
             };
+            if (header.length > MAX_CONTROL_FRAME_PAYLOAD) {
+                self.fail(.excessiveLoad);
+                return;
+            }
             const n = std.math.cast(usize, header.length) orelse {
                 self.fail(.frameError);
                 return;
@@ -455,6 +490,14 @@ pub const Stream = struct {
             if (header.frameType != 0x1) {
                 self.pendingUnknownRemaining = header.length;
                 continue;
+            }
+            // Reject an oversized HEADERS frame from its header, before
+            // buffering the full payload. QPACK rejects sections above this
+            // limit, so waiting for the bytes can only waste memory.
+            const maxSectionBytes = std.math.add(u64, self.qdec.maxFieldSectionSize, 16) catch std.math.maxInt(u64);
+            if (header.length > maxSectionBytes) {
+                self.fail(.qpackGeneralError);
+                return;
             }
             const n = std.math.cast(usize, header.length) orelse {
                 self.fail(.frameError);
@@ -592,7 +635,7 @@ pub const Stream = struct {
         const status = findField(fields, ":status") orelse return false;
         if (status.len != 3 or status[0] != '1') return false;
         for (status[1..]) |c| {
-            if (c < '0' or c > '9') return false;
+            if (!std.ascii.isDigit(c)) return false;
         }
         return true;
     }
@@ -653,7 +696,7 @@ pub const Stream = struct {
                     if (scheme != null or !isScheme(f.value)) return .messageError;
                     scheme = f.value;
                 } else if (std.mem.eql(u8, f.name, ":authority")) {
-                    if (authority != null or f.value.len == 0 or !isPseudoValue(f.value)) return .messageError;
+                    if (authority != null or !http1Semantics.validAuthority(f.value)) return .messageError;
                     authority = f.value;
                 } else if (std.mem.eql(u8, f.name, ":path")) {
                     if (path != null or f.value.len == 0 or !isPseudoValue(f.value)) return .messageError;
@@ -671,7 +714,7 @@ pub const Stream = struct {
                 seenRegular = true;
                 if (!isFieldName(f.name)) return .messageError;
                 if (std.mem.eql(u8, f.name, "host")) {
-                    if (host != null or !isPseudoValue(f.value)) return .messageError;
+                    if (host != null or !http1Semantics.validAuthority(f.value)) return .messageError;
                     host = f.value;
                 }
                 if (self.checkRegularHeader(f.name, f.value)) |code| return code;
@@ -690,16 +733,14 @@ pub const Stream = struct {
             // This implementation never advertises ENABLE_CONNECT_PROTOCOL,
             // so extended CONNECT (:protocol) is rejected.
             if (scheme != null or path != null) return .messageError;
-            if (authority == null) return .messageError;
+            const connectAuthority = authority orelse return .messageError;
+            if (http1Semantics.classifyTarget("CONNECT", connectAuthority) == null) return .messageError;
             if (protocol != null) return .messageError;
         } else {
             if (scheme == null or path == null) return .messageError;
             if (authority == null and host == null) return .messageError;
             if (protocol != null) return .messageError;
-            const p = path.?;
-            if (p.len == 0) return .messageError;
-            if (p[0] != '/' and !(p.len == 1 and p[0] == '*')) return .messageError;
-            if (p[0] == '*' and !std.mem.eql(u8, m, "OPTIONS")) return .messageError;
+            if (http1Semantics.classifyTarget(m, path.?) == null) return .messageError;
         }
         if (self.captureContentLength(fields)) |code| return code;
         return null;
@@ -762,9 +803,7 @@ pub const Stream = struct {
             if (f.name.len == 0) return .messageError;
             if (f.name[0] == ':') return .messageError; // no pseudos in trailers
             if (!isFieldName(f.name)) return .messageError;
-            // Content-Length describes the message body and must not be
-            // repeated in trailers (RFC 9110 Section 6.5).
-            if (std.mem.eql(u8, f.name, "content-length")) return .messageError;
+            if (!http1Semantics.trailerAllowed(f.name)) return .messageError;
             if (self.checkRegularHeader(f.name, f.value)) |code| return code;
         }
         return null;
@@ -782,22 +821,17 @@ pub const Stream = struct {
     }
 
     fn captureContentLength(self: *Stream, fields: []const FieldLine) ?H3Error {
-        var seen: ?[]const u8 = null;
+        var seen: ?u64 = null;
         for (fields) |f| {
             if (!std.mem.eql(u8, f.name, "content-length")) continue;
-            if (f.value.len == 0) return .messageError;
-            for (f.value) |c| {
-                if (c < '0' or c > '9') return .messageError;
-            }
+            const n = parseMod.parseUint(u64, f.value) orelse return .messageError;
             if (seen) |prev| {
-                if (!std.mem.eql(u8, prev, f.value)) return .messageError;
+                if (prev != n) return .messageError;
                 continue;
             }
-            seen = f.value;
+            seen = n;
         }
-        if (seen) |v| {
-            self.contentLength = std.fmt.parseInt(u64, v, 10) catch return .messageError;
-        }
+        self.contentLength = seen;
         return null;
     }
 };
@@ -829,6 +863,7 @@ const TestRec = struct {
     lastControlType: u64 = 0,
     uniTypes: usize = 0,
     lastUniType: u64 = 0,
+    /// Optional last error. Defaults to `null`.
     lastErr: ?H3Error = null,
     sawGet: bool = false,
 
@@ -1274,6 +1309,11 @@ test "h3stream trailers reject content-length and malformed values" {
     try wire.appendSlice(a, f2);
     s.feed(wire.items, true);
     try std.testing.expectEqual(H3Error.messageError, rec.lastErr.?);
+
+    const hostTrailer = [_]FieldLine{.{ .name = "host", .value = "example.com" }};
+    try std.testing.expectEqual(H3Error.messageError, s.validateTrailers(&hostTrailer).?);
+    const expectTrailer = [_]FieldLine{.{ .name = "expect", .value = "100-continue" }};
+    try std.testing.expectEqual(H3Error.messageError, s.validateTrailers(&expectTrailer).?);
 }
 
 test "h3stream data before headers is malformed" {
@@ -1317,12 +1357,20 @@ test "h3stream header validation matrix" {
         .{ .heads = &.{ .{ ":method", "OPTIONS" }, .{ ":scheme", "https" }, .{ ":authority", "x" }, .{ ":path", "*" } }, .ok = true },
         // Minimal valid GET.
         .{ .heads = &.{ .{ ":method", "GET" }, .{ ":scheme", "https" }, .{ ":authority", "x" }, .{ ":path", "/" } }, .ok = true },
+        // Plain CONNECT requires authority-form host:port.
+        .{ .heads = &.{ .{ ":method", "CONNECT" }, .{ ":authority", "example.com" } }, .ok = false },
+        .{ .heads = &.{ .{ ":method", "CONNECT" }, .{ ":authority", "example.com:443" } }, .ok = true },
         // Empty scheme is not a valid URI scheme.
         .{ .heads = &.{ .{ ":method", "GET" }, .{ ":scheme", "" }, .{ ":authority", "x" }, .{ ":path", "/" } }, .ok = false },
         // Scheme/path/authority may not contain spaces.
         .{ .heads = &.{ .{ ":method", "GET" }, .{ ":scheme", "ht tps" }, .{ ":authority", "x" }, .{ ":path", "/" } }, .ok = false },
         .{ .heads = &.{ .{ ":method", "GET" }, .{ ":scheme", "https" }, .{ ":authority", "x y" }, .{ ":path", "/" } }, .ok = false },
+        // Malformed authority ports are rejected consistently with HTTP/1 and HTTP/2.
+        .{ .heads = &.{ .{ ":method", "GET" }, .{ ":scheme", "https" }, .{ ":authority", "example.com:bad" }, .{ ":path", "/" } }, .ok = false },
+        .{ .heads = &.{ .{ ":method", "GET" }, .{ ":scheme", "https" }, .{ ":authority", "example.com:65536" }, .{ ":path", "/" } }, .ok = false },
+        .{ .heads = &.{ .{ ":method", "GET" }, .{ ":scheme", "https" }, .{ ":authority", "x" }, .{ ":path", "/" }, .{ "host", "example.com:bad" } }, .ok = false },
         .{ .heads = &.{ .{ ":method", "GET" }, .{ ":scheme", "https" }, .{ ":authority", "x" }, .{ ":path", "/a b" } }, .ok = false },
+        .{ .heads = &.{ .{ ":method", "GET" }, .{ ":scheme", "https" }, .{ ":authority", "x" }, .{ ":path", "/private#fragment" } }, .ok = false },
         // Field value leading/trailing whitespace is malformed.
         .{ .heads = &.{ .{ ":method", "GET" }, .{ ":scheme", "https" }, .{ ":authority", "x" }, .{ ":path", "/" }, .{ "x-pad", " v" } }, .ok = false },
         .{ .heads = &.{ .{ ":method", "GET" }, .{ ":scheme", "https" }, .{ ":authority", "x" }, .{ ":path", "/" }, .{ "x-pad", "v\t" } }, .ok = false },
@@ -1380,6 +1428,33 @@ test "h3stream content length mismatch fails at fin" {
     try wire.appendSlice(a, df);
     s.feed(wire.items, true); // declares 10, delivers 2
     try std.testing.expectEqual(H3Error.messageError, rec.lastErr.?);
+}
+
+test "h3stream duplicate content lengths compare decimal values" {
+    const a = std.testing.allocator;
+    var qdec = qpackMod.Decoder.init(a);
+    defer qdec.deinit();
+    var qenc = qpackMod.Encoder.init(a);
+    defer qenc.deinit();
+    var rec = TestRec{};
+    var s = testBidi(a, &rec, 0, .requestRecv, &qdec, &qenc);
+    defer s.deinit();
+
+    const equivalent = [_]FieldLine{
+        .{ .name = "content-length", .value = "01" },
+        .{ .name = "content-length", .value = "1" },
+    };
+    try std.testing.expect(s.captureContentLength(&equivalent) == null);
+    try std.testing.expectEqual(@as(?u64, 1), s.contentLength);
+
+    const conflicting = [_]FieldLine{
+        .{ .name = "content-length", .value = "1" },
+        .{ .name = "content-length", .value = "2" },
+    };
+    try std.testing.expectEqual(H3Error.messageError, s.captureContentLength(&conflicting).?);
+
+    const malformed = [_]FieldLine{.{ .name = "content-length", .value = "1_0" }};
+    try std.testing.expectEqual(H3Error.messageError, s.captureContentLength(&malformed).?);
 }
 
 test "h3stream qpack blocked parks then resumes" {
@@ -1669,4 +1744,34 @@ test "regression: http3 stream feed state machine under mutations" {
         helper.feedStream(.uni, mut[0..copyLen]);
         helper.feedStream(.requestRecv, mut[0..copyLen]);
     }
+}
+
+test "h3stream rejects oversized HEADERS and control frames before buffering" {
+    const a = std.testing.allocator;
+    var qdec = qpackMod.Decoder.init(a);
+    defer qdec.deinit();
+    var qenc = qpackMod.Encoder.init(a);
+    defer qenc.deinit();
+
+    // A HEADERS frame declaring more than maxFieldSectionSize + 16 bytes is
+    // rejected from the frame header, with no payload supplied.
+    var rec = TestRec{};
+    var bidi = testBidi(a, &rec, 0, .requestRecv, &qdec, &qenc);
+    defer bidi.deinit();
+    var hbuf: [16]u8 = undefined;
+    const hn = try frameMod.encodeFrameHeader(&hbuf, 0x1, qdec.maxFieldSectionSize + 17);
+    bidi.feed(hbuf[0..hn], false);
+    try std.testing.expectEqual(H3Error.qpackGeneralError, rec.lastErr.?);
+    try std.testing.expect(bidi.buf.items.len <= hn);
+
+    // A control frame declaring more than the control payload cap is
+    // rejected as excessive load without buffering the declared payload.
+    var rec2 = TestRec{};
+    var ctrl = Stream.init(a, 3, .uni, .client, rec2.cbs(), &qdec, &qenc);
+    defer ctrl.deinit();
+    ctrl.feed(&.{0x00}, false);
+    const cn = try frameMod.encodeFrameHeader(&hbuf, 0x4, MAX_CONTROL_FRAME_PAYLOAD + 1);
+    ctrl.feed(hbuf[0..cn], false);
+    try std.testing.expectEqual(H3Error.excessiveLoad, rec2.lastErr.?);
+    try std.testing.expect(ctrl.buf.items.len <= cn);
 }

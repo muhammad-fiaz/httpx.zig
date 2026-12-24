@@ -12,6 +12,7 @@ const z = @import("zigantic");
 const hmac = std.crypto.auth.hmac;
 const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256;
 
+/// QUIC crypto errors.
 pub const Error = error{UnsupportedVersion};
 
 /// AEAD key length for AES-128-GCM.
@@ -35,6 +36,7 @@ pub const initialSaltV2 = [_]u8{
     0xf9, 0xbd, 0x2e, 0xd9,
 };
 
+/// Returns the QUIC initial salt for `version`.
 pub fn saltForVersion(version: u32) Error![20]u8 {
     return switch (version) {
         0x00000001 => initialSaltV1,
@@ -95,9 +97,10 @@ pub fn deriveSecretWithContext(prk: [32]u8, comptime label: []const u8, contextH
     return out;
 }
 
+/// QUIC packet protection cipher suite.
 pub const Cipher = enum { aes128Gcm, aes256Gcm, chacha20Poly1305 };
 
-/// Packet-protection keys for one direction at one encryption level.
+/// Validation schema for `ProtectionKeys`.
 const ProtectionKeysSchema = z.objectOf(.{
     // AEAD key (16 bytes for AES-128-GCM, 32 for AES-256-GCM/ChaCha20-Poly1305).
     .key = z.withDefault(z.fixedArray(z.integer(u8, .{}), 32, .{}), @as([32]u8, @splat(0))),
@@ -109,6 +112,7 @@ const ProtectionKeysSchema = z.objectOf(.{
     .hpLen = z.withDefault(z.positiveInt(usize, .{ .max = 32 }), keyLen128),
     .cipher = z.withDefault(z.enumType(Cipher, .{}), .aes128Gcm),
 }, .{});
+/// Packet-protection keys for one direction at one encryption level.
 pub const ProtectionKeys = ProtectionKeysSchema.Value;
 
 /// Derives {key, iv, hp} from a secret using QUIC labels (AES-128-GCM, 16-byte key).
@@ -171,10 +175,12 @@ pub fn deriveProtectionKeysForCipher(secret: [32]u8, cipher: Cipher) ProtectionK
     return deriveProtectionKeysForCipherAndVersion(secret, cipher, 0x00000001);
 }
 
+/// QUIC initial secrets and packet protection keys.
 pub const InitialSecrets = struct {
     client: [32]u8,
     server: [32]u8,
 };
+/// Endpoint side used for initial key derivation.
 pub const InitialSide = enum { client, server };
 
 /// Computes the Initial secrets for a destination connection ID.
@@ -192,6 +198,7 @@ pub fn initialProtection(secrets: InitialSecrets, side: InitialSide) ProtectionK
     return initialProtectionForVersion(secrets, side, 0x00000001);
 }
 
+/// Derives initial packet protection keys for `version` and `side`.
 pub fn initialProtectionForVersion(secrets: InitialSecrets, side: InitialSide, version: u32) ProtectionKeys {
     return switch (side) {
         .client => deriveProtectionKeysForVersion(secrets.client, version),
@@ -204,6 +211,7 @@ pub fn nextApplicationSecret(current: [32]u8) [32]u8 {
     return nextApplicationSecretForVersion(current, 0x00000001);
 }
 
+/// Derives the next application traffic secret for `version`.
 pub fn nextApplicationSecretForVersion(current: [32]u8, version: u32) [32]u8 {
     return if (version == 0x6B3343CF)
         deriveSecret(current, "quicv2 ku")

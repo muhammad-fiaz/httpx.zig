@@ -1,0 +1,343 @@
+---
+title: Networking and Parsing Examples
+description: Complete runnable examples for DNS caching, address resolution, HTML/XML DOM parsing, CSS selectors, feeds, and compression.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Networking and Parsing Examples"
+  - "dnsCache"
+  - "client.resolve"
+  - "parseHtml"
+  - "doc.select"
+---
+
+Networking and parsing helpers work directly with explicit `std.mem.Allocator` and `std.Io` ownership.
+
+## DNS caching with `httpx.Client`
+
+Enable positive/negative DNS caching on `httpx.Client` to avoid redundant resolver lookups across requests:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn getHandler(_: *httpx.router.Context) anyerror!httpx.router.Response {
+    return .{ .status = 200, .body = "ok-get" };
+}
+
+fn headersHandler(_: *httpx.router.Context) anyerror!httpx.router.Response {
+    return .{ .status = 200, .body = "ok-headers" };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+    });
+    defer server.deinit();
+    try server.router.add(.GET, "/get", getHandler, .{});
+    try server.router.add(.GET, "/headers", headersHandler, .{});
+    const port = server.localPort();
+    const thread = try server.start();
+
+    var client = httpx.Client.init(allocator, io, .{
+        .dnsCache = .{
+            .enable = true,
+            .ttlMs = 60_000,
+        },
+    });
+    defer client.deinit();
+
+    var urlBuf: [64]u8 = undefined;
+    const url1 = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/get", .{port});
+    var r1 = try client.get(url1, .{});
+    defer r1.deinit();
+    std.debug.print("R1 Status: {d}\n", .{r1.status});
+
+    const url2 = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/headers", .{port});
+    var r2 = try client.get(url2, .{});
+    defer r2.deinit();
+    std.debug.print("R2 Status: {d}\n", .{r2.status});
+
+    server.requestShutdown();
+    thread.join();
+}
+```
+
+### Expected output
+
+```text
+R1 Status: 200
+R2 Status: 200
+```
+
+## Explicit address resolution
+
+Resolve dual-stack and IPv4-only addresses with `client.resolve` and URL targets with `client.resolveUrl`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var addrs = client.resolve("httpbun.com", .{ .family = .ipv4, .port = 443 }) catch |err| {
+        std.debug.print("DNS lookup failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    defer addrs.deinit();
+
+    for (addrs.items) |addr| {
+        std.debug.print("IPv4: {f}:{d}\n", .{ addr, addr.port });
+    }
+}
+```
+
+### Expected output
+
+```text
+IPv4: 18.209.167.25:443
+```
+
+## Network connectivity check
+
+Probe external connectivity using `httpx.net.connectivity` or a reusable `httpx.Client`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    const result = client.checkHosts(&.{ "1.1.1.1:53", "[2606:4700:4700::1111]:53" }, .{ .timeoutMs = 2000 });
+    if (result.isOnline()) {
+        std.debug.print("Online: endpoint={s} latency={?d}ms\n", .{
+            result.endpointStr(),
+            result.latencyMs,
+        });
+    } else {
+        std.debug.print("Offline: endpoints unreachable\n", .{});
+    }
+}
+```
+
+### Expected output
+
+```text
+Online: endpoint=1.1.1.1:53 latency=12ms
+```
+
+## Local TCP listener and client round trip
+
+Open an IPv4 loopback listener with `httpx.tcp.listen` and exchange bytes via `httpx.tcp.connectAddress`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var addr = httpx.Address.loopback4(0);
+    var listener = try httpx.tcp.listen(allocator, io, .{ .address = httpx.Address.loopback4(0) });
+    defer listener.close(io);
+    const port = listener.localPort();
+    addr.port = port;
+
+    const Th = struct {
+        fn run(lst: *httpx.tcp.Listener, ioIn: std.Io) void {
+            var accepted = lst.accept(ioIn) catch return;
+            defer accepted.close();
+            var inBuf: [64]u8 = undefined;
+            const n = accepted.read(&inBuf) catch return;
+            if (std.mem.eql(u8, inBuf[0..n], "ping")) {
+                accepted.writeAll("pong") catch return;
+            }
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Th.run, .{ &listener, io });
+    defer thread.join();
+
+    var client = try httpx.tcp.connectAddress(io, &addr);
+    defer client.close();
+    try client.writeAll("ping");
+    var outBuf: [64]u8 = undefined;
+    const n = try client.read(&outBuf);
+    std.debug.print("got: {s}\n", .{outBuf[0..n]});
+}
+```
+
+### Expected output
+
+```text
+got: pong
+```
+
+## Local UDP socket round trip
+
+Exchange UDP datagrams locally using `httpx.udp.init`, `sendTo`, and `receive`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var recvSock = try httpx.udp.init(allocator, io, .{});
+    defer recvSock.close();
+
+    var sendSock = try httpx.udp.init(allocator, io, .{});
+    defer sendSock.close();
+
+    const recvPort = switch (recvSock.socket.address) {
+        .ip4 => |v| v.port,
+        .ip6 => |v| v.port,
+    };
+    var dest = try std.Io.net.IpAddress.parseIp4("127.0.0.1", recvPort);
+    try sendSock.sendTo(&dest, "hello over udp");
+
+    var buf: [256]u8 = undefined;
+    const got = try recvSock.receive(&buf);
+    std.debug.print("Recv: {s}\n", .{got.data});
+}
+```
+
+### Expected output
+
+```text
+Recv: hello over udp
+```
+
+## HTML parsing and CSS selectors
+
+Parse an HTML snippet with `httpx.parsing` and query elements with `doc.select`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const html = "<nav><a class=\"nav-link\" href=\"/docs\">Docs</a></nav>";
+    var doc = try httpx.parsing.init(allocator, .{}).parseHtml(html);
+    defer doc.deinit();
+
+    var links = try doc.select("a.nav-link");
+    defer links.deinit();
+
+    var i: usize = 0;
+    while (i < links.len()) : (i += 1) {
+        const node = links.get(i).?;
+        std.debug.print("{s}\n", .{try node.text()});
+    }
+}
+```
+
+### Expected output
+
+```text
+Docs
+```
+
+## Compression negotiation (`Accept-Encoding`)
+
+Send explicit `Accept-Encoding` preferences for gzip, deflate, and Brotli with `client.get`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn getHandler(_: *httpx.router.Context) anyerror!httpx.router.Response {
+    return .{
+        .status = 200,
+        .body = "{\"compressed\":false,\"message\":\"compression demo response payload\"}",
+        .contentType = "application/json",
+    };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .limits = .{ .maxConnections = 1 },
+    });
+    defer server.deinit();
+    try server.router.add(.GET, "/get", getHandler, .{});
+    const port = server.localPort();
+    const thread = try server.start();
+    defer thread.join();
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var urlBuf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/get", .{port});
+
+    var response = try client.get(url, .{
+        .headers = &.{.{ .name = "Accept-Encoding", .value = "gzip, deflate, br" }},
+    });
+    defer response.deinit();
+
+    std.debug.print("GET /get -> Status: {d}\n", .{response.status});
+    std.debug.print("Body length: {d}\n", .{response.body.len});
+}
+```
+
+### Expected output
+
+```text
+GET /get -> Status: 200
+Body length: 65
+```
+
+## Related guides
+
+- [DNS](/httpx.zig/docs/networking/dns/)
+- [Sockets](/httpx.zig/docs/networking/sockets/)
+- [HTML Parsing](/httpx.zig/docs/parsing/html/)
+- [DOM and CSS Selectors](/httpx.zig/docs/parsing/dom-and-selectors/)
+- [Feeds (RSS, Atom, JSON)](/httpx.zig/docs/parsing/feeds/)
+- [robots.txt](/httpx.zig/docs/parsing/robots/)
+- [XML Sitemaps](/httpx.zig/docs/parsing/sitemaps/)
+- [Compression](/httpx.zig/docs/compression/)
+
+## Source
+
+- [Networking (`src/net/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/net/)
+- [Parsers (`src/parsing/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/parsing/)
+- [Examples directory (`examples/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/examples/)

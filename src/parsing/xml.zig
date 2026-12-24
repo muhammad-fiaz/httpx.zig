@@ -70,6 +70,7 @@ const XmlToken = struct {
 
 const XmlScanResult = struct {
     tokens: []XmlToken,
+    /// Whether error is present.
     hasError: bool,
 };
 
@@ -184,6 +185,7 @@ fn scanXmlTokens(allocator: Allocator, source: []const u8) Allocator.Error!XmlSc
     };
 }
 
+/// XML parsing errors.
 pub const ParseError = error{
     OutOfMemory,
     TooManyNodes,
@@ -191,26 +193,41 @@ pub const ParseError = error{
     TooManyAttributes,
     MalformedXml,
     InputTooLarge,
+    InvalidLimits,
 };
 
 const OptionsSchema = z.objectOf(.{
+    // Accept malformed XML and mark the tree as erroneous instead of failing.
+    // Defaults to `true`.
     .lenient = z.withDefault(z.boolean(.{}), true),
+    // Maximum source size in bytes. Defaults to 64 MiB.
     .maxInputSize = z.withDefault(z.positiveInt(usize, .{}), 64 * 1024 * 1024),
+    // Maximum number of nodes. Defaults to `dom.MAX_NODES`.
     .maxNodes = z.withDefault(z.integer(u32, .{ .min = 1, .max = dom.MAX_NODES }), dom.MAX_NODES),
+    // Maximum element nesting depth. Defaults to `dom.MAX_DEPTH`.
     .maxDepth = z.withDefault(z.integer(u32, .{ .min = 1, .max = dom.MAX_DEPTH }), dom.MAX_DEPTH),
+    // Maximum attributes per element. Defaults to `256`.
     .maxAttrs = z.withDefault(z.positiveInt(u32, .{}), 256),
+    // Maximum size of one attribute value in bytes. Defaults to `8192`.
     .maxAttrValue = z.withDefault(z.positiveInt(usize, .{}), 8192),
 }, .{});
+/// XML parser limits and leniency options.
 pub const Options = OptionsSchema.Value;
 
+/// Parses XML into a DOM tree allocated from `arena`.
+///
+/// No per-node cleanup is required; `arena` owns the returned tree. Returns
+/// `error.InvalidLimits` when `opts` violates `OptionsSchema`,
+/// `error.InputTooLarge` when `xmlSrc` exceeds `maxInputSize`, and
+/// `error.MalformedXml` on syntax errors in strict mode.
 pub fn parse(arena: Allocator, xmlSrc: []const u8, opts: Options) ParseError!Tree {
-    if (xmlSrc.len > opts.maxInputSize) return error.InputTooLarge;
     {
         var scratch: [4096]u8 = undefined;
         const issue = z.checkFirst(OptionsSchema, opts, &scratch, .{}) catch
-            return error.TooManyNodes;
-        if (issue != null) return error.TooManyNodes;
+            return error.InvalidLimits;
+        if (issue != null) return error.InvalidLimits;
     }
+    if (xmlSrc.len > opts.maxInputSize) return error.InputTooLarge;
     const capacity = @min(@min(xmlSrc.len / 12 + 4, opts.maxNodes), dom.MAX_NODES);
     var tree = try Tree.initCapacity(arena, capacity);
     errdefer tree.deinit(arena);
@@ -466,6 +483,12 @@ test "xml parser enforces configured node limit" {
     var arena3 = std.heap.ArenaAllocator.init(a);
     defer arena3.deinit();
     try std.testing.expectError(error.TooManyAttributes, parse(arena3.allocator(), "<a x=\"1\" y=\"2\"/>", .{ .maxAttrs = 1 }));
+}
+
+test "xml parser reports invalid limits" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.InvalidLimits, parse(arena.allocator(), "<root/>", .{ .maxInputSize = 0 }));
 }
 
 test "xml parser enforces configured input size before parsing" {

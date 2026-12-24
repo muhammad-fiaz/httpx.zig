@@ -1,0 +1,105 @@
+---
+title: Connection Pooling and DNS
+description: Tune keep-alive connection reuse, HTTP/2 and HTTP/3 pooling, DNS caching, and address resolution.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Connection Pooling and DNS"
+  - "client"
+  - "Client.init"
+  - "maxConnections"
+  - "maxPerHost"
+  - "idleMs"
+  - "maxParkedMs"
+---
+
+The client owns a connection pool and a DNS cache. Both are created by `Client.init` and released by `client.deinit()`.
+
+## Connection pool
+
+```zig
+var client = httpx.Client.init(allocator, io, .{
+    .pool = .{
+        .maxConnections = 256,
+        .maxPerHost = 16,
+        .idleMs = 30_000,
+        .maxParkedMs = 300_000,
+    },
+});
+defer client.deinit();
+```
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="PoolConfig" />
+
+Connections are keyed by scheme, host, port, and TLS/protocol policy so incompatible security contexts never share a socket. Plaintext HTTP/1.x, TLS HTTP/1.x (`https://` keep-alive), HTTP/2 (`h2` and `h2c`), and HTTP/3 sessions are all pooled and reused across requests. HTTP/2 and HTTP/3 connections can also multiplex concurrent streams; `client.batch` uses that to multiplex same-origin requests when retries are disabled.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Connecting: Pool miss
+    Connecting --> Active: Handshake succeeded
+    Connecting --> Closed: Connect or TLS error
+    Active --> Idle: Keep-alive release
+    Active --> Closed: Connection close or error
+    Idle --> Active: Pool hit (reused)
+    Idle --> Evicted: idleMs or maxParkedMs exceeded
+    Evicted --> [*]
+    Closed --> [*]
+```
+
+`client.close()` releases pooled connections while keeping the client usable. Subsequent requests establish new connections. This is useful for TLS 1.3 0-RTT flows where the next connection should resume the cached session.
+
+## DNS cache
+
+```zig
+var client = httpx.Client.init(allocator, io, .{
+    .dnsCache = .{
+        .enable = true,
+        .ttlMs = 60_000,
+        .negativeTtlMs = 5_000,
+        .maxEntries = 1024,
+    },
+});
+defer client.deinit();
+```
+
+- Positive lookups are cached for `ttlMs` (default 60 s). Negative results are cached for `negativeTtlMs` (default 5 s) to avoid repeated failing lookups.
+- The cache stores at most `maxEntries` entries (default 1024).
+- Concurrent lookups for the same name use single-flight coordination so only one resolver call runs.
+- Set `.enable = false` to resolve on every new connection.
+
+## Explicit resolution helpers
+
+`client.resolve(host, opts)` and `client.resolveUrl(url, opts)` return owned `ResolvedAddresses` values with `slice()`, `first()`, `len()`, `format()`, and `deinit()`.
+
+```zig
+var addrs = try client.resolve("example.com", .{
+    .family = .ipv4,
+    .useCache = true,
+    .timeoutMs = 5_000,
+    .port = 443,
+});
+defer addrs.deinit();
+
+if (addrs.first()) |addr| {
+    std.debug.print("first address: {any}\n", .{addr});
+}
+```
+
+`ResolveOptions` accepts:
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="ResolveOptions" />
+
+## Direct protocol use
+
+The lower-level `httpx.net` module provides `address`, `dns`, `resolve`, `socks4`, `socks5`, `proxy`, and `connectivity` helpers. The client uses these internally; you can also call them directly when you need to inspect records or bypass pooling.
+
+## Next steps
+
+- [TLS and certificates](/httpx.zig/docs/client/tls-and-certificates/)
+- [Networking: DNS](/httpx.zig/docs/networking/dns/)
+- [Networking: sockets](/httpx.zig/docs/networking/sockets/)
+
+## Source
+
+- [HTTP client (`src/client/http/core.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/core.zig)
+- [Request builder (`src/client/http/request.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/request.zig)

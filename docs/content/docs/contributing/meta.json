@@ -1,0 +1,8 @@
+{
+  "title": "Contributing",
+  "description": "Repository conventions, testing, documentation site workflow, and contribution guidelines.",
+  "pages": [
+    "index",
+    "website"
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "title": "Server",
+  "description": "Build HTTP servers with typed routing, middleware, static files, SPA, templates, REST/OpenAPI, GraphQL, WebSockets, SSE, and site hosting.",
+  "pages": [
+    "index",
+    "configuration",
+    "routing",
+    "handlers-and-responses",
+    "middleware",
+    "static-files",
+    "spa",
+    "templates",
+    "rest-and-openapi",
+    "docs-ui",
+    "graphql",
+    "websockets",
+    "sse",
+    "auth-and-security",
+    "live-reload-and-watching",
+    "site-hosting"
+  ]
+}

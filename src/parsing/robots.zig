@@ -7,22 +7,28 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+/// Single robots.txt allow or disallow rule.
 pub const Rule = struct {
     pathPrefix: []const u8,
     allow: bool,
 };
 
+/// Robots rules scoped to one user-agent token.
 pub const UserAgentGroup = struct {
     userAgent: []const u8,
     rules: []Rule = &.{},
     crawlDelay: ?f32 = null,
 };
 
+/// Parsed robots.txt groups and sitemap directives.
 pub const RobotsFile = struct {
     allocator: Allocator,
+    /// User-agent groups.
     groups: []UserAgentGroup = &.{},
+    /// Sitemap urls.
     sitemaps: [][]const u8 = &.{},
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *RobotsFile) void {
         for (self.groups) |g| {
             self.allocator.free(g.rules);
@@ -31,6 +37,7 @@ pub const RobotsFile = struct {
         self.allocator.free(self.sitemaps);
     }
 
+    /// Returns true when `path` is allowed for `userAgent`.
     pub fn isAllowed(self: *const RobotsFile, userAgent: []const u8, path: []const u8) bool {
         var bestGroup: ?*const UserAgentGroup = null;
         var wildcardGroup: ?*const UserAgentGroup = null;
@@ -63,7 +70,7 @@ pub const RobotsFile = struct {
 };
 pub const Robots = RobotsFile;
 
-const regexMod = @import("regex");
+const regexMod = @import("../utils/regex.zig");
 
 fn matchPath(allocator: Allocator, pattern: []const u8, path: []const u8) bool {
     if (pattern.len == 0) return true;
@@ -90,7 +97,7 @@ fn matchPath(allocator: Allocator, pattern: []const u8, path: []const u8) bool {
     };
     defer allocator.free(reStr);
 
-    var re = regexMod.compile(allocator, reStr, .{}) catch {
+    var re = regexMod.compile(allocator, reStr) catch {
         return std.mem.startsWith(u8, path, pattern);
     };
     defer re.deinit();
@@ -122,6 +129,7 @@ fn buildRobotsRegex(allocator: Allocator, pattern: []const u8, isEndAnchored: bo
     return out.toOwnedSlice(allocator);
 }
 
+/// Parses a `robots.txt` document.
 pub fn parse(allocator: Allocator, src: []const u8) !RobotsFile {
     var groups: std.ArrayList(UserAgentGroup) = .empty;
     var sitemaps: std.ArrayList([]const u8) = .empty;

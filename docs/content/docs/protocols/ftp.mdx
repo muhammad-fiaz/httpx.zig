@@ -1,0 +1,59 @@
+---
+title: FTP and FTPS
+description: FTP control and passive data transfers with explicit TLS upgrade, certificate verification, and protected data channels.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "FTP and FTPS"
+  - "protocols"
+  - "host"
+  - "port"
+  - "user"
+  - "password"
+  - "secure"
+---
+
+`httpx.client.ftp` and `httpx.server.ftp` provide FTP and FTPS client and server support. The client uses passive mode data connections and explicit TLS upgrade.
+
+## Client options
+
+```zig
+var client = try httpx.client.ftp.init(allocator, io, .{
+    .host = "127.0.0.1",
+    .port = 21,
+    .user = "demo",
+    .password = "secret",
+    .secure = false,
+});
+defer client.deinit();
+```
+
+<auto-type-table path="../../../src/lib/schemas/protocols.ts" name="FtpClientOptions" />
+
+Client commands include `login`, `quit`, `pwd`, `pwdAlloc`, `cwd`, `mkd`, `dele`, `size`, `download`, `upload`, `list`, `listAlloc`, and `deinit`. `connect(allocator, opts)` creates an internal `std.Io.Threaded` runtime and calls `init` (set `.autoLogin = true` to log in during initialization). See [FTP client](/httpx.zig/docs/client/ftp-client/).
+
+## Server
+
+`httpx.server.ftp` (`src/server/ftp.zig`) provides an FTP server with passive data channels, command handling, and graceful shutdown.
+
+<auto-type-table path="../../../src/lib/schemas/protocols.ts" name="FtpServerConfig" />
+
+## Behavior and security
+
+- Control commands are validated and multiline replies are formatted according to RFC 959.
+- Passive mode (`PASV`/`EPSV`) establishes data connections and transfers are bounded by configured timeouts.
+- With `secure = true`, the client issues `AUTH TLS`, upgrades the control channel with certificate verification, and sends `PROT P` when `protPrivate = true`.
+- Credentials are sent only after the TLS upgrade when `secure = true`.
+- Downloads support progress callbacks and destination handling; uploads stream local file data.
+- Errors map to typed Zig errors and are cleaned up without leaking file handles or sockets.
+
+## Next steps
+
+- [FTP client](/httpx.zig/docs/client/ftp-client/)
+- [Examples: protocols](/httpx.zig/docs/examples/protocols/)
+- [Networking: sockets](/httpx.zig/docs/networking/sockets/)
+
+## Source
+
+- [FTP client (`src/client/ftp.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/ftp.zig)
+- [FTP server (`src/server/ftp.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/server/ftp.zig)

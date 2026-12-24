@@ -1,0 +1,115 @@
+---
+title: Downloads
+description: Stream downloads to disk with atomic writes, resume, overwrite policies, checksum verification, and progress callbacks.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Downloads"
+  - "client"
+  - "path"
+  - "headers"
+  - "timeoutMs"
+  - "maxRetries"
+  - "retryMs"
+---
+
+`client.download(url, opts)` streams a response to a file. It supports partial resume, atomic rename, directory creation, verification, progress reporting, and retry policy.
+
+```zig
+const result = try client.download("https://example.com/archive.tar.gz", .{
+    .path = "downloads/archive.tar.gz",
+    .existing = .resumePartial,
+    .atomic = true,
+    .createDirs = true,
+    .progress = .auto,
+    .maxRetries = 3,
+    .verify = .{
+        .minSize = 1024,
+    },
+});
+
+std.debug.print("saved {s} ({d} bytes, verified={any})\n", .{
+    httpx.client.downloads.destinationPath(&result),
+    result.downloadedBytes,
+    result.verified,
+});
+```
+
+## Download options
+
+<auto-type-table path="../../../src/lib/schemas/downloads.ts" name="DownloadOptions" />
+
+### Existing file policies
+
+```mermaid
+flowchart TD
+    Check{"Destination exists?"}
+    Check -->|no| Stream["Stream to tempSuffix or path"]
+    Check -->|yes| Policy{"ExistingFilePolicy"}
+    Policy -->|.fail| Err(["Return error"])
+    Policy -->|.skip| Skip(["Return skipped = true"])
+    Policy -->|.overwrite| Stream
+    Policy -->|.resumePartial| Range["Send Range request from partial size"]
+    Policy -->|.verifyExisting| VerifyLocal{"VerifyOptions pass?"}
+    VerifyLocal -->|yes| Skip
+    VerifyLocal -->|no| Stream
+    Policy -->|.replaceIfChanged| Head["Compare ETag / Last-Modified"]
+    Head -->|unchanged| Skip
+    Head -->|changed| Stream
+    Range --> Verify["Verify digest & size"]
+    Stream --> Verify
+    Verify -->|valid| Rename(["Atomic rename to path"])
+    Verify -->|mismatch| Err
+```
+
+`ExistingFilePolicy` values:
+
+- `.fail`: return an error when the file exists.
+- `.overwrite`: replace the file (default).
+- `.skip`: keep the existing file and report it as skipped.
+- `.resumePartial`: continue from a partial file or temp file when possible.
+- `.verifyExisting`: verify the existing file against the configured checks and skip the download if valid.
+- `.replaceIfChanged`: download only when the remote resource differs (ETag or Last-Modified).
+
+When resuming, a `206 Partial Content` reply is accepted only when its `Content-Range` starts exactly at the partial file's size (RFC 9110 Section 15.3.7). A missing or mismatched range returns `error.RangeNotSupported` instead of appending bytes at the wrong offset.
+
+## Verification
+
+`VerifyOptions` supports:
+
+<auto-type-table path="../../../src/lib/schemas/downloads.ts" name="VerifyOptions" />
+
+Use `sha256` with a 64-character hex string, or use size checks where no digest is available. Do not pass placeholder strings; if a supplied digest does not match, verification fails and the atomic download is not renamed into place.
+
+Checksum manifests can also be parsed with the helper `httpx.client.downloads.parseChecksumFile(...)`, and an existing local file can be verified with `verifyFile(...)`.
+
+## Update workflows
+
+`client.updateFile(url, opts)` atomically replaces an existing target file with optional backup creation:
+
+<auto-type-table path="../../../src/lib/schemas/downloads.ts" name="UpdateOptions" />
+
+`client.lookupFileInfo(url, opts)` sends a `HEAD` request and returns `RemoteFileInfo` (`status`, `fileSize`, `acceptsRanges`, `url()`, `fileName()`, `contentType()`, `etag()`, `lastModified()`, `contentEncoding()`, `formatSize(&buf)`).
+
+## Progress
+
+`ProgressMode` accepts `.auto`, `.enabled`, `.disabled`, `.quiet`, or `.custom`. With `.custom`, set `.onProgress` and `.userData` to receive `ProgressInfo` updates:
+
+<auto-type-table path="../../../src/lib/schemas/downloads.ts" name="ProgressInfoFields" />
+
+## Result
+
+`DownloadResult` carries:
+
+<auto-type-table path="../../../src/lib/schemas/downloads.ts" name="DownloadResultFields" />
+
+## Next steps
+
+- [Download examples](/httpx.zig/docs/examples/downloads/)
+- [Client response streaming](/httpx.zig/docs/client/multipart-and-streaming/)
+- [FTP downloads](/httpx.zig/docs/client/ftp-client/)
+
+## Source
+
+- [HTTP client (`src/client/http/core.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/core.zig)
+- [Request builder (`src/client/http/request.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/request.zig)

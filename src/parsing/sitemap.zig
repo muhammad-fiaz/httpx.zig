@@ -6,14 +6,23 @@ const dom = @import("dom.zig");
 const xml = @import("xml.zig");
 const z = @import("zigantic");
 
+/// Sitemap change-frequency hints.
 pub const ChangeFreq = enum {
+    /// Changes on every access.
     always,
+    /// Changes hourly.
     hourly,
+    /// Changes daily.
     daily,
+    /// Changes weekly.
     weekly,
+    /// Changes monthly.
     monthly,
+    /// Changes yearly.
     yearly,
+    /// Never changes.
     never,
+    /// Unknown change frequency.
     unknown,
 };
 
@@ -23,14 +32,20 @@ const SitemapUrlSchema = z.objectOf(.{
     .changeFreq = z.withDefault(z.enumType(ChangeFreq, .{}), .unknown),
     .priority = z.optional(z.float(f32, .{ .min = 0, .max = 1 })),
 }, .{});
+/// URL entry from a sitemap.
 pub const SitemapUrl = SitemapUrlSchema.Value;
 
+/// Parsed sitemap entries.
 pub const Sitemap = struct {
     allocator: Allocator,
+    /// Whether the value is index. Defaults to `false`.
     isIndex: bool = false,
+    /// Sitemap urls.
     urls: []SitemapUrl = &.{},
+    /// Sitemap urls.
     sitemaps: [][]const u8 = &.{},
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *Sitemap) void {
         for (self.urls) |url| {
             if (url.loc.len > 0) self.allocator.free(url.loc);
@@ -42,6 +57,7 @@ pub const Sitemap = struct {
     }
 };
 
+/// Parses a sitemap or sitemap index.
 pub fn parse(allocator: Allocator, src: []const u8) !Sitemap {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();

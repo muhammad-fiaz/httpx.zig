@@ -1,0 +1,137 @@
+---
+title: REST and OpenAPI 3.1
+description: Derive JSON schemas from Zig types, write typed handlers returning Result(T), and generate OpenAPI 3.1 documents from route metadata.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "REST and OpenAPI 3.1"
+  - "server"
+  - "status"
+  - "std.http.Status"
+  - "body"
+  - "headers"
+  - "mediaType"
+---
+
+Typed REST routes pair Zig request and response types with a handler. The server derives JSON schemas automatically, validates the incoming JSON media type, and includes the operation in the generated OpenAPI 3.1 document.
+
+## Typed handler
+
+```zig
+const CreateUserRequest = struct {
+    name: []const u8,
+    email: []const u8,
+};
+
+const UserResponse = struct {
+    id: u64,
+    name: []const u8,
+    email: []const u8,
+};
+
+fn createUser(_: *httpx.router.Context, req: CreateUserRequest) !httpx.router.Result(UserResponse) {
+    return .{
+        .status = .created,
+        .body = .{ .id = 101, .name = req.name, .email = req.email },
+    };
+}
+
+fn getUser(ctx: *httpx.router.Context) !httpx.router.Result(UserResponse) {
+    const id = ctx.paramUint("id") orelse 1;
+    return .{
+        .body = .{ .id = id, .name = "Alice", .email = "alice@example.com" },
+    };
+}
+```
+
+Handlers may take `(ctx)` or `(ctx, body)` and must return `!httpx.router.Result(T)`. `Result(T)` fields:
+
+- `status` (defaults to `.ok`): HTTP status as `std.http.Status` or numeric code.
+- `body`: value of `T` (omit for `Result(void)`).
+- `headers` (defaults to `&.{}`): extra response headers.
+- `mediaType` (defaults to JSON): response content type override.
+
+## Endpoint options
+
+<auto-type-table path="../../../src/lib/schemas/web.ts" name="RestEndpointOptions" />
+
+Only a single-document JSON media type is accepted for typed request bodies, including `application/json` and vendor `+json` types such as `application/vnd.api+json`. Non-JSON content types are rejected instead of guessed. JSON keys that are not valid Zig identifiers use quoted identifiers:
+
+```zig
+const UserWire = struct {
+    @"user-name": []const u8,
+    @"@contact": []const u8,
+};
+```
+
+## Registering typed routes
+
+```zig
+try server.post("/users", .{
+    .handler = createUser,
+    .operationId = "createUser",
+    .summary = "Create a new user",
+    .tags = &.{"users"},
+    .request = .{ .content = .json, .description = "User to create", .required = true },
+});
+
+try server.get("/users/{id:int}", .{
+    .handler = getUser,
+    .operationId = "getUser",
+    .summary = "Retrieve a user by ID",
+    .tags = &.{"users"},
+    .params = &.{
+        .{ .name = "id", .in = .path, .required = true, .schema = httpx.rest.schemaOf(u64) },
+        .{ .name = "expand", .in = .query, .schema = httpx.rest.schemaOf(bool) },
+    },
+    .responses = &.{
+        .{ .status = 200, .description = "User found", .schema = httpx.rest.schemaOf(UserResponse) },
+        .{ .status = 404, .description = "User not found" },
+    },
+});
+```
+
+Path parameters not listed in `.params` are synthesized from the route pattern converter (`{id:int}`). `deleteUser` can return `.status = .noContent` with `Result(void)` to send 204.
+
+## Explicit Rest registrar
+
+`server.rest()` returns an `httpx.rest.Rest` registrar with `add`, `get`, `post`, `put`, `patch`, `delete`, `head`, and `options`. `httpx.rest.schemaOf(T)` and `typeSchema(T)` expose JSON schema derivation for request/response metadata and reuse in custom documents.
+
+```zig
+const rest = server.rest();
+try rest.get("/health", ping, .{ .operationId = "ping", .summary = "Ping" });
+```
+
+## OpenAPI 3.1 document
+
+Route metadata is collected into an OpenAPI 3.1 document owned by `httpx.docs`. You mount the docs UI with `httpx.docs.init(allocator, &server.router)`:
+
+```zig
+var docs = httpx.docs.init(allocator, &server.router);
+defer docs.deinit();
+
+try docs.mount(.{
+    .title = "HTTPX Typed REST API",
+    .version = "1.0.0",
+    .description = "Typed REST endpoints with automated OpenAPI 3.1 documentation.",
+    .openapi = .{ .enabled = true, .route = "/openapi.json" },
+    .swagger = .{ .enabled = true, .route = "/docs", .title = "Swagger UI" },
+    .redoc = .{ .enabled = true, .route = "/redoc", .title = "ReDoc" },
+    .scalar = .{ .enabled = true, .route = "/scalar", .title = "Scalar Reference" },
+});
+```
+
+The generated spec is served online alongside the API and includes typed schemas, parameters, and responses. All UI assets are served offline by the server. See [Docs UI](/httpx.zig/docs/server/docs-ui/).
+
+## Rules and errors
+
+- Unknown or missing parameters return validation errors (`RouteError` values such as `MissingParam`, `UnknownParam`, `InvalidParamValue`).
+- Body decoding failures return 4xx responses instead of panics.
+- A typed handler error returns through the configured `setErrorHandler` (default 500).
+- Missing or malformed route metadata is rejected at registration or compile time.
+
+## Next steps
+
+- [Docs UI](/httpx.zig/docs/server/docs-ui/)
+- [GraphQL server](/httpx.zig/docs/server/graphql/)
+- [REST API example](/httpx.zig/docs/examples/server/)

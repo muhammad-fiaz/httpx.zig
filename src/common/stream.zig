@@ -1,32 +1,33 @@
 //! Type-erased byte-stream transport.
 //!
-//! `Stream` is the single vtable shared by protocol code that must run over
-//! more than one substrate: plain TCP sockets, TLS server connections and TLS
-//! client connections. The concrete transport owns its handle; `Stream` only
-//! borrows it. Lifetime rules:
-//!
-//! - The `context` pointer must stay valid for every `Stream` call.
-//! - `Stream` never closes, frees or resets the transport. Ownership stays
-//!   with whoever created it (the HTTP connection worker, the WebSocket
-//!   client, or the caller).
-//! - Timeouts are advisory socket settings, exactly like
-//!   `tcp.Socket.setReadTimeoutMs`.
-//!
-//! A stream is safe for one concurrent reader and one concurrent writer.
-//! Multiple writers require external synchronization.
+//! `Stream` is the single vtable shared by protocol code running over TCP,
+//! TLS, or custom transports. The concrete transport owns its handle;
+//! `Stream` only borrows it and never closes, frees, or resets it. The
+//! `context` pointer must stay valid for every call and one stream supports
+//! one concurrent reader and one concurrent writer.
 
 const std = @import("std");
 
+/// Type-erased byte-stream transport over a socket, TLS session, or custom transport.
 pub const Stream = struct {
+    /// Transport handle owned by the creator; must remain valid for every call.
     context: *anyopaque,
+    /// Dispatch table; must remain valid for the lifetime of the stream.
     vtable: *const VTable,
 
+    /// Operations a concrete transport must implement.
     pub const VTable = struct {
+        /// Reads up to `buf.len` bytes; returns the count read, `0` at EOF.
         read: *const fn (context: *anyopaque, buf: []u8) anyerror!usize,
+        /// Writes all of `bytes` or returns an error.
         writeAll: *const fn (context: *anyopaque, bytes: []const u8) anyerror!void,
+        /// Applies a read timeout in milliseconds; `0` typically disables it.
         setReadTimeoutMs: *const fn (context: *anyopaque, timeoutMs: u32) void,
+        /// Applies a write timeout in milliseconds; `0` typically disables it.
         setWriteTimeoutMs: *const fn (context: *anyopaque, timeoutMs: u32) void,
+        /// Returns the peer address as text, or an empty slice if unknown.
         peerAddress: *const fn (context: *anyopaque) []const u8,
+        /// Reports whether the transport encrypts traffic with TLS.
         isTls: *const fn (context: *anyopaque) bool,
     };
 
@@ -40,10 +41,12 @@ pub const Stream = struct {
         return self.vtable.writeAll(self.context, bytes);
     }
 
+    /// Applies a read timeout in milliseconds through the transport.
     pub fn setReadTimeoutMs(self: Stream, timeoutMs: u32) void {
         self.vtable.setReadTimeoutMs(self.context, timeoutMs);
     }
 
+    /// Applies a write timeout in milliseconds through the transport.
     pub fn setWriteTimeoutMs(self: Stream, timeoutMs: u32) void {
         self.vtable.setWriteTimeoutMs(self.context, timeoutMs);
     }
@@ -53,6 +56,7 @@ pub const Stream = struct {
         return self.vtable.peerAddress(self.context);
     }
 
+    /// Reports whether the underlying transport is TLS-protected.
     pub fn isTls(self: Stream) bool {
         return self.vtable.isTls(self.context);
     }

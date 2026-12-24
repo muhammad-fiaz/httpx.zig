@@ -1,0 +1,124 @@
+---
+title: Middleware
+description: Compose global, group, and route middleware for security headers, CORS, CSRF, recovery, logging, and custom logic.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Middleware"
+  - "server"
+  - "helmet"
+  - "securityHeadersMiddleware"
+  - "cors"
+  - "corsMiddleware"
+  - "OPTIONS"
+---
+
+Middleware wraps a handler. `httpx.router.MiddlewareFn` has the signature `(ctx: *Context, next: NextFn) anyerror!Response`. Call `next(ctx)` to continue the chain, inspect or modify the response, or return early.
+
+## Registering middleware
+
+```zig
+try server.use(httpx.middleware.helmet);
+try server.use(httpx.middleware.cors);
+```
+
+- `server.use(mw)` adds global middleware that runs before route matching and handlers.
+- Route `/` options accept a `.middleware` list for route-specific middleware.
+- `httpx.Router.init(...).use(mw)` adds middleware to a standalone router.
+- Group options can carry middleware for every route in the group.
+
+Middleware runs in registration order. A middleware that returns without calling `next(ctx)` short-circuits the chain.
+
+```mermaid
+flowchart TD
+    Req[HTTP Request] --> M1[Global Middleware]
+    M1 --> M2[Route Middleware]
+    M2 --> H[Route Handler / ReverseProxy]
+    H --> M2Out[Post-process Response]
+    M2Out --> Res[HTTP Response]
+```
+
+## Built-in middleware
+
+`httpx.middleware` exports:
+
+- `helmet` / `securityHeadersMiddleware`: adds `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Content-Security-Policy: default-src 'self'`.
+- `cors` / `corsMiddleware`: deny-by-default CORS policy. Register it through a wrapper that calls `corsConfig` (`corsMiddlewareConfig`) with an explicit `CorsConfig`; allowed preflights get 204, disallowed preflights get 403.
+- `recoveryMiddleware`: converts an uncaught handler error into a 500 `Internal Server Error` response.
+- `loggingMiddleware`: wraps request handling for logging.
+- `csrfMiddleware` / `csrfMiddlewareConfig`: double-submit cookie CSRF protection (safe methods mint token; unsafe methods require matching header vs cookie).
+- `ReverseProxy` (`ReverseProxyConfig`): pooled HTTP reverse proxy handler with RFC 9110 §7.6.1 hop-by-hop header stripping, optional `stripPrefix`, `preserveHost`, and `X-Forwarded-For` / `X-Forwarded-Proto` / `X-Forwarded-Host` injection.
+
+## Custom middleware
+
+```zig
+fn requestIdMiddleware(ctx: *httpx.router.Context, next: httpx.router.NextFn) anyerror!httpx.router.Response {
+    var resp = try next(ctx);
+    const extra = try ctx.allocator.alloc(httpx.router.Header, resp.headers.len + 1);
+    @memcpy(extra[0..resp.headers.len], resp.headers);
+    extra[resp.headers.len] = .{ .name = "X-Request-ID", .value = "req-42" };
+    resp.headers = extra;
+    return resp;
+}
+
+try server.use(requestIdMiddleware);
+```
+
+Headers and bodies attached to a response must stay valid until the response is written. Allocate through `ctx.allocator` (freed after the request) or use static data.
+
+## CORS configuration
+
+<auto-type-table path="../../../src/lib/schemas/web.ts" name="CorsConfig" />
+
+The default `corsMiddleware` allows no cross-origin access. Supply a policy with `corsConfig` (`corsMiddlewareConfig`) or use the policy helpers in `httpx.middleware`:
+
+- `CorsConfig` with `allowedOrigins`, `allowedOriginPatterns`, `allowAllOrigins`, `allowedMethods`, `allowedHeaders`, `exposedHeaders`, `allowCredentials`, and `maxAgeSeconds`.
+- `corsIsSafe(config)` rejects `allowAllOrigins = true` with `allowCredentials = true`, and rejects wildcard entries in `allowedOrigins` when credentials are enabled.
+- `isOriginAllowed(config, origin)` supports exact matches and `*` wildcards such as `https://*.example.com` or `http://localhost:*` (the port wildcard accepts digits only).
+- `isOriginAllowedAlloc(config, allocator, origin)` also matches regex `allowedOriginPatterns`.
+- `isMethodAllowed(config, method)` checks the method list.
+
+A wrapper supplies the policy to `corsConfig`:
+
+```zig
+try server.use(struct {
+    fn mw(ctx: *httpx.router.Context, next: httpx.router.NextFn) anyerror!httpx.router.Response {
+        return httpx.middleware.corsConfig(ctx, next, .{
+            .allowedOrigins = &.{"https://example.com"},
+            .allowedMethods = &.{ "GET", "POST" },
+            .allowedHeaders = &.{ "Content-Type", "Authorization" },
+        });
+    }
+}.mw);
+```
+
+Disallowed origins receive no CORS headers on normal responses; disallowed preflights return 403 without calling the handler.
+
+## CSRF
+
+`csrfMiddleware` implements double-submit cookies:
+
+- On safe methods (`GET`, `HEAD`, `OPTIONS`, `TRACE`), if the cookie is absent, the middleware generates a 32-byte token with `generateCsrfTokenSecure(io, out)` and sets it as a `Set-Cookie` header.
+- On unsafe methods (`POST`, `PUT`, `PATCH`, `DELETE`), it requires the cookie and the configured header (default `X-CSRF-Token`) to match using constant-time comparison. Missing or mismatched values return 403.
+- `CSRF_TOKEN_LEN` is 43 base64url characters.
+
+Use `csrfMiddlewareConfig(ctx, next, .{ .cookieName = "csrf_token", .headerName = "X-CSRF-Token", .cookiePath = "/", .cookieSameSite = "Lax", .cookieSecure = true })` to customize names and cookie flags. Enable `cookieSecure` on HTTPS sites.
+
+## Error handling and request observation
+
+Global response hooks are available directly on the server:
+
+```zig
+server.setNotFoundHandler(notFoundHandler);
+server.setErrorHandler(errorHandler);
+try server.setStatusHandler(405, methodNotAllowedHandler);
+server.setRequestObserver(observerFn);
+```
+
+`recoveryMiddleware` is a convenient catch-all for handler errors; a custom `setErrorHandler` can log or format JSON errors.
+
+## Next steps
+
+- [Auth and security](/httpx.zig/docs/server/auth-and-security/)
+- [Security](/httpx.zig/docs/security/)
+- [Handlers and responses](/httpx.zig/docs/server/handlers-and-responses/)

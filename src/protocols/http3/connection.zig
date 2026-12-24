@@ -16,12 +16,15 @@ const z = @import("zigantic");
 const frameMod = @import("frame.zig");
 const qpackMod = @import("qpack.zig");
 const varint = @import("../quic/varint.zig");
+const http1Semantics = @import("../http1/common/semantics.zig");
 const h3stream = @import("stream.zig");
-const versionInfo = @import("../../common/version.zig");
+const parseMod = @import("../../common/root.zig").parse;
+const versionInfo = @import("../../common/root.zig").version;
 
 pub const CONTROL_STREAM_TYPE: u64 = 0x00;
 pub const PUSH_STREAM_TYPE: u64 = 0x01;
 
+/// HTTP/3 connection errors.
 pub const Error = error{
     ProtocolViolation,
     StreamClosed,
@@ -43,6 +46,15 @@ pub const RequestStream = struct {
     /// QPACK field names must be lowercase (RFC 9114 Section 4.1.2), while
     /// handler and caller headers commonly use title case.
     fn encodeField(self: *RequestStream, block: *std.ArrayList(u8), name: []const u8, value: []const u8) !void {
+        if (name.len == 0 or name.len > 256 or !parseMod.isValidFieldValue(value)) return error.InvalidHeader;
+        const pseudo = name[0] == ':';
+        const token = if (pseudo) name[1..] else name;
+        if (!parseMod.isToken(token)) return error.InvalidHeader;
+        if (!pseudo and (parseMod.isConnectionSpecific(name) or
+            (std.ascii.eqlIgnoreCase(name, "te") and !parseMod.isTeTrailers(value))))
+        {
+            return error.InvalidHeader;
+        }
         const lower = try std.ascii.allocLowerString(self.allocator, name);
         defer self.allocator.free(lower);
         try self.qpack.encodeField(block, lower, value);
@@ -54,6 +66,7 @@ pub const RequestStream = struct {
         statusCode: u16,
         headers: []const qpackMod.FieldLine,
     ) ![]u8 {
+        if (statusCode < 100 or statusCode > 599 or statusCode == 101) return error.InvalidHeader;
         var block = std.ArrayList(u8).empty;
         errdefer block.deinit(self.allocator);
 
@@ -67,7 +80,7 @@ pub const RequestStream = struct {
         try self.encodeField(&block, ":status", codeStr);
 
         for (headers) |h| {
-            if (std.mem.startsWith(u8, h.name, ":")) continue; // skip other pseudos
+            if (std.mem.startsWith(u8, h.name, ":")) return error.InvalidHeader;
             try self.encodeField(&block, h.name, h.value);
         }
 
@@ -102,6 +115,16 @@ pub const RequestStream = struct {
         path: []const u8,
         headers: []const qpackMod.FieldLine,
     ) ![]u8 {
+        if (!parseMod.isToken(method)) return error.InvalidHeader;
+        if (std.mem.eql(u8, method, "CONNECT")) {
+            if (http1Semantics.classifyTarget("CONNECT", authority) == null) return error.InvalidHeader;
+        } else {
+            if (!parseMod.isValidScheme(scheme) or !http1Semantics.validAuthority(authority) or
+                http1Semantics.classifyTarget(method, path) == null)
+            {
+                return error.InvalidHeader;
+            }
+        }
         var block = std.ArrayList(u8).empty;
         errdefer block.deinit(self.allocator);
         self.qpack.beginSectionForStream(self.id);
@@ -112,8 +135,17 @@ pub const RequestStream = struct {
         if (!isConnect) try self.encodeField(&block, ":scheme", scheme);
         try self.encodeField(&block, ":authority", authority);
         if (!isConnect) try self.encodeField(&block, ":path", path);
+        var hostSeen = false;
         for (headers) |h| {
             if (std.mem.startsWith(u8, h.name, ":")) return error.InvalidHeader;
+            if (std.ascii.eqlIgnoreCase(h.name, "host")) {
+                if (hostSeen or !http1Semantics.validAuthority(h.value) or
+                    !std.ascii.eqlIgnoreCase(h.value, authority))
+                {
+                    return error.InvalidHeader;
+                }
+                hostSeen = true;
+            }
             try self.encodeField(&block, h.name, h.value);
         }
 
@@ -156,11 +188,7 @@ pub const RequestStream = struct {
         for (trailers) |h| {
             if (h.name.len == 0) return error.InvalidHeader;
             if (h.name[0] == ':') return error.InvalidHeader;
-            if (std.ascii.eqlIgnoreCase(h.name, "content-length") or
-                std.ascii.eqlIgnoreCase(h.name, "transfer-encoding") or
-                std.ascii.eqlIgnoreCase(h.name, "host") or
-                std.ascii.eqlIgnoreCase(h.name, "connection"))
-            {
+            if (!http1Semantics.trailerAllowed(h.name)) {
                 return error.InvalidHeader;
             }
             try self.encodeField(&block, h.name, h.value);
@@ -231,6 +259,7 @@ const PeerSettingsSchema = z.objectOf(.{
     .enableConnectProtocol = z.withDefault(z.integer(u64, .{}), 0),
     .h3Datagram = z.withDefault(z.integer(u64, .{}), 0),
 }, .{});
+/// HTTP/3 settings advertised by the peer.
 pub const PeerSettings = PeerSettingsSchema.Value;
 
 /// Canonical settings type (re-exported as `httpx.http3.Settings`).
@@ -249,7 +278,9 @@ pub const Connection = struct {
     role: Role,
 
     // Settings
+    /// Locally advertised protocol settings.
     localSettings: PeerSettings = .{},
+    /// Peer-advertised protocol settings.
     peerSettings: PeerSettings = .{},
     settingsSent: bool = false,
     settingsReceived: bool = false,
@@ -272,7 +303,9 @@ pub const Connection = struct {
     goawaySentId: u64 = 0,
     /// Last identifier carried by the peer's most recent GOAWAY.
     goawayStreamId: u64 = 0,
+    /// Maximum push identifier. Defaults to `0`.
     maxPushId: u64 = 0,
+    /// Maximum push identifier received. Defaults to `false`.
     maxPushIdReceived: bool = false,
 
     // Stream tracking
@@ -284,7 +317,9 @@ pub const Connection = struct {
     streams: std.AutoHashMap(u64, h3stream.Stream) = undefined,
     /// Peer's unidirectional streams by kind (duplicates are rejected).
     controlIn: ?u64 = null,
+    /// Optional encoder In. Defaults to `null`.
     encoderIn: ?u64 = null,
+    /// Optional decoder In. Defaults to `null`.
     decoderIn: ?u64 = null,
     /// Our unidirectional streams once opened.
     controlOut: ?u64 = null,
@@ -301,11 +336,17 @@ pub const Connection = struct {
 
     /// Runtime-facing connection events.
     pub const Callbacks = struct {
+        /// Opaque pointer passed through to callbacks.
         ctx: ?*anyopaque = null,
+        /// Callback invoked when headers arrive.
         onHeaders: ?*const fn (ctx: ?*anyopaque, sid: u64, fields: []const qpackMod.FieldLine, interim: bool) void = null,
+        /// Callback invoked when data arrives.
         onData: ?*const fn (ctx: ?*anyopaque, sid: u64, data: []const u8) void = null,
+        /// Callback invoked when trailers arrive.
         onTrailers: ?*const fn (ctx: ?*anyopaque, sid: u64, fields: []const qpackMod.FieldLine) void = null,
+        /// Callback invoked when a message completes.
         onMessageEnd: ?*const fn (ctx: ?*anyopaque, sid: u64) void = null,
+        /// Callback invoked when a stream is reset.
         onStreamReset: ?*const fn (ctx: ?*anyopaque, sid: u64, code: u64) void = null,
         /// A stream failed the H3 state machine; reset it with `code`.
         onH3Error: ?*const fn (ctx: ?*anyopaque, sid: u64, code: frameMod.H3Error) void = null,
@@ -313,18 +354,21 @@ pub const Connection = struct {
         onGoaway: ?*const fn (ctx: ?*anyopaque, lastStreamId: u64) void = null,
     };
 
+    /// Stream error error set.
     pub const StreamError = struct {
         sid: u64,
         code: frameMod.H3Error,
     };
 
-    /// Connection configuration. One inline `.{}`: `.role` selects the
-    /// initiating or responding side; `.client` is the default.
+    /// Validation schema for `Config`.
     pub const ConfigSchema = z.objectOf(.{
         .role = z.withDefault(z.enumType(Role, .{}), .client),
     }, .{});
+    /// Connection configuration. One inline `.{}`: `.role` selects the
+    /// initiating or responding side; `.client` is the default.
     pub const Config = ConfigSchema.Value;
 
+    /// Creates a new `Connection` from `cfg`.
     pub fn init(allocator: Allocator, cfg: Config) Connection {
         const role = cfg.role;
         const initiatorBit: u64 = if (role == .client) 0 else 1;
@@ -347,6 +391,7 @@ pub const Connection = struct {
         return self;
     }
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *Connection) void {
         var it = self.streams.valueIterator();
         while (it.next()) |stp| stp.deinit();
@@ -412,7 +457,7 @@ pub const Connection = struct {
                     seenQpackCapacity = true;
                     self.peerSettings.qpackMaxTableCapacity = entry.value;
                 },
-                0x2 => return Error.InvalidSettings, // ENABLE_PUSH is forbidden in HTTP/3.
+                0x2, 0x3, 0x4, 0x5 => return Error.InvalidSettings, // HTTP/2 settings are forbidden in HTTP/3 (RFC 9114 7.2.4.1).
                 0x6 => {
                     if (seenMaxFieldSection) return Error.InvalidSettings;
                     seenMaxFieldSection = true;
@@ -583,6 +628,7 @@ pub const Connection = struct {
         return id;
     }
 
+    /// Creates request Stream.
     pub fn createRequestStream(self: *Connection, streamId: u64) RequestStream {
         return .{
             .id = streamId,
@@ -990,6 +1036,7 @@ const MockQuic = struct {
         self.sendStreamEnd.deinit();
     }
 
+    /// Sends stream Checked.
     pub fn sendStreamChecked(self: *MockQuic, sid: u64, off: u64, data: []const u8, fin: bool, nowMs: u64) !void {
         _ = nowMs;
         try self.sent.append(self.allocator, .{
@@ -1003,6 +1050,7 @@ const MockQuic = struct {
         if (off + data.len > prev) try self.sendStreamEnd.put(sid, off + data.len);
     }
 
+    /// Sends reset Stream.
     pub fn sendResetStream(self: *MockQuic, sid: u64, code: u64, finalSize: u64, nowMs: u64) !void {
         _ = nowMs;
         try self.resets.append(self.allocator, .{ .sid = sid, .code = code, .finalSize = finalSize });
@@ -1014,8 +1062,11 @@ const ConnRec = struct {
     dataBytes: usize = 0,
     ends: usize = 0,
     resets: usize = 0,
+    /// HTTP/3 Errors. Defaults to `0`.
     h3Errors: usize = 0,
+    /// Optional last HTTP/3 Error. Defaults to `null`.
     lastH3Error: ?frameMod.H3Error = null,
+    /// Last HTTP/3 Error Sid. Defaults to `0`.
     lastH3ErrorSid: u64 = 0,
     goaways: usize = 0,
     lastGoaway: u64 = 0,
@@ -1485,6 +1536,24 @@ test "request stream builds decodable request headers" {
     try std.testing.expectEqualStrings(":path", fields[3].name);
 }
 
+test "request stream rejects malformed outgoing HTTP/3 fields" {
+    const a = std.testing.allocator;
+    var qenc = qpackMod.Encoder.init(a);
+    defer qenc.deinit();
+    var rs = RequestStream{ .id = 0, .allocator = a, .qpack = &qenc };
+
+    const injected = [_]qpackMod.FieldLine{.{ .name = "x-test", .value = "safe\r\nInjected: yes" }};
+    try std.testing.expectError(error.InvalidHeader, rs.buildRequestHeaders("GET", "https", "example.test", "/", &injected));
+
+    const hopByHop = [_]qpackMod.FieldLine{.{ .name = "connection", .value = "close" }};
+    try std.testing.expectError(error.InvalidHeader, rs.buildRequestHeaders("GET", "https", "example.test", "/", &hopByHop));
+
+    const mismatchedHost = [_]qpackMod.FieldLine{.{ .name = "host", .value = "other.test" }};
+    try std.testing.expectError(error.InvalidHeader, rs.buildRequestHeaders("GET", "https", "example.test", "/", &mismatchedHost));
+
+    try std.testing.expectError(error.InvalidHeader, rs.buildRequestHeaders("GET", "https", "example.test:bad", "/", &.{}));
+}
+
 test "request stream omits scheme and path for CONNECT" {
     const a = std.testing.allocator;
     var qenc = qpackMod.Encoder.init(a);
@@ -1796,4 +1865,16 @@ test "h3conn reset queues QPACK stream cancellation" {
     try std.testing.expectEqual(@as(usize, 1), instructions.len);
     // Stream Cancellation has a 6-bit prefix; stream 0 encodes as 0x40.
     try std.testing.expectEqual(@as(u8, 0x40), instructions[0]);
+}
+
+test "h3conn processPeerSettings rejects all HTTP/2 reserved setting IDs" {
+    const a = std.testing.allocator;
+    inline for ([_]u64{ 0x2, 0x3, 0x4, 0x5 }) |reservedId| {
+        var conn = Connection.init(a, .{ .role = .client });
+        defer conn.deinit();
+        const entries = [_]frameMod.SettingEntry{
+            .{ .id = reservedId, .value = 0 },
+        };
+        try std.testing.expectError(Error.InvalidSettings, conn.processPeerSettings(&entries));
+    }
 }

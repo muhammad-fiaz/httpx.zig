@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 const common = @import("common.zig");
 const handlerMod = @import("handler.zig");
 
+/// Configured route with request counter.
 pub const Route = struct {
     allocator: Allocator,
     path: []u8,
@@ -20,8 +21,10 @@ pub const Route = struct {
     delayMs: u32,
     /// Optional state pointer handed to `handler` as `ctx.userData`.
     userData: ?*anyopaque = null,
+    /// Number of requests received.
     requests: std.atomic.Value(usize) = .init(0),
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *Route) void {
         self.allocator.free(self.path);
         self.allocator.free(self.body);
@@ -30,6 +33,7 @@ pub const Route = struct {
         self.* = undefined;
     }
 
+    /// Returns the number of requests received by this route.
     pub fn requestCount(self: *const Route) usize {
         return self.requests.load(.acquire);
     }

@@ -1,0 +1,162 @@
+---
+title: Troubleshooting
+description: Common build, TLS, protocol, server, client, and documentation issues with fixes.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Troubleshooting"
+  - "reference"
+  - "minimum_zig_version"
+  - "std.Io"
+  - "build.zig.zon"
+  - "build.zig"
+  - "ws2_32"
+---
+
+## Build and dependency issues
+
+### `minimum_zig_version` error
+
+`httpx.zig` requires Zig 0.17.0 or newer and uses `std.Io`. Upgrade to Zig 0.17.1, then rebuild.
+
+### Hash mismatch from `zig fetch`
+
+Re-run `zig fetch --save <url>` for the exact tag. Do not copy hashes between releases or edit them manually.
+
+### `@import("httpx")` is not found
+
+Check that the dependency is added to `build.zig.zon` and that the module is wired into your executable's root module in `build.zig`. See [Project integration](/httpx.zig/docs/getting-started/project-integration/).
+
+### Windows link errors
+
+Custom build steps that link `httpx` need `ws2_32` and `mswsock` system libraries on Windows. The package's own build handles this for examples; replicate it in your build if you compile manually.
+
+## Compile errors from options
+
+### `unknown client request option` / `unknown server config field`
+
+The library validates anonymous struct literals against schemas at compile time. Check spelling and casing against [Configuration reference](/httpx.zig/docs/reference/configuration/) and [Client configuration](/httpx.zig/docs/client/configuration/). Fields intentionally not exported include `Config` types on the root client/server facades; pass `.{}` literals instead of constructing `httpx.Client.Config{}`.
+
+### `server.get("/path", .{...})` fails to compile
+
+Raw routes accept a handler directly (`try server.get("/hello", hello)`) or an options literal with `.handler` and optional metadata. Typed REST routes require the handler signature `(ctx, body) !Result(T)` or `(ctx) !Result(T)`. Do not mix raw `Response` handlers with typed `Result(T)` metadata.
+
+### Pointer vs value handler mismatch in `server.router.add`
+
+`server.router.add` expects a pointer to a handler function (`&handler` or `server.router.add(.GET, "/", &handler, .{})`). The lowercase `server.get`/`server.post` helpers accept the handler directly.
+
+## Client issues
+
+### `error.InvalidConfig`
+
+`Client.init` does not return an error, but invalid config values mark the client invalid and later requests fail with `InvalidConfig`. Validate bounds: for example `maxRetries` must be 0–100, `dnsCache.maxEntries` positive, `pool` limits valid.
+
+### HTTPS fails without TLS configuration
+
+`https://` requires a valid TLS setup. The client verifies against the system CA bundle by default. For local test certificates, pass `.tls = .{ .verify = .caBundle, .caPem = certPem }` or use `.verify = .none` only in tests. `allowTruncation = false` rejects truncated TLS streams by design.
+
+### `error.Timeout` or `error.ConnectFailed` on local servers
+
+- Ensure the server is actually listening: use `port = 0`, read `server.localPort()`, then build the URL.
+- When starting the server on a background thread, wait until it enters the accept loop before sending requests; use `server.start()` or a readiness signal rather than assuming immediate availability.
+- Check `.timeoutMs` and any proxy environment assumptions; the client only uses `.proxy` when explicitly configured.
+
+### Retries do not happen for POST
+
+By default, unsafe methods are not retried. Set `.retryUnsafeMethods = true` (and ensure the body is replayable) or set `.maxRetries` greater than 0 with a replayable body.
+
+### Streaming body cannot be retried
+
+A `BodySource` that cannot reset is not replayable. Buffered bodies from `.json`, `.text`, `.body` bytes, and resettable sources retry normally.
+
+## Server issues
+
+### Port already in use
+
+Default `portStrategy = .incremental` tries up to `maxPortAttempts` subsequent ports. Use `port = 0` to let the OS choose and read `server.localPort()`. If using a fixed port, handle `init` errors from binding.
+
+### Server never responds or hangs
+
+- Call `server.serve()` or `server.run()`, or start it with `server.start()`.
+- Check that the URL host/port matches `.host` and `.port`.
+- On shutdown, use `requestShutdown()` and join the thread; `stop()` is for forced stops.
+- If handlers wait on external resources without timeouts, `.timeouts.write` bounds response writing but not arbitrary handler work.
+
+### 405 with no custom body
+
+When a path matches but the method does not, the router responds 405 with an `Allow` header. Use `server.setStatusHandler(405, handler)` to customize the body.
+
+### Static files return 404
+
+- Check `.root` and `.mount` paths; `root` is relative to the process working directory unless absolute.
+- Directory requests resolve to `.indexFile` (default `index.html`).
+- Paths containing `..` are rejected.
+- With SPA fallback, make sure API prefixes are listed in `.excludePrefixes`.
+
+### Live reload does not trigger
+
+- Verify `.liveReload.enabled = true`, `.watch = true`, and `.watchDir` points at the edited directory.
+- The SSE route defaults to `/__httpx_liveReload`; reverse proxies must not buffer or cache it.
+- Disable reload in production.
+
+### Security headers break inline scripts or external assets
+
+`helmet` sets `Content-Security-Policy: default-src 'self'`. Replace or extend the CSP in a custom middleware for pages that need inline scripts, CDNs, or frames.
+
+### CORS preflight fails
+
+`httpx.middleware.cors` answers `OPTIONS` with a wildcard policy. If you need credentials or restricted origins, build middleware using `CorsConfig` helpers and include `Vary: Origin`. Remember that `Allow-Origin: *` cannot be combined with credentials.
+
+### CSRF returns 403
+
+Unsafe methods require both the `csrf_token` cookie and the `X-CSRF-Token` header with matching values. Ensure the browser can read and echo the cookie, the path matches, and `Secure` is only set on HTTPS.
+
+## Parsing and downloads
+
+### HTML selector returns no nodes
+
+Check selector syntax and inspect the parsed tree with `outerHtml()`/`children()`. Converters and selectors are strict. `select` returns a `NodeList`; call `node.text()` with `try` and free the list with `deinit()`.
+
+### Download verification fails
+
+- Pass a real 64-character hex SHA-256 digest; placeholder strings fail verification.
+- If no digest is available, use `.minSize`/`.maxSize` checks (see `downloadVerify.zig`).
+- `.checksumFileUrl` requires a manifest whose entry matches the file name.
+- Failed verification leaves the destination untouched because `.atomic = true` renames only after validation.
+
+### Resume does not continue
+
+Use `.existing = .resumePartial` and ensure the server supports range requests with a stable ETag/Last-Modified. If the remote file changed, the manager restarts the download.
+
+## Documentation site
+
+### The docs build finds no pages
+
+Astro builds `/docs/[...slug]` from `source.getPages()` at build time. It must find pages under `docs/content/docs/`; if the directory is empty or `meta.json` excludes all pages, the docs route has no paths. Restore the content files, run `bun run types:check` in `docs/` to regenerate content types, then run `bun run build`.
+
+### Links or assets 404 on GitHub Pages
+
+The site is hosted at `https://muhammad-fiaz.github.io/httpx.zig/` with `base: '/httpx.zig'` in `astro.config.mjs`. Raw `<a href>`, `fetch()` URLs, and manifest links must use `withBase(...)` from `src/lib/shared.ts`. There is no Next.js router; React components use anchors with `withBase(...)`. Internal Markdown links in MDX must include `/httpx.zig/`. Verify generated output under `/httpx.zig/`.
+
+### Build requires network or has no fonts
+
+The layout loads the web fonts in the browser from Google Fonts with `<link>` tags. The Astro build itself does not download fonts, so offline builds work; browsers offline or behind a font-blocking policy use the system font fallback.
+
+### Twoslash or Auto Type Table errors
+
+Twoslash and Auto Type Table run during `astro build`. A Twoslash block with a type error fails the build; fix the TypeScript snippet. For Auto Type Table, confirm the `path` is relative to the MDX file and the `name` matches an exported type.
+
+## Getting help
+
+Open an issue at [github.com/muhammad-fiaz/httpx.zig/issues](https://github.com/muhammad-fiaz/httpx.zig/issues) with the Zig version, OS, target, minimal reproduction, and full error output.
+
+## Next steps
+
+- [Compatibility](/httpx.zig/docs/reference/compatibility/)
+- [Configuration reference](/httpx.zig/docs/reference/configuration/)
+- [Examples](/httpx.zig/docs/examples/)
+
+## Source
+
+- [Build configuration (`build.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/build.zig)
+- [Public exports (`src/httpx.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/httpx.zig)

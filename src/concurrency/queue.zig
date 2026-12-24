@@ -6,36 +6,67 @@
 //! `deinit`; the queue owns its ring buffer and borrows the supplied `std.Io`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
+/// Generic factory that returns a `BoundedQueue(T)` struct type.
+///
+/// The returned type implements a bounded, multi-producer/multi-consumer
+/// blocking queue: `push` blocks while the queue is full and `pop`
+/// blocks while the queue is empty; `tryPush`/`tryPop` are nonblocking.
+/// Capacity is fixed at initialization. The queue owns its ring buffer
+/// and borrows the supplied `std.Io`.
 pub fn BoundedQueue(comptime T: type) type {
     return struct {
         const Self = @This();
 
+        /// I/O context used for blocking waits and wakeups. Borrowed from
+        /// `init`; it must outlive every user of this queue.
         io: std.Io,
+        /// Lock guarding queue state (`closed`, `len`, `head`, and `tail`).
+        /// A nonblocking operation fails with `error.Busy` while another
+        /// operation holds it.
         mutex: std.Io.Mutex = .init,
+        /// Condition signaled when an item is enqueued; blocks `pop`
+        /// while the queue is empty.
         notEmpty: std.Io.Condition = .init,
+        /// Condition signaled when an item is dequeued; blocks `push`
+        /// while the queue is full.
         notFull: std.Io.Condition = .init,
+        /// Ring buffer holding the queued items; allocated in `init`.
         buf: []T,
+        /// Ring index of the next slot to dequeue.
         head: usize = 0,
+        /// Ring index of the next slot to enqueue.
         tail: usize = 0,
+        /// Number of items currently queued.
         len: usize = 0,
+        /// Set by `close`; once set, blocking `push` fails with
+        /// `error.Closed` and blocking `pop` drains remaining items
+        /// before failing with `error.Closed`.
         closed: bool = false,
+        /// Allocator that owns the ring buffer allocated in `init`.
         allocator: std.mem.Allocator,
 
-        /// Initializes a bounded queue with fixed capacity and synchronization I/O.
+        /// Initializes a bounded queue with `capSize` ring slots (a
+        /// capacity of 0 is treated as 1). Allocates the ring buffer and
+        /// fails with `error.OutOfMemory` when that allocation fails.
+        /// `io` is borrowed; it must outlive the queue.
         pub fn init(allocator: std.mem.Allocator, io: std.Io, capSize: usize) !Self {
             const buf = try allocator.alloc(T, @max(1, capSize));
             return .{ .allocator = allocator, .io = io, .buf = buf };
         }
 
         /// Close and release the backing ring. All producers and consumers
-        /// must have returned before this is called.
+        /// must have returned before this is called. Frees the ring buffer
+        /// allocated in `init`; `io` is borrowed and not owned.
         pub fn deinit(self: *Self) void {
             self.close();
             self.allocator.free(self.buf);
         }
 
-        /// Blocks when full until an item is removed or the queue is closed.
+        /// Enqueues `item`, blocking while the queue is full. Returns
+        /// `error.Closed` if the queue is already closed or was closed
+        /// while this operation was blocked.
         pub fn push(self: *Self, item: T) error{Closed}!void {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
@@ -47,8 +78,10 @@ pub fn BoundedQueue(comptime T: type) type {
             self.notEmpty.signal(self.io);
         }
 
-        /// Nonblocking push. `Busy` means another operation currently owns
-        /// the queue lock; this preserves the no-wait contract of trySubmit.
+        /// Nonblocking push. Returns `error.Busy` if the queue lock is
+        /// held by another operation, `error.Closed` if the queue is
+        /// closed, or `error.Full` if the queue is full; otherwise
+        /// enqueues `item`.
         pub fn tryPush(self: *Self, item: T) error{ Closed, Full, Busy }!void {
             if (!self.mutex.tryLock()) return error.Busy;
             defer self.mutex.unlock(self.io);
@@ -58,8 +91,9 @@ pub fn BoundedQueue(comptime T: type) type {
             self.notEmpty.signal(self.io);
         }
 
-        /// Blocks while empty. A closed queue drains existing items, then
-        /// returns `error.Closed` to all consumers.
+        /// Dequeues the oldest item, blocking while the queue is empty.
+        /// A closed queue drains its remaining items, then returns
+        /// `error.Closed`.
         pub fn pop(self: *Self) error{Closed}!T {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
@@ -72,7 +106,9 @@ pub fn BoundedQueue(comptime T: type) type {
             return item;
         }
 
-        /// Nonblocking pop. Returns null when empty or contended.
+        /// Nonblocking pop. Returns the oldest queued item, or `null`
+        /// when the queue is empty or the queue lock is held by another
+        /// operation.
         pub fn tryPop(self: *Self) ?T {
             if (!self.mutex.tryLock()) return null;
             defer self.mutex.unlock(self.io);
@@ -82,10 +118,8 @@ pub fn BoundedQueue(comptime T: type) type {
             return item;
         }
 
-        /// Removes every currently queued item while holding the queue lock.
-        /// The callback runs under that lock and must not call back into this
-        /// queue. Unlike repeated `tryPop`, contention cannot be mistaken for
-        /// an empty queue and leave items behind.
+        /// Removes every currently queued item. The callback runs under
+        /// that lock and must not call back into this queue.
         pub fn drain(self: *Self, context: anytype, comptime callback: anytype) usize {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
@@ -109,18 +143,21 @@ pub fn BoundedQueue(comptime T: type) type {
             self.notFull.broadcast(self.io);
         }
 
+        /// Returns whether the queue has been closed.
         pub fn isClosed(self: *Self) bool {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             return self.closed;
         }
 
+        /// Returns the number of items currently queued.
         pub fn count(self: *Self) usize {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             return self.len;
         }
 
+        /// Returns the fixed capacity of the queue (number of ring slots).
         pub fn capacity(self: *const Self) usize {
             return self.buf.len;
         }
@@ -192,8 +229,9 @@ test "queue capacity one and nonblocking operations" {
 }
 
 test "queue multi-threaded producer-consumer" {
+    if (builtin.single_threaded) return;
     const Q = BoundedQueue(usize);
-    var ctx = try @import("../sockets/tcp.zig").IoContext.init(std.testing.allocator);
+    var ctx = try @import("../sockets/root.zig").tcp.IoContext.init(std.testing.allocator);
     defer ctx.deinit();
     var q = try Q.init(std.testing.allocator, ctx.io, 8);
     defer q.deinit();

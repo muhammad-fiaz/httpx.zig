@@ -1,0 +1,61 @@
+---
+title: HTTP Response Caching
+description: Enable RFC 9111 HTTP response caching with freshness, ETag/Last-Modified revalidation, Vary, and unsafe-method invalidation.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "HTTP Response Caching"
+  - "RFC 9111"
+  - "Cache-Control"
+  - "ETag"
+  - "Vary"
+---
+
+`httpx.Client` includes an optional RFC 9111 HTTP response cache (`client.httpCache`), disabled by default so ordinary requests always hit the origin unless you opt in.
+
+## Enable caching
+
+```zig
+var client = httpx.Client.init(allocator, io, .{
+    .cache = .{
+        .enabled = true,
+        .maxEntries = 256,
+        .maxBytes = 16 * 1024 * 1024,
+        .maxBodyBytes = 2 * 1024 * 1024,
+        .shared = false,
+    },
+});
+defer client.deinit();
+```
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="CacheConfig" />
+
+## Supported RFC 9111 semantics
+
+- **Cacheable methods**: `GET` and `HEAD` responses with explicit freshness (`Cache-Control: max-age=...`, `s-maxage=...` when `.shared = true`, or `Expires`) or validators (`ETag`, `Last-Modified`).
+- **Directives honored**: `no-store`, `no-cache`, `must-revalidate`, `private`, `public`, `max-age`, `s-maxage`, `min-fresh`, `max-stale`, `only-if-cached`, and `stale-if-error` (RFC 5861 automatic fallback on transport failures and `500`/`502`/`503`/`504` responses).
+- **Persistence and custom backends**: serialize and restore cache state via `exportJson`/`importJson`, `saveToFile`/`loadFromFile`, or a pluggable `httpx.client.cache.StorageBackend` (`saveToBackend`/`loadFromBackend`).
+- **Conditional revalidation**: stale or `no-cache` entries automatically send `If-None-Match` and `If-Modified-Since`; a `304 Not Modified` reply merges updated headers and refreshes the stored representation.
+- **`Vary` matching**: responses with `Vary: *` are never matched from cache, and responses listing specific request headers match only when incoming request headers agree.
+- **Unsafe-method invalidation**: `POST`, `PUT`, `DELETE`, and `PATCH` requests invalidate cached entries for the target URL.
+- **Eviction and limits**: entries are evicted in LRU order when `maxEntries` or `maxBytes` is reached. `client.reset()` clears the cache.
+
+## Per-request bypass
+
+Pass `.cache = false` on any request to bypass the cache for that call:
+
+```zig
+var res = try client.get("https://example.com/live", .{ .cache = false });
+defer res.deinit();
+```
+
+**Explanation**
+
+When `.cache = false` is passed on a request, the client skips lookup and storage for that call even when `client.httpCache` is enabled on `Client.init()`.
+
+## Related documentation
+
+- [Client configuration](/httpx.zig/docs/client/configuration/)
+- [Connection pooling and DNS](/httpx.zig/docs/client/connection-pooling-and-dns/)
+- [HTTP response cache (`src/client/cache.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/cache.zig)
+- [HTTP client (`src/client/http/core.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/core.zig)

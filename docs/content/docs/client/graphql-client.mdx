@@ -1,0 +1,78 @@
+---
+title: GraphQL Client
+description: Send GraphQL queries and mutations with client.graphql and decode typed responses.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "GraphQL Client"
+  - "client"
+  - "url"
+  - "opts"
+  - "data"
+  - "errors"
+---
+
+`client.graphql(url, query, variables, opts)` posts a GraphQL operation as JSON to `url` using the same transport, pooling, TLS, and retry rules as other client requests.
+
+## Query
+
+```zig
+const Query = struct {
+    user: struct {
+        id: []const u8,
+        name: []const u8,
+    },
+};
+
+var res = try client.graphql(
+    "https://example.com/graphql",
+    "query GetUser($id: ID!) { user(id: $id) { id name } }",
+    .{ .id = "42" },
+    .{
+        .bearerAuth = "demo-token",
+        .timeoutMs = 8_000,
+    },
+);
+defer res.deinit();
+
+const data = try res.json(Query);
+std.debug.print("{s}: {s}\n", .{ data.user.id, data.user.name });
+```
+
+## Options
+
+`opts` accepts the standard per-request options (headers, auth, timeout, TLS, proxy, retries, cancellation) plus `.operationName` for selecting a named operation in a multi-operation document. See [Client configuration](/httpx.zig/docs/client/configuration/).
+
+## Response shape
+
+GraphQL servers return HTTP 200 with a JSON object containing `data` and/or `errors`. Decode it with a struct that matches your schema:
+
+```zig
+const Envelope = struct {
+    data: ?Query = null,
+    errors: ?[]const struct {
+        message: []const u8,
+    } = null,
+};
+
+const result = try res.json(Envelope);
+if (result.errors) |errors| {
+    for (errors) |item| std.debug.print("GraphQL error: {s}\n", .{item.message});
+}
+```
+
+The client does not reinterpret GraphQL-level errors; inspect the decoded envelope. Transport and HTTP failures still surface as Zig errors or non-2xx status codes.
+
+## Server side
+
+The server exposes `server.graphql(.{ ... })`, a GraphQL schema builder with introspection and GraphiQL. See [Server: GraphQL](/httpx.zig/docs/server/graphql/).
+
+## Next steps
+
+- [Server GraphQL](/httpx.zig/docs/server/graphql/)
+- [GraphQL server example](/httpx.zig/docs/examples/server/)
+
+## Source
+
+- [HTTP client (`src/client/http/core.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/core.zig)
+- [Request builder (`src/client/http/request.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/request.zig)

@@ -13,15 +13,18 @@
 //! not consult the local resolver when `needsLocalDns()` is false.
 
 const std = @import("std");
-const parseMod = @import("../common/parse.zig");
+const parseMod = @import("../common/root.zig").parse;
 const z = @import("zigantic");
 
+/// Dial strategy for a proxy connection.
 pub const ProxyKind = enum {
+    /// Connects directly without a proxy.
     direct,
-    /// HTTP CONNECT tunnel through an HTTP proxy.
+    /// Uses an HTTP CONNECT proxy.
     httpConnect,
+    /// Uses a SOCKS5 proxy.
     socks5,
-    /// SOCKS4 (IPv4 literals) / SOCKS4a (remote DNS via hostname extension).
+    /// Uses a SOCKS4 proxy.
     socks4,
 };
 
@@ -33,6 +36,9 @@ const DialStrategySchema = z.objectOf(.{
     .password = z.optional(z.string(.{})),
     .remoteDns = z.withDefault(z.boolean(.{}), false),
 }, .{});
+/// Dial strategy, re-exported from the DialStrategySchema value type.
+///
+/// kind == .direct means no proxy: proxyHost is empty and proxyPort is 0.
 pub const DialStrategy = DialStrategySchema.Value;
 
 /// Parsed proxy URL.
@@ -44,6 +50,7 @@ const ProxyUrlSchema = z.objectOf(.{
     .password = z.optional(z.string(.{})),
     .remoteDns = z.withDefault(z.boolean(.{}), false),
 }, .{});
+/// Parsed proxy URL, re-exported from the ProxyUrlSchema value type.
 pub const ProxyUrl = ProxyUrlSchema.Value;
 
 /// True when the CALLER must not resolve destHost locally
@@ -145,7 +152,90 @@ pub fn selectStrategy(proxyUrl: ?[]const u8) DialStrategy {
     return .{ .kind = .direct };
 }
 
+/// Checks whether `host` matches a comma-separated `NO_PROXY` list.
+/// Supports `*`, exact hostnames (case-insensitive), suffix matches
+/// (`.example.com` or `example.com`), and optional `:port` qualifiers.
+pub fn shouldBypassProxy(host: []const u8, port: u16, noProxy: ?[]const u8) bool {
+    const list = noProxy orelse return false;
+    var it = std.mem.tokenizeScalar(u8, list, ',');
+    while (it.next()) |raw| {
+        var pat = std.mem.trim(u8, raw, " \t");
+        if (pat.len == 0) continue;
+        if (std.mem.eql(u8, pat, "*")) return true;
+
+        if (std.mem.lastIndexOfScalar(u8, pat, ':')) |colon| {
+            // Avoid splitting bare IPv6 literals without brackets.
+            if (std.mem.indexOfScalar(u8, pat, ':') == colon) {
+                const patPort = std.fmt.parseInt(u16, pat[colon + 1 ..], 10) catch 0;
+                if (patPort == 0 or patPort != port) continue;
+                pat = pat[0..colon];
+            }
+        }
+        if (pat.len == 0) continue;
+        if (std.ascii.eqlIgnoreCase(host, pat)) return true;
+
+        const suffix = if (pat[0] == '.') pat else pat;
+        if (pat[0] == '.') {
+            if (host.len > suffix.len and std.ascii.endsWithIgnoreCase(host, suffix)) return true;
+        } else if (host.len > suffix.len + 1 and
+            host[host.len - suffix.len - 1] == '.' and
+            std.ascii.endsWithIgnoreCase(host, suffix))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Schema for environment variables supplying proxy settings (RFC / curl conventions).
+pub const EnvConfigSchema = z.objectOf(.{
+    .httpProxy = z.optional(z.string(.{})),
+    .httpsProxy = z.optional(z.string(.{})),
+    .allProxy = z.optional(z.string(.{})),
+    .noProxy = z.optional(z.string(.{})),
+}, .{});
+/// Environment variables supplying proxy settings (RFC / curl conventions).
+pub const EnvConfig = EnvConfigSchema.Value;
+
+/// Selects a proxy `DialStrategy` from `EnvConfig` for `scheme://host:port`,
+/// honoring `NO_PROXY` bypass rules before selecting `HTTPS_PROXY`,
+/// `HTTP_PROXY`, or `ALL_PROXY`.
+pub fn selectStrategyFromEnv(env: EnvConfig, scheme: []const u8, host: []const u8, port: u16) DialStrategy {
+    if (shouldBypassProxy(host, port, env.noProxy)) return .{ .kind = .direct };
+    const isHttps = std.ascii.eqlIgnoreCase(scheme, "https") or std.ascii.eqlIgnoreCase(scheme, "wss");
+    const chosen: ?[]const u8 = if (isHttps)
+        env.httpsProxy orelse env.allProxy
+    else
+        env.httpProxy orelse env.allProxy;
+    return selectStrategy(chosen);
+}
+
 // Tests
+
+test "shouldBypassProxy and selectStrategyFromEnv honor NO_PROXY rules" {
+    try std.testing.expect(shouldBypassProxy("localhost", 80, "localhost,127.0.0.1,.internal"));
+    try std.testing.expect(shouldBypassProxy("api.internal", 443, "localhost,.internal"));
+    try std.testing.expect(shouldBypassProxy("sub.example.com", 80, "example.com"));
+    try std.testing.expect(!shouldBypassProxy("notexample.com", 80, "example.com"));
+    try std.testing.expect(shouldBypassProxy("svc.local", 8080, "svc.local:8080"));
+    try std.testing.expect(!shouldBypassProxy("svc.local", 9090, "svc.local:8080"));
+    try std.testing.expect(shouldBypassProxy("anything.test", 443, "*"));
+
+    const env: EnvConfig = .{
+        .httpProxy = "http://proxy.corp:3128",
+        .httpsProxy = "socks5h://sproxy.corp:1080",
+        .noProxy = "localhost,.internal",
+    };
+    const bypass = selectStrategyFromEnv(env, "https", "db.internal", 443);
+    try std.testing.expectEqual(ProxyKind.direct, bypass.kind);
+
+    const httpsStrat = selectStrategyFromEnv(env, "https", "example.com", 443);
+    try std.testing.expectEqual(ProxyKind.socks5, httpsStrat.kind);
+    try std.testing.expect(httpsStrat.remoteDns);
+
+    const httpStrat = selectStrategyFromEnv(env, "http", "example.com", 80);
+    try std.testing.expectEqual(ProxyKind.httpConnect, httpStrat.kind);
+}
 
 test "parse socks5h url carries remote-dns flag" {
     const p = parseProxyUrl("socks5h://u:p@proxy.corp:1080").?;

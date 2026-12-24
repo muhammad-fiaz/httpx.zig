@@ -16,10 +16,9 @@
 //!   - RFC 9113 Section 8.1 — Field Requirements (lowercase names)
 
 const std = @import("std");
+const builtin = @import("builtin");
 const z = @import("zigantic");
 
-/// Schema for a value zigantic cannot inspect structurally (function
-/// pointers, opaque pointers, fixed byte arrays). Type-checked only.
 fn typedSchema(comptime T: type) type {
     return z.custom(T, .{ .check = struct {
         fn accept(_: T) bool {
@@ -29,19 +28,21 @@ fn typedSchema(comptime T: type) type {
 }
 
 const Allocator = std.mem.Allocator;
-const tcp = @import("../../sockets/tcp.zig");
-const clock = @import("../../common/clock.zig");
+const tcp = @import("../../sockets/root.zig").tcp;
+const clock = @import("../../common/root.zig").clock;
 const sessionMod = @import("connection.zig");
 const Session = sessionMod.Session;
 const hpack = @import("hpack.zig");
-const tlsClientMod = @import("../tls/tlsClient.zig");
-const tlsServerMod = @import("../tls/tlsServer.zig");
-const tlsSessionMod = @import("../tls/tlsSession.zig");
-const semanticsMod = @import("../http1/semantics.zig");
-const parseMod = @import("../../common/parse.zig");
-const headersMod = @import("../../common/headers.zig");
-pub const BodySource = @import("../../common/bodySource.zig").BodySource;
-pub const SliceReader = @import("../../common/bodySource.zig").SliceReader;
+const tlsClientMod = @import("../tls/root.zig").client;
+const tls12ClientMod = @import("../tls/root.zig").tls12.client;
+const tlsServerMod = @import("../tls/root.zig").server;
+const tlsSessionMod = @import("../tls/root.zig").session;
+const semanticsMod = @import("../http1/common/semantics.zig");
+const parseMod = @import("../../common/root.zig").parse;
+const headersMod = @import("../../common/http/root.zig").headers;
+pub const BodySource = @import("../../common/http/root.zig").bodySource.BodySource;
+pub const SliceReader = @import("../../common/http/root.zig").bodySource.SliceReader;
+/// HTTP/2 transport errors.
 pub const Error = error{
     ProtocolViolation,
     HandshakeFailed,
@@ -64,14 +65,19 @@ pub const Header = headersMod.Header;
 /// high-level server reuse the same multiplexing logic over its own
 /// socket wrapper (which adds read/write timeouts).
 pub const ByteStream = struct {
+    /// Opaque pointer passed through to callbacks.
     ctx: ?*anyopaque = null,
+    /// Read callback for the body source.
     readFn: *const fn (ctx: ?*anyopaque, buf: []u8) anyerror!usize,
+    /// Write-all callback for the byte stream.
     writeAllFn: *const fn (ctx: ?*anyopaque, bytes: []const u8) anyerror!void,
 
+    /// Reads bytes into the destination buffer.
     pub fn read(self: ByteStream, buf: []u8) anyerror!usize {
         return self.readFn(self.ctx, buf);
     }
 
+    /// Writes all bytes from the source buffer.
     pub fn writeAll(self: ByteStream, bytes: []const u8) anyerror!void {
         return self.writeAllFn(self.ctx, bytes);
     }
@@ -81,12 +87,12 @@ pub const ByteStream = struct {
 /// Both expose read/writeAll/close with identical ownership (the Client
 /// or serve loop owns the underlying socket through the stream).
 pub const Stream = union(enum) {
+    /// Plain TCP socket stream.
     tcp: tcp.Socket,
-    /// Client side of a native TLS session (h2 negotiated via ALPN).
+    /// Client-side TLS connection.
     tls: *tlsClientMod.Client.Connection,
-    /// Server side of a native TLS session.
+    /// Server-side TLS connection.
     tlsServer: *tlsServerMod.Server.Connection,
-
     fn read(self: *Stream, buf: []u8) !usize {
         return switch (self.*) {
             .tcp => |*s| try s.read(buf),
@@ -94,7 +100,6 @@ pub const Stream = union(enum) {
             .tlsServer => |t| try t.read(buf),
         };
     }
-
     fn writeAll(self: *Stream, bytes: []const u8) !void {
         switch (self.*) {
             .tcp => |*s| try s.writeAll(bytes),
@@ -102,11 +107,9 @@ pub const Stream = union(enum) {
             .tlsServer => |t| try t.writeAll(bytes),
         }
     }
-
     fn close(self: *Stream) void {
         switch (self.*) {
             .tcp => |*s| s.close(),
-            // Client connections fully tear down (socket included).
             .tls => |t| t.deinit(),
             .tlsServer => |t| {
                 t.deinit();
@@ -114,7 +117,6 @@ pub const Stream = union(enum) {
             },
         }
     }
-
     fn byteStream(self: *Stream) ByteStream {
         return .{ .ctx = self, .readFn = streamRead, .writeAllFn = streamWriteAll };
     }
@@ -138,16 +140,31 @@ pub const Response = struct {
     headers: []Header,
     body: []u8,
     allocator: Allocator,
+    trailers: []Header = &.{},
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: Response) void {
         for (self.headers) |h| {
             self.allocator.free(h.name);
             self.allocator.free(h.value);
         }
+        freeHeaderSlice(self.allocator, self.trailers);
         self.allocator.free(self.headers);
         self.allocator.free(self.body);
     }
 };
+
+fn freeHeaderSlice(allocator: Allocator, headers: []const Header) void {
+    freeHeaderValues(allocator, headers);
+    allocator.free(headers);
+}
+
+fn freeHeaderValues(allocator: Allocator, headers: []const Header) void {
+    for (headers) |header| {
+        allocator.free(header.name);
+        allocator.free(header.value);
+    }
+}
 
 /// Per-stream response accumulator. The session callbacks dispatch by
 /// stream id, so several requests may be in flight at once.
@@ -166,6 +183,7 @@ const RequestState = struct {
     allocator: Allocator,
     status: u16 = 500,
     headers: std.ArrayList(Header) = .empty,
+    trailers: std.ArrayList(Header) = .empty,
     body: std.ArrayList(u8) = .empty,
     /// The final response header block was consumed; later blocks are
     /// trailers and must not be merged into response headers.
@@ -177,14 +195,14 @@ const RequestState = struct {
     /// The peer reset the stream.
     reset: bool = false,
     resetCode: u32 = 0,
+    /// Maximum bytes.
     maxBytes: usize,
 
     fn deinit(self: *RequestState) void {
-        for (self.headers.items) |h| {
-            self.allocator.free(h.name);
-            self.allocator.free(h.value);
-        }
+        freeHeaderValues(self.allocator, self.headers.items);
+        freeHeaderValues(self.allocator, self.trailers.items);
         self.headers.deinit(self.allocator);
+        self.trailers.deinit(self.allocator);
         self.body.deinit(self.allocator);
         self.allocator.destroy(self);
     }
@@ -201,6 +219,10 @@ const RequestState = struct {
         // particular Content-Encoding (RFC 9110 Section 6.5). Trailers
         // still carry END_STREAM, so they complete the response.
         if (self.headersSeen) {
+            for (flds) |field| {
+                if (field.name.len > 0 and field.name[0] == ':') continue;
+                try appendCopiedHeader(self.allocator, &self.trailers, field.name, field.value);
+            }
             if (endStream) self.done = true;
             return;
         }
@@ -231,12 +253,37 @@ fn parseContentLength(value: []const u8) !u64 {
     return std.fmt.parseInt(u64, value, 10) catch error.InvalidContentLength;
 }
 
+/// Returns the representation length a handler declared via a single
+/// strictly-decimal `Content-Length` header, used for HEAD metadata.
+fn declaredContentLength(headers: []const Header) ?usize {
+    var found: ?usize = null;
+    for (headers) |h| {
+        if (!std.ascii.eqlIgnoreCase(h.name, "content-length")) continue;
+        if (h.value.len == 0) return null;
+        for (h.value) |c| {
+            if (!std.ascii.isDigit(c)) return null;
+        }
+        const parsed = std.fmt.parseInt(usize, h.value, 10) catch return null;
+        if (found) |prev| {
+            if (prev != parsed) return null;
+        } else {
+            found = parsed;
+        }
+    }
+    return found;
+}
+
+/// HTTP/2 client over a supplied byte stream.
 pub const Client = struct {
     allocator: Allocator,
     stream: Stream,
     session: *Session,
     /// In-flight requests keyed by stream id (multiplexing support).
     pending: std.AutoHashMap(u31, *RequestState),
+    /// Optional callback invoked when a 1xx informational response arrives.
+    onInformational: ?*const fn (ctx: ?*anyopaque, sid: u31, status: u16, fields: []hpack.HeaderField) anyerror!void = null,
+    /// Opaque context pointer passed to `onInformational`.
+    informationalCtx: ?*anyopaque = null,
 
     /// Handshakes (magic + SETTINGS) and flushes over plain TCP.
     pub fn connect(allocator: Allocator, sock: tcp.Socket) !*Client {
@@ -268,6 +315,7 @@ pub const Client = struct {
         sess.cbs = .{
             .ctx = c,
             .onHeaders = clientOnHeaders,
+            .onInformational = clientOnInformational,
             .onData = clientOnData,
             .onStreamEnd = clientOnStreamEnd,
             .onReset = clientOnReset,
@@ -277,6 +325,7 @@ pub const Client = struct {
         return c;
     }
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *Client) void {
         var it = self.pending.valueIterator();
         while (it.next()) |sp| sp.*.deinit();
@@ -285,6 +334,13 @@ pub const Client = struct {
         self.allocator.destroy(self.session);
         self.stream.close();
         self.allocator.destroy(self);
+    }
+
+    fn clientOnInformational(ctx: ?*anyopaque, sid: u31, status: u16, flds: []hpack.HeaderField) anyerror!void {
+        const self: *Client = @ptrCast(@alignCast(ctx.?));
+        if (self.onInformational) |cb| {
+            try cb(self.informationalCtx, sid, status, flds);
+        }
     }
 
     fn clientOnHeaders(ctx: ?*anyopaque, sid: u31, flds: []hpack.HeaderField, endStream: bool) anyerror!void {
@@ -443,6 +499,7 @@ pub const Client = struct {
         return true;
     }
 
+    /// Starts a streaming HTTP/2 request and returns a response handle.
     pub fn beginRequestStreaming(
         self: *Client,
         method: []const u8,
@@ -515,12 +572,14 @@ pub const Client = struct {
             try fields.append(a, .{ .name = "content-length", .value = cl });
         }
 
-        const isKnownZero = bodySource.contentLength != null and bodySource.contentLength.? == 0;
-        try self.session.sendHeaders(sid, fields.items, isKnownZero);
+        // Keep the request side open until sendRequestBodyStreaming verifies
+        // the source is actually empty and emits its single END_STREAM frame.
+        try self.session.sendHeaders(sid, fields.items, false);
         try self.flush();
         return sid;
     }
 
+    /// Sends request Body Streaming.
     pub fn sendRequestBodyStreaming(self: *Client, sid: u31, bodySource: BodySource) !bool {
         var bs = bodySource;
         var readBuf: [16 * 1024]u8 = undefined;
@@ -531,9 +590,11 @@ pub const Client = struct {
                 error.OutOfMemory => return Error.OutOfMemory,
                 else => return Error.ProtocolViolation,
             };
+            if (n > readBuf.len) return Error.ProtocolViolation;
             if (n > 0) {
+                const nextTotal = std.math.add(u64, totalSent, n) catch return Error.ProtocolViolation;
                 if (bs.contentLength) |expected| {
-                    if (n > expected - totalSent) return Error.ProtocolViolation;
+                    if (nextTotal > expected) return Error.ProtocolViolation;
                 }
                 var chunkSent: usize = 0;
                 while (chunkSent < n) {
@@ -547,18 +608,18 @@ pub const Client = struct {
                         try self.pump();
                     }
                 }
-                totalSent += n;
+                totalSent = nextTotal;
             } else {
                 if (bs.contentLength) |expected| {
                     if (totalSent != expected) return Error.ProtocolViolation;
                 }
-                const rawTrailers = bs.getTrailers(self.allocator) catch null;
+                const rawTrailers = bs.getTrailers(self.allocator) catch return Error.ProtocolViolation;
                 defer if (rawTrailers) |t| self.allocator.free(t);
                 if (rawTrailers != null and rawTrailers.?.len > 0) {
                     var tfields = std.ArrayList(hpack.HeaderField).empty;
                     defer tfields.deinit(self.allocator);
                     for (rawTrailers.?) |th| {
-                        if (!semanticsMod.trailerAllowed(th.name)) continue;
+                        if (!semanticsMod.trailerAllowed(th.name)) return Error.ProtocolViolation;
                         try tfields.append(self.allocator, .{ .name = th.name, .value = th.value });
                     }
                     if (tfields.items.len > 0) {
@@ -615,9 +676,12 @@ pub const Client = struct {
         }
         const status = st.status;
         const headers = try st.headers.toOwnedSlice(a);
-        errdefer a.free(headers);
+        errdefer freeHeaderSlice(a, headers);
         const body = try st.body.toOwnedSlice(a);
+        errdefer a.free(body);
+        const trailers = try st.trailers.toOwnedSlice(a);
         st.headers = .empty;
+        st.trailers = .empty;
         st.body = .empty;
         self.dropStream(sid);
         return .{
@@ -625,6 +689,7 @@ pub const Client = struct {
             .headers = headers,
             .body = body,
             .allocator = a,
+            .trailers = trailers,
         };
     }
 
@@ -699,6 +764,7 @@ pub const Client = struct {
         return resp;
     }
 
+    /// Starts a streaming HTTP/2 request exchange.
     pub fn requestStreaming(
         self: *Client,
         method: []const u8,
@@ -767,6 +833,7 @@ pub const PooledConn = struct {
         return self;
     }
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *PooledConn) void {
         // Client.deinit closes the stream exactly once (plain socket, or
         // TLS session + its borrowed socket); only the boxes remain.
@@ -799,6 +866,7 @@ pub const PooledConn = struct {
         return self.client.request(method, path, extra, scheme, authority, reqBody, maxBytes);
     }
 
+    /// Starts a streaming HTTP/2 request exchange.
     pub fn requestStreaming(
         self: *PooledConn,
         method: []const u8,
@@ -820,28 +888,36 @@ pub const PooledConn = struct {
         const box = self.tlsBox orelse return null;
         return box.conn.takeCapturedSession();
     }
+
+    /// Takes the captured TLS 1.2 session, if any.
+    pub fn takeTls12Session(self: *PooledConn) ?tls12ClientMod.ClientSession {
+        const box = self.tlsBox orelse return null;
+        return box.conn.takeCapturedTls12Session();
+    }
 };
 
 // Server: maps HTTP/2 streams onto a handler over ONE connection (h2c).
 
-/// Handler output for one request.
-///
-/// Ownership: `headers`/`body` must remain valid until the caller finishes
-/// sending the response (the server loop consumes them synchronously before
-/// invoking the handler again). Handlers backed by a per-request arena must
-/// duplicate response data into a longer-lived allocator.
+/// Validation schema for `HandlerResponse`.
 const HandlerResponseSchema = z.objectOf(.{
     .status = z.withDefault(z.integer(u16, .{}), 200),
     .headers = z.withDefault(z.array(HeaderSchema, .{}), &.{}),
     .body = z.withDefault(z.string(.{}), ""),
 }, .{});
+/// Handler output for one request.
+/// Ownership: `headers`/`body` must remain valid until the caller finishes
+/// sending the response (the server loop consumes them synchronously before
+/// invoking the handler again). Handlers backed by a per-request arena must
+/// duplicate response data into a longer-lived allocator.
 pub const HandlerResponse = HandlerResponseSchema.Value;
 
+/// HTTP handler function type.
 pub const HandlerFn = *const fn (
     ctx: ?*anyopaque,
     method: []const u8,
     path: []const u8,
     headers: []const Header,
+    trailers: []const Header,
     body: []const u8,
 ) anyerror!HandlerResponse;
 
@@ -868,6 +944,7 @@ const ServerOptionsSchema = z.objectOf(.{
     .maxBodySize = z.withDefault(z.positiveInt(usize, .{}), MAX_REQUEST_BODY_SIZE),
     .decorate = z.withDefault(typedSchema(?ResponseHook), null),
 }, .{});
+/// HTTP/2 server handler and body limits.
 pub const ServerOptions = ServerOptionsSchema.Value;
 
 /// Per-stream server state. One entry per concurrent request.
@@ -880,6 +957,7 @@ const ServerStream = struct {
     /// was sent explicitly (RFC 9113 Section 8.3.1).
     authority: std.ArrayList(u8) = .empty,
     hdrs: std.ArrayList(Header) = .empty,
+    trailers: std.ArrayList(Header) = .empty,
     body: std.ArrayList(u8) = .empty,
     /// The initial request header block was received.
     headersSeen: bool = false,
@@ -902,6 +980,8 @@ const ServerStream = struct {
             self.allocator.free(h.value);
         }
         self.hdrs.deinit(self.allocator);
+        freeHeaderValues(self.allocator, self.trailers.items);
+        self.trailers.deinit(self.allocator);
         self.body.deinit(self.allocator);
         if (self.respBody) |b| self.allocator.free(b);
         self.allocator.destroy(self);
@@ -941,8 +1021,10 @@ fn svrOnHeaders(ctx: ?*anyopaque, sid: u31, flds: []hpack.HeaderField, endStream
     const s: *ServerCtx = @ptrCast(@alignCast(ctx.?));
     const st = try s.getOrCreate(sid);
     if (st.headersSeen) {
-        // Trailer block: the transport API has no trailer channel, so the
-        // fields are validated (by the session) and dropped.
+        for (flds) |field| {
+            if (field.name.len > 0 and field.name[0] == ':') return error.ProtocolViolation;
+            try appendCopiedHeader(s.allocator, &st.trailers, field.name, field.value);
+        }
         return;
     }
     st.headersSeen = true;
@@ -1109,6 +1191,7 @@ fn dispatchReady(ctx: *ServerCtx) !void {
                 st.method.items,
                 st.path.items,
                 st.hdrs.items,
+                st.trailers.items,
                 st.body.items,
             ) catch HandlerResponse{ .status = 500 };
         }
@@ -1143,8 +1226,9 @@ fn dispatchReady(ctx: *ServerCtx) !void {
         const statusStr = std.fmt.bufPrint(&stBuf, "{d}", .{resp.status}) catch "500";
         try fields.append(ctx.allocator, .{ .name = ":status", .value = statusStr });
         if (statusAllowsBody and !connectTunnel) {
+            const declaredLength: usize = (if (isHead and resp.body.len == 0) declaredContentLength(resp.headers) else null) orelse resp.body.len;
             var clBuf: [20]u8 = undefined;
-            const cl = clBuf[0..std.fmt.printInt(&clBuf, resp.body.len, 10, .lower, .{})];
+            const cl = clBuf[0..std.fmt.printInt(&clBuf, declaredLength, 10, .lower, .{})];
             try fields.append(ctx.allocator, .{ .name = "content-length", .value = cl });
         }
         for (resp.headers) |h| try appendResponseHeader(ctx, &fields, h);
@@ -1177,6 +1261,7 @@ fn appendResponseHeader(ctx: *ServerCtx, fields: *std.ArrayList(hpack.HeaderFiel
     if (std.ascii.eqlIgnoreCase(h.name, "content-length")) return;
     if (std.ascii.eqlIgnoreCase(h.name, "connection")) return;
     if (std.ascii.eqlIgnoreCase(h.name, "transfer-encoding")) return;
+    if (std.ascii.eqlIgnoreCase(h.name, "te")) return;
     if (std.ascii.eqlIgnoreCase(h.name, "keep-alive")) return;
     if (std.ascii.eqlIgnoreCase(h.name, "upgrade")) return;
     if (std.ascii.eqlIgnoreCase(h.name, "proxy-connection")) return;
@@ -1220,6 +1305,7 @@ fn drainResponses(ctx: *ServerCtx) !void {
 // Tests: real client <-> server over loopback TCP
 
 test "http2 client and server exchange over real tcp (h2c)" {
+    if (builtin.single_threaded) return;
     const a = std.testing.allocator;
     var ctx = try tcp.IoContext.init(a);
     defer ctx.deinit();
@@ -1229,7 +1315,7 @@ test "http2 client and server exchange over real tcp (h2c)" {
     const port = l.localPort();
 
     const H = struct {
-        fn handle(_: ?*anyopaque, method: []const u8, path: []const u8, headers: []const Header, _: []const u8) anyerror!HandlerResponse {
+        fn handle(_: ?*anyopaque, method: []const u8, path: []const u8, headers: []const Header, _: []const Header, _: []const u8) anyerror!HandlerResponse {
             if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/h2")) {
                 // `:authority` is surfaced as `host` for HTTP/1-style
                 // handlers.
@@ -1283,6 +1369,7 @@ test "http2 client and server exchange over real tcp (h2c)" {
 }
 
 test "http2 client and server exchange with request body (POST)" {
+    if (builtin.single_threaded) return;
     const a = std.testing.allocator;
     var ctx = try tcp.IoContext.init(a);
     defer ctx.deinit();
@@ -1292,7 +1379,7 @@ test "http2 client and server exchange with request body (POST)" {
     const port = l.localPort();
 
     const H = struct {
-        fn handle(_: ?*anyopaque, method: []const u8, path: []const u8, _: []const Header, reqBody: []const u8) anyerror!HandlerResponse {
+        fn handle(_: ?*anyopaque, method: []const u8, path: []const u8, _: []const Header, _: []const Header, reqBody: []const u8) anyerror!HandlerResponse {
             if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/echo")) {
                 return .{ .status = 200, .body = reqBody };
             }
@@ -1326,6 +1413,7 @@ test "http2 client and server exchange with request body (POST)" {
 }
 
 test "http2 over native tls loopback negotiates h2 via alpn" {
+    if (builtin.single_threaded) return;
     const a = std.testing.allocator;
     var ctx = try tcp.IoContext.init(a);
     defer ctx.deinit();
@@ -1338,7 +1426,7 @@ test "http2 over native tls loopback negotiates h2 via alpn" {
     const keyPem = @embedFile("../tls/testdata/localhostKey.pem");
 
     const H = struct {
-        fn handle(_: ?*anyopaque, method: []const u8, path: []const u8, _: []const Header, _: []const u8) anyerror!HandlerResponse {
+        fn handle(_: ?*anyopaque, method: []const u8, path: []const u8, _: []const Header, _: []const Header, _: []const u8) anyerror!HandlerResponse {
             if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/h2s")) {
                 return .{ .status = 200, .body = "hello-h2-tls" };
             }
@@ -1408,6 +1496,7 @@ test "http2 over native tls loopback negotiates h2 via alpn" {
 }
 
 test "two requests are multiplexed over one connection" {
+    if (builtin.single_threaded) return;
     const a = std.testing.allocator;
     var ctx = try tcp.IoContext.init(a);
     defer ctx.deinit();
@@ -1417,7 +1506,7 @@ test "two requests are multiplexed over one connection" {
     const port = l.localPort();
 
     const H = struct {
-        fn handle(_: ?*anyopaque, method: []const u8, path: []const u8, _: []const Header, _: []const u8) anyerror!HandlerResponse {
+        fn handle(_: ?*anyopaque, method: []const u8, path: []const u8, _: []const Header, _: []const Header, _: []const u8) anyerror!HandlerResponse {
             if (!std.mem.eql(u8, method, "GET")) return .{ .status = 405 };
             if (std.mem.eql(u8, path, "/slow")) return .{ .status = 200, .body = "slow-response" };
             if (std.mem.eql(u8, path, "/fast")) return .{ .status = 200, .body = "fast-response" };
@@ -1458,6 +1547,7 @@ test "two requests are multiplexed over one connection" {
 }
 
 test "streaming request drops its stream when the body producer fails" {
+    if (builtin.single_threaded) return;
     const a = std.testing.allocator;
     var ctx = try tcp.IoContext.init(a);
     defer ctx.deinit();
@@ -1467,7 +1557,7 @@ test "streaming request drops its stream when the body producer fails" {
     const port = l.localPort();
 
     const H = struct {
-        fn handle(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const Header, _: []const u8) anyerror!HandlerResponse {
+        fn handle(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const Header, _: []const Header, _: []const u8) anyerror!HandlerResponse {
             return .{ .status = 200 };
         }
     };
@@ -1510,6 +1600,7 @@ test "streaming request drops its stream when the body producer fails" {
 }
 
 test "a response larger than the flow-control window is delivered completely" {
+    if (builtin.single_threaded) return;
     const a = std.testing.allocator;
     var ctx = try tcp.IoContext.init(a);
     defer ctx.deinit();
@@ -1523,7 +1614,7 @@ test "a response larger than the flow-control window is delivered completely" {
     // so it lives in a static buffer.
     const H = struct {
         var body: [payload_len]u8 = undefined;
-        fn handle(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const Header, _: []const u8) anyerror!HandlerResponse {
+        fn handle(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const Header, _: []const Header, _: []const u8) anyerror!HandlerResponse {
             // A body larger than the 65535-byte window: the server has to
             // wait for WINDOW_UPDATE frames.
             @memset(&body, 'z');
@@ -1555,6 +1646,7 @@ test "a response larger than the flow-control window is delivered completely" {
 }
 
 test "an empty response body ends the stream" {
+    if (builtin.single_threaded) return;
     const a = std.testing.allocator;
     var ctx = try tcp.IoContext.init(a);
     defer ctx.deinit();
@@ -1564,7 +1656,7 @@ test "an empty response body ends the stream" {
     const port = l.localPort();
 
     const H = struct {
-        fn handle(_: ?*anyopaque, _: []const u8, path: []const u8, _: []const Header, _: []const u8) anyerror!HandlerResponse {
+        fn handle(_: ?*anyopaque, _: []const u8, path: []const u8, _: []const Header, _: []const Header, _: []const u8) anyerror!HandlerResponse {
             if (std.mem.eql(u8, path, "/empty")) return .{ .status = 204 };
             return .{ .status = 200, .body = "x" };
         }
@@ -1593,6 +1685,7 @@ test "an empty response body ends the stream" {
 }
 
 test "a HEAD request returns the headers without a body" {
+    if (builtin.single_threaded) return;
     const a = std.testing.allocator;
     var ctx = try tcp.IoContext.init(a);
     defer ctx.deinit();
@@ -1602,7 +1695,7 @@ test "a HEAD request returns the headers without a body" {
     const port = l.localPort();
 
     const H = struct {
-        fn handle(_: ?*anyopaque, method: []const u8, _: []const u8, _: []const Header, _: []const u8) anyerror!HandlerResponse {
+        fn handle(_: ?*anyopaque, method: []const u8, _: []const u8, _: []const Header, _: []const Header, _: []const u8) anyerror!HandlerResponse {
             if (std.mem.eql(u8, method, "HEAD")) return .{ .status = 200, .body = "0123456789" };
             return .{ .status = 405 };
         }
@@ -1639,6 +1732,7 @@ test "a HEAD request returns the headers without a body" {
 }
 
 test "a lowercase head method is not treated as HEAD" {
+    if (builtin.single_threaded) return;
     const a = std.testing.allocator;
     var ctx = try tcp.IoContext.init(a);
     defer ctx.deinit();
@@ -1648,7 +1742,7 @@ test "a lowercase head method is not treated as HEAD" {
     const port = l.localPort();
 
     const H = struct {
-        fn handle(_: ?*anyopaque, method: []const u8, _: []const u8, _: []const Header, _: []const u8) anyerror!HandlerResponse {
+        fn handle(_: ?*anyopaque, method: []const u8, _: []const u8, _: []const Header, _: []const Header, _: []const u8) anyerror!HandlerResponse {
             if (std.mem.eql(u8, method, "head")) return .{ .status = 200, .body = "lowercase-body" };
             return .{ .status = 405 };
         }
@@ -1677,6 +1771,7 @@ test "a lowercase head method is not treated as HEAD" {
 }
 
 test "a 2xx CONNECT response is tunneled without content-length" {
+    if (builtin.single_threaded) return;
     const a = std.testing.allocator;
     var ctx = try tcp.IoContext.init(a);
     defer ctx.deinit();
@@ -1686,7 +1781,7 @@ test "a 2xx CONNECT response is tunneled without content-length" {
     const port = l.localPort();
 
     const H = struct {
-        fn handle(_: ?*anyopaque, method: []const u8, _: []const u8, _: []const Header, _: []const u8) anyerror!HandlerResponse {
+        fn handle(_: ?*anyopaque, method: []const u8, _: []const u8, _: []const Header, _: []const Header, _: []const u8) anyerror!HandlerResponse {
             if (std.mem.eql(u8, method, "CONNECT")) return .{ .status = 200, .body = "tunnel-data" };
             return .{ .status = 405 };
         }
@@ -1708,7 +1803,7 @@ test "a 2xx CONNECT response is tunneled without content-length" {
     };
     defer hc.deinit();
 
-    const r = try hc.request("CONNECT", "/", &[_]Header{}, "http", "localhost", null, maxResponseBodySize);
+    const r = try hc.request("CONNECT", "/", &[_]Header{}, "http", "localhost:443", null, maxResponseBodySize);
     defer r.deinit();
     try std.testing.expectEqual(@as(u16, 200), r.status);
     try std.testing.expectEqualStrings("tunnel-data", r.body);
@@ -1718,6 +1813,7 @@ test "a 2xx CONNECT response is tunneled without content-length" {
 }
 
 test "a request body larger than the flow-control window is sent completely" {
+    if (builtin.single_threaded) return;
     const a = std.testing.allocator;
     var ctx = try tcp.IoContext.init(a);
     defer ctx.deinit();
@@ -1727,7 +1823,7 @@ test "a request body larger than the flow-control window is sent completely" {
     const port = l.localPort();
 
     const H = struct {
-        fn handle(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const Header, body: []const u8) anyerror!HandlerResponse {
+        fn handle(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const Header, _: []const Header, body: []const u8) anyerror!HandlerResponse {
             return .{ .status = 200, .body = body };
         }
     };
@@ -1758,7 +1854,7 @@ test "a request body larger than the flow-control window is sent completely" {
     for (r.body) |c| try std.testing.expectEqual(@as(u8, 'q'), c);
 }
 
-test "response trailers complete the stream without replacing headers" {
+test "response trailers remain separate from response headers" {
     const a = std.testing.allocator;
     const st = try a.create(RequestState);
     st.* = .{ .sid = 1, .allocator = a, .maxBytes = 1024 };
@@ -1781,4 +1877,34 @@ test "response trailers complete the stream without replacing headers" {
     try std.testing.expect(st.done);
     try std.testing.expectEqual(@as(usize, 1), st.headers.items.len);
     try std.testing.expectEqualStrings("gzip", st.headers.items[0].value);
+    try std.testing.expectEqual(@as(usize, 1), st.trailers.items.len);
+    try std.testing.expectEqualStrings("x-checksum", st.trailers.items[0].name);
+    try std.testing.expectEqualStrings("abc", st.trailers.items[0].value);
+}
+
+test "HTTP/2 server retains request trailers independently" {
+    const a = std.testing.allocator;
+    var session: Session = undefined;
+    var server = ServerCtx{
+        .allocator = a,
+        .session = &session,
+        .options = .{ .handler = undefined },
+        .streams = std.AutoHashMap(u31, *ServerStream).init(a),
+    };
+    defer server.deinit();
+
+    var headers = [_]hpack.HeaderField{
+        .{ .name = ":method", .value = "POST" },
+        .{ .name = ":path", .value = "/upload" },
+        .{ .name = "content-type", .value = "application/octet-stream" },
+    };
+    try svrOnHeaders(&server, 1, &headers, false);
+    var trailers = [_]hpack.HeaderField{.{ .name = "x-checksum", .value = "abc" }};
+    try svrOnHeaders(&server, 1, &trailers, true);
+
+    const stream = server.streams.get(1) orelse return error.MissingStream;
+    try std.testing.expectEqual(@as(usize, 1), stream.hdrs.items.len);
+    try std.testing.expectEqual(@as(usize, 1), stream.trailers.items.len);
+    try std.testing.expectEqualStrings("content-type", stream.hdrs.items[0].name);
+    try std.testing.expectEqualStrings("x-checksum", stream.trailers.items[0].name);
 }

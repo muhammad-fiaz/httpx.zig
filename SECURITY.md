@@ -4,12 +4,12 @@
 
 | Version | Supported |
 | ------- | --------- |
-| 0.2.6+  | :white_check_mark: |
-| < 0.2.6 | :x: Deprecated (please upgrade to latest) |
+| 0.2.7+  | :white_check_mark: |
+| < 0.2.7 | :x: Deprecated (please upgrade to latest) |
 
-Versions 0.2.6 and newer receive active security patches and updates.
-Versions below 0.2.6 are deprecated and will not receive security fixes.
-Users running versions earlier than 0.2.6 should upgrade to the latest release.
+Versions 0.2.7 and newer receive active security patches and updates.
+Versions below 0.2.7 are deprecated and will not receive security fixes.
+Users running versions earlier than 0.2.7 should upgrade to the latest release.
 
 ---
 
@@ -19,9 +19,9 @@ Users running versions earlier than 0.2.6 should upgrade to the latest release.
 
 ### TLS & Encryption
 
-- **TLS 1.2 / 1.3** with full handshake support (RFC 5246 / RFC 8446)
-- **X25519** key exchange for forward secrecy
-- **AEAD cipher suites**: ChaCha20-Poly1305, AES-128-GCM, AES-256-GCM
+- **Native TLS 1.3 (RFC 8446) and TLS 1.2 (RFC 5246) engines** for client and server. TLS 1.3 is the default; `minVersion` / `maxVersion` select TLS 1.2. No `std.crypto.tls` delegation or C TLS runtime is used.
+- **Key exchange**: X25519MLKEM768, X25519, and P-256 for TLS 1.3; X25519 and P-256 ECDHE for TLS 1.2
+- **AEAD cipher suites**: TLS 1.3 offers AES-128-GCM/SHA-256, AES-256-GCM/SHA-384, and ChaCha20-Poly1305. TLS 1.2 offers ECDHE-ECDSA and ECDHE-RSA with AES-128-GCM, AES-256-GCM, and ChaCha20-Poly1305.
 - **ALPN negotiation** (RFC 7301) for automatic protocol selection
 - **X.509 certificate parsing** and chain verification
 - **mTLS** (mutual TLS) support for client certificate authentication
@@ -56,6 +56,23 @@ Users running versions earlier than 0.2.6 should upgrade to the latest release.
 - **Cookie security** with proper attribute handling
 
 ---
+
+## Recent Hardening
+
+The following behavior is security-relevant and is enforced by the current code:
+
+- **Digest authentication** rejects duplicate parameters and unknown algorithms. MD5 is disabled by default and requires `VerifyOptions{ .allow_md5 = true }`.
+- **Digest nonces** are stateless; replay within the nonce lifetime is not detected. Applications that need replay protection must supply their own nonce store.
+- **HTTP Range headers** that are malformed or unsupported are ignored and the full representation is served. Only a valid unsatisfiable byte range returns `416`.
+- **HTTP/3 control frames** are limited to 64 KiB. Oversized HEADERS frames are rejected before their payload is buffered.
+- **WebSocket extensions** reject empty, duplicate-separator, and trailing parameters. Compressed messages are bounded by both the inflate limit and `maxMsgBytes`.
+- **WebSocket close frames** require a valid close code and at most 123 bytes of UTF-8 reason text; invalid reasons are rejected instead of truncated.
+- **DNS responses** must have QR=1 and opcode=0. Authoritative responses (AA=1) are accepted. CNAME chains are filtered for private or loopback targets.
+- **TLS version and certificate limits**: TLS 1.3 `CertificateVerify` supports ECDSA P-256 and RSA-PSS RSAE SHA-256 with RSA keys up to 4096 bits; RSA-PSS-SHA384, ECDSA P-384, and Ed25519 are not implemented. TLS 1.3 tickets/resumption support AES-128-GCM/SHA-256, AES-256-GCM/SHA-384 (48-byte SHA-384 PSK), and ChaCha20-Poly1305/SHA-256; 0-RTT early data supports both SHA-256 and SHA-384 early secrets. TLS 1.2 supports ECDHE-ECDSA and ECDHE-RSA suites with session-ID resumption and RFC 5077 stateless session tickets (ticket keys configured by the server; tickets are AEAD-sealed with lifetime and ALPN/suite/EMS binding). The high-level HTTP client session cache stores and automatically offers TLS 1.3 and TLS 1.2 tickets for HTTPS over HTTP/1.1 and HTTP/2; HTTP/3 uses TLS 1.3 tickets only, and TLS 1.2 does not support 0-RTT. There is no insecure fallback.
+- **Independent TLS review**: the native TLS 1.2/1.3 implementation has not had an independent cryptographic security review. Changes and specialist interoperability validation require qualified security reviewers before those limitations are marked resolved. See `docs/content/docs/protocols/tls.mdx#tracked-tls-limitations`.
+- **TLS `.none`** skips all certificate and hostname verification, including IP SAN checks. It is documented as insecure and is not a production mode.
+- **Windows UDP receive timeouts** are not supported for AFD sockets. DNS uses a raw Winsock fallback path.
+- **zstd** may allocate up to the configured maximum window unless `decompressLimited` is used.
 
 ## Reporting a Vulnerability
 
@@ -100,7 +117,7 @@ When reporting a vulnerability, please include:
 - Credit will be given upon request
 
 **Declined:**
-- Issues affecting unsupported or deprecated versions (< 0.2.6)
+- Issues affecting unsupported or deprecated versions (< 0.2.7)
 - Expected or documented behavior
 - Issues already fixed in a newer release
 - Reports without sufficient detail to reproduce

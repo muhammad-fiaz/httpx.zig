@@ -1,0 +1,277 @@
+---
+title: Protocol Examples
+description: Complete runnable examples for HTTP/2 client and server exchange, HTTP/3 over QUIC with 0-RTT early data, TLS, and FTP/FTPS.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Protocol Examples"
+  - "httpVersion"
+  - "http2"
+  - "http3"
+  - "earlyData"
+---
+
+Protocol selection is configured explicitly on `httpx.Client` and `httpx.Server` via `.httpVersion`, `.http2`, `.http3`, `.protocols`, `.tls`, and `.earlyData`.
+
+## HTTP/2 client and server exchange (h2c)
+
+Configure both client and server for HTTP/2 (h2c) requests over a local socket:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn h2Handler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    std.debug.print("HTTP/2 Server received: {s} {s}\n", .{ @tagName(ctx.method), ctx.path });
+    return .{
+        .status = 200,
+        .body = "{\"status\":200,\"protocol\":\"HTTP/2\",\"message\":\"Hello from HTTP/2\"}",
+        .contentType = "application/json",
+    };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .limits = .{ .maxConnections = 1 },
+    });
+    defer server.deinit();
+
+    try server.get("/h2", h2Handler);
+    const port = server.localPort();
+
+    const ServerWorker = struct {
+        fn run(s: *httpx.Server) void {
+            s.run();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, ServerWorker.run, .{&server});
+    defer t.join();
+
+    var client = httpx.Client.init(allocator, io, .{
+        .httpVersion = .http2,
+    });
+    defer client.deinit();
+
+    const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/h2", .{port});
+    defer allocator.free(url);
+
+    var resp = try client.get(url, .{
+        .httpVersion = .http2,
+    });
+    defer resp.deinit();
+
+    std.debug.print("HTTP/2 response status: {d}\n", .{resp.status});
+    std.debug.print("body: {s}\n", .{resp.body});
+}
+```
+
+### Expected output
+
+```text
+HTTP/2 Server received: GET /h2
+HTTP/2 response status: 200
+body: {"status":200,"protocol":"HTTP/2","message":"Hello from HTTP/2"}
+```
+
+## HTTP/3 over QUIC and QPACK
+
+Build HTTP/3 (`RFC 9114`) control and request streams with QPACK (`RFC 9204`) headers and execute a live loopback QUIC + TLS 1.3 (`ALPN h3`) GET request:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+const demoCertPem =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIBmTCCAT+gAwIBAgIURhx0CMJWTUTFJXV9z2OlmW/cNlcwCgYIKoZIzj0EAwIw
+    \\FDESMBAGA1UEAwwJMTI3LjAuMC4xMB4XDTI2MDkwOTE4MTczOFoXDTM2MDkwNjE4
+    \\MTczOFowFDESMBAGA1UEAwwJMTI3LjAuMC4xMFkwEwYHKoZIzj0CAQYIKoZIzj0D
+    \\AQcDQgAE71D4pM0SAPK8sdt+xlEESZX/EJoKHUC+4IpPuSlOiQuCXOkN04ozVGKA
+    \\mrmUtDqQCdvmdjHbjqGY6TCszXTCnKNvMG0wHQYDVR0OBBYEFFjYJYGodkVKyvXf
+    \\4qrn7rvQx+PFMB8GA1UdIwQYMBaAFFjYJYGodkVKyvXf4qrn7rvQx+PFMA8GA1Ud
+    \\EwEB/wQFMAMBAf8wGgYDVR0RBBMwEYcEfwAAAYIJbG9jYWxob3N0MAoGCCqGSM49
+    \\BAMCA0gAMEUCIQD0sAcuw/jdWdfBrxLXY1ur2cU8F0CAkPCvS2qKn7XK4QIgAP71
+    \\95toW+Gsh8/VZlNoHL2s14olRp5zl3cYDPzKM10=
+    \\-----END CERTIFICATE-----
+;
+
+const demoKeyPem =
+    \\-----BEGIN PRIVATE KEY-----
+    \\MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgyp549r9FrXbm02Cn
+    \\81gAdAbUzHatPYQWVDIWnQdCMPChRANCAATvUPikzRIA8ryx237GUQRJlf8Qmgod
+    \\QL7gik+5KU6JC4Jc6Q3TijNUYoCauZS0OpAJ2+Z2MduOoZjpMKzNdMKc
+    \\-----END PRIVATE KEY-----
+;
+
+fn apiHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    const body = try std.fmt.allocPrint(ctx.allocator, "{{\"path\":\"{s}\",\"protocol\":\"HTTP/3\"}}", .{ctx.path});
+    return .{
+        .status = 200,
+        .body = body,
+        .contentType = "application/json",
+    };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .protocols = .{ .http3 = true },
+        .tls = .{
+            .certificatePem = demoCertPem,
+            .privateKeyPem = demoKeyPem,
+        },
+    });
+    defer server.deinit();
+
+    try server.get("/api/v1/resource", apiHandler);
+
+    const srvThread = try server.start();
+    defer {
+        server.requestShutdown();
+        srvThread.join();
+    }
+
+    const port = server.http3.port() orelse return error.NoHttp3Endpoint;
+    while (server.h3Pump == null) {
+        std.Io.sleep(io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+    }
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var urlBuf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "https://127.0.0.1:{d}/api/v1/resource", .{port});
+    var res = try client.get(url, .{
+        .httpVersion = .http3,
+        .tls = .{ .verify = .caBundle, .caPem = demoCertPem },
+        .timeoutMs = 15_000,
+    });
+    defer res.deinit();
+    std.debug.print("status={d} version={s} body={s}\n", .{ res.status, @tagName(res.version), res.body });
+}
+```
+
+### Expected output
+
+```text
+status=200 version=http3 body={"path":"/api/v1/resource","protocol":"HTTP/3"}
+```
+
+To enable TLS 1.3 `NewSessionTicket` 0-RTT early data on subsequent idempotent requests after closing idle connections, pass `.earlyData = .{ .enabled = true }`.
+
+## Explicit FTPS client and server loopback
+
+Run an explicit FTPS server (`AUTH TLS` + `PROT P`) on loopback and query directory entries with `httpx.client.ftp.Connection`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+const ftpsCertPem =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIBmTCCAT+gAwIBAgIURhx0CMJWTUTFJXV9z2OlmW/cNlcwCgYIKoZIzj0EAwIw
+    \\FDESMBAGA1UEAwwJMTI3LjAuMC4xMB4XDTI2MDkwOTE4MTczOFoXDTM2MDkwNjE4
+    \\MTczOFowFDESMBAGA1UEAwwJMTI3LjAuMC4xMFkwEwYHKoZIzj0CAQYIKoZIzj0D
+    \\AQcDQgAE71D4pM0SAPK8sdt+xlEESZX/EJoKHUC+4IpPuSlOiQuCXOkN04ozVGKA
+    \\mrmUtDqQCdvmdjHbjqGY6TCszXTCnKNvMG0wHQYDVR0OBBYEFFjYJYGodkVKyvXf
+    \\4qrn7rvQx+PFMB8GA1UdIwQYMBaAFFjYJYGodkVKyvXf4qrn7rvQx+PFMA8GA1Ud
+    \\EwEB/wQFMAMBAf8wGgYDVR0RBBMwEYcEfwAAAYIJbG9jYWxob3N0MAoGCCqGSM49
+    \\BAMCA0gAMEUCIQD0sAcuw/jdWdfBrxLXY1ur2cU8F0CAkPCvS2qKn7XK4QIgAP71
+    \\95toW+Gsh8/VZlNoHL2s14olRp5zl3cYDPzKM10=
+    \\-----END CERTIFICATE-----
+;
+
+const ftpsKeyPem =
+    \\-----BEGIN PRIVATE KEY-----
+    \\MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgyp549r9FrXbm02Cn
+    \\81gAdAbUzHatPYQWVDIWnQdCMPChRANCAATvUPikzRIA8ryx237GUQRJlf8Qmgod
+    \\QL7gik+5KU6JC4Jc6Q3TijNUYoCauZS0OpAJ2+Z2MduOoZjpMKzNdMKc
+    \\-----END PRIVATE KEY-----
+;
+
+fn ftpsAllow(_: ?*anyopaque, _: []const u8, _: []const u8) bool {
+    return true;
+}
+
+fn ftpsList(_: ?*anyopaque, _: []const u8) []const u8 {
+    return "-rw-r--r-- 1 owner group 12 Jan 01 2025 secure.txt\r\n";
+}
+
+fn ftpsRetrieve(_: ?*anyopaque, _: []const u8) []const u8 {
+    return "ftps-bytes\n";
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.server.ftp.init(allocator, io, .{
+        .port = 0,
+        .certChainPem = ftpsCertPem,
+        .privateKeyPem = ftpsKeyPem,
+        .callbacks = .{
+            .authenticate = ftpsAllow,
+            .list = ftpsList,
+            .retrieve = ftpsRetrieve,
+        },
+    });
+    defer server.deinit();
+    const port = server.localPort();
+
+    const Runner = struct {
+        fn run(s: *httpx.server.ftp.Service) void {
+            s.run(1) catch {};
+        }
+    };
+    const th = try std.Thread.spawn(.{}, Runner.run, .{&server});
+    defer th.join();
+
+    var client = try httpx.client.ftp.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = port,
+        .secure = true,
+        .tlsCaPem = ftpsCertPem,
+    });
+    defer client.deinit();
+
+    try client.login("demo", "password");
+    const files = try client.list("");
+    std.debug.print("FTPS LIST:\n{s}", .{files});
+    client.quit();
+}
+```
+
+### Expected output
+
+```text
+FTPS LIST:
+-rw-r--r-- 1 owner group 12 Jan 01 2025 secure.txt
+```
+
+## Related guides
+
+- [HTTP/1.x](/httpx.zig/docs/protocols/http1/)
+- [HTTP/2](/httpx.zig/docs/protocols/http2/)
+- [HTTP/3 and QUIC](/httpx.zig/docs/protocols/http3-and-quic/)
+- [TLS](/httpx.zig/docs/protocols/tls/)
+- [FTP and FTPS](/httpx.zig/docs/protocols/ftp/)
+
+## Source
+
+- [Protocol engines (`src/protocols/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/protocols/)
+- [Examples directory (`examples/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/examples/)

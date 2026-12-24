@@ -12,6 +12,8 @@ build
 httpx.lib
 
 # IDEs & System
+.zed/
+.vscode/
 .idea/
 *.swp
 *~
@@ -19,11 +21,10 @@ httpx.lib
 .cache/
 __cmake_systeminformation/
 
-# VitePress / Node
+# Node / documentation site
 node_modules/
 docs/node_modules/
-docs/.vitepress/dist/
-docs/.vitepress/cache/
+.env
 
 # Package Managers
 package-lock.json
@@ -35,19 +36,14 @@ docs/package-lock.json
 docs/pnpm-lock.yaml
 docs/yarn.lock
 docs/bun.lockb
-docs/bun.lock
 zig-pkg
 
 # Generated example files & downloads
-downloads/
+/downloads/
+examples/client/downloads/*.bin
+examples/client/downloads/*.pdf
 *.httpx-part
 *.ftp-part
 *.bak
-downloads/*.pdf
-downloads/*.bin
-downloads/*.zip
-downloads/*.tar.gz
-downloads/*.txt
 *.tmp
 .graphiql-build/
-config.bat

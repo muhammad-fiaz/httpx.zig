@@ -1,0 +1,63 @@
+---
+title: Webhooks
+description: Zero-allocation HMAC-SHA256 webhook signing and constant-time verification via httpx.auth.webhook.
+keywords:
+  - "httpx.zig"
+  - "webhooks"
+  - "HMAC-SHA256"
+  - "security"
+---
+
+`httpx.auth.webhook` provides zero-allocation HMAC-SHA256 webhook signature generation and constant-time verification using `std.crypto.auth.hmac.sha2.HmacSha256` and `std.crypto.timing_safe.eql`.
+
+## Constants and API
+
+<auto-type-table path="../../../src/lib/schemas/core.ts" name="WebhookApi" />
+
+- `sign(out: *[headerLen]u8, secret: []const u8, payload: []const u8) []const u8`
+- `verify(secret: []const u8, payload: []const u8, signatureHeader: []const u8) bool`
+
+## Complete example
+
+Sign a JSON webhook payload into a fixed stack buffer and verify both the prefixed header (`sha256=<hex>`) and a tampered payload.
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() void {
+    const webhook = httpx.auth.webhook;
+    const secret = "whsec_secret";
+    const payload = "{\"event\":\"invoice.paid\"}";
+
+    var sigBuf: [webhook.headerLen]u8 = undefined;
+    const sig = webhook.sign(&sigBuf, secret, payload);
+
+    const ok = webhook.verify(secret, payload, sig);
+    const bad = webhook.verify(secret, "{\"event\":\"tampered\"}", sig);
+    std.debug.print("{s} ok={} bad={}\n", .{ sig, ok, bad });
+}
+```
+
+**Expected output**
+
+```bash
+sha256=a79fd75e752e902558ede21ffff04fabdfafb338d7fce86337b8dcdd21f894fb ok=true bad=false
+```
+
+**Explanation**
+
+`sign()` computes the HMAC-SHA256 MAC of `payload` using `secret`, prefixes `"sha256="`, and encodes the 32-byte digest as 64 lowercase hexadecimal bytes into `sigBuf`. `verify()` accepts either `sha256=<64 hex>` (case-insensitive prefix) or a raw 64-character hex digest, recomputes the expected MAC, and compares the raw MAC bytes in constant time with `std.crypto.timing_safe.eql`.
+
+## Ownership and security notes
+
+- Stateless: requires no allocator, no `std.Io`, and no `deinit()`.
+- Always return `false` without leaking which byte mismatched on malformed length, invalid hex, wrong secret, or modified payload.
+- Store webhook secrets outside source code and rotate them periodically.
+
+## Related documentation
+
+- [Security overview](/httpx.zig/docs/security/)
+- [Security headers](/httpx.zig/docs/security/headers/)
+- [CSRF protection](/httpx.zig/docs/security/csrf/)
+- Source: [`src/web/http/auth/webhook.zig`](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/web/http/auth/webhook.zig)

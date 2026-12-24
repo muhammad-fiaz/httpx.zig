@@ -1,0 +1,824 @@
+//! Native TLS 1.2 (RFC 5246 / RFC 5077 / RFC 5288 / RFC 5746 / RFC 7627 / RFC 7905 / RFC 8422)
+//! client over TCP.
+//!
+//! Supports ECDHE-ECDSA/RSA (X25519 / secp256r1) with AES-GCM and
+//! ChaCha20-Poly1305, Extended Master Secret, SCSV renegotiation signaling,
+//! downgrade-sentinel checking, mTLS client certificates, session-ID and
+//! RFC 5077 ticket resumption, ALPN, and SNI.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const X25519 = std.crypto.dh.X25519;
+const P256 = std.crypto.ecc.P256;
+const EcdsaP256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+
+const alpnMod = @import("../common/alpn.zig");
+const certMod = @import("../common/certificate.zig");
+const keyMod = @import("../common/key.zig");
+const rsaMod = @import("../common/rsa.zig");
+const transportMod = @import("../common/transport.zig");
+const verifyMod = @import("../common/verification.zig");
+const clockMod = @import("../../../common/root.zig").clock;
+const ticketMod = @import("ticket.zig");
+const tcp = @import("../../../sockets/root.zig").tcp;
+const cipher = @import("cipher.zig");
+const hs = @import("handshake.zig");
+const ks = @import("key_schedule.zig");
+const rec = @import("record.zig");
+
+pub const Error = error{
+    TlsHandshakeFailed,
+    TlsRecordError,
+    UnsupportedProtocol,
+    UnsupportedCipher,
+    DowngradeDetected,
+    CertificateUntrusted,
+    CertificateHostMismatch,
+    CertificateExpired,
+    CertificateSignatureInvalid,
+    MissingCertificate,
+    PrivateKeyInvalid,
+    IoError,
+    OutOfMemory,
+    SequenceOverflow,
+    RecordTooLarge,
+    InvalidKeyLength,
+    InvalidIvLength,
+};
+
+/// Resumable TLS 1.2 session state (session ID or RFC 5077 ticket, master secret, EMS binding).
+pub const ClientSession = struct {
+    sessionId: [32]u8,
+    sessionIdLen: u8,
+    masterSecret: [48]u8,
+    suite: cipher.CipherSuite,
+    extendedMasterSecret: bool,
+    ticketBuf: [ticketMod.maxTicketLen]u8 = @splat(0),
+    ticketLen: u16 = 0,
+    ticketLifetimeSecs: u32 = 0,
+    ticketIssuedMs: u64 = 0,
+
+    pub fn id(self: *const ClientSession) []const u8 {
+        return self.sessionId[0..self.sessionIdLen];
+    }
+
+    /// Returns the server-issued RFC 5077 ticket, or an empty slice.
+    pub fn ticket(self: *const ClientSession) []const u8 {
+        return self.ticketBuf[0..self.ticketLen];
+    }
+
+    /// True when a non-empty ticket is present and has not expired at `nowMs`.
+    pub fn ticketUsable(self: *const ClientSession, nowMs: i64) bool {
+        if (self.ticketLen == 0) return false;
+        if (self.ticketLifetimeSecs == 0) return true;
+        if (nowMs < 0) return false;
+        const lifetimeMs: u64 = @as(u64, self.ticketLifetimeSecs) * 1000;
+        if (self.ticketIssuedMs > std.math.maxInt(u64) - lifetimeMs) return false;
+        return @as(u64, @intCast(nowMs)) <= self.ticketIssuedMs + lifetimeMs;
+    }
+
+    pub fn zero(self: *ClientSession) void {
+        std.crypto.secureZero(u8, &self.masterSecret);
+        std.crypto.secureZero(u8, &self.ticketBuf);
+        self.ticketLen = 0;
+    }
+};
+
+pub const ConnectOptions = struct {
+    verify: transportMod.VerifyMode = .caBundle,
+    caPem: ?[]const u8 = null,
+    clientCertPem: ?[]const u8 = null,
+    clientKeyPem: ?[]const u8 = null,
+    alpn: []const alpnMod.Protocol = &.{.@"http/1.1"},
+    cipherSuites: []const cipher.CipherSuite = &cipher.DEFAULT_SUITES,
+    extendedMasterSecret: bool = true,
+    rejectDowngrade: bool = false,
+    resumeSession: ?*const ClientSession = null,
+    allowTruncation: bool = false,
+};
+
+const RawRecord = struct { ct: rec.ContentType, fragment: []u8 };
+
+fn readExact(socket: *tcp.Socket, buf: []u8) Error!bool {
+    var got: usize = 0;
+    while (got < buf.len) {
+        const n = socket.read(buf[got..]) catch return error.IoError;
+        if (n == 0) {
+            if (got == 0) return false;
+            return error.TlsRecordError;
+        }
+        got += n;
+    }
+    return true;
+}
+
+fn readRecord(allocator: Allocator, socket: *tcp.Socket) Error!?RawRecord {
+    var hdr: [5]u8 = undefined;
+    if (!try readExact(socket, &hdr)) return null;
+    const ct = rec.ContentType.fromWire(hdr[0]) orelse return error.TlsRecordError;
+    if (hdr[1] != 0x03 or hdr[2] != 0x03) return error.UnsupportedProtocol;
+    const len = std.mem.readInt(u16, hdr[3..5], .big);
+    if (len > rec.maxCiphertext) return error.RecordTooLarge;
+    const frag = try allocator.alloc(u8, len);
+    errdefer allocator.free(frag);
+    if (!try readExact(socket, frag)) return error.TlsRecordError;
+    return .{ .ct = ct, .fragment = frag };
+}
+
+fn writeHandshakeRecord(socket: *tcp.Socket, msg: []const u8) Error!void {
+    var buf: [rec.maxWireLen]u8 = undefined;
+    var off: usize = 0;
+    while (off < msg.len) {
+        const chunk = @min(msg.len - off, rec.maxPlaintext);
+        const wire = rec.encodePlain(.handshake, msg[off..][0..chunk], &buf) catch return error.TlsRecordError;
+        socket.writeAll(wire) catch return error.IoError;
+        off += chunk;
+    }
+}
+
+fn sendFatalAlert(socket: *tcp.Socket, desc: u8) void {
+    var buf: [7]u8 = undefined;
+    const wire = rec.encodePlain(.alert, &.{ 2, desc }, &buf) catch return;
+    socket.writeAll(wire) catch {};
+}
+
+/// Completed native TLS 1.2 client connection borrowing `socket`.
+pub const Connection = struct {
+    allocator: Allocator,
+    io: std.Io,
+    socket: *tcp.Socket,
+    keys: cipher.TrafficKeys,
+    negotiatedAlpn: ?alpnMod.Protocol = null,
+    sessionState: ?ClientSession = null,
+    resumed: bool = false,
+    extendedMasterSecret: bool = false,
+    renegotiationInfo: bool = false,
+    txSeq: u64 = 0,
+    rxSeq: u64 = 0,
+    allowTruncation: bool = false,
+    leftoverBuf: [rec.maxPlaintext]u8 = undefined,
+    leftoverStart: usize = 0,
+    leftoverLen: usize = 0,
+    closed: bool = false,
+
+    pub fn alpn(self: *const Connection) ?alpnMod.Protocol {
+        return self.negotiatedAlpn;
+    }
+
+    /// Exports the resumable session handle, if the server issued a session ID.
+    pub fn exportSession(self: *const Connection) ?ClientSession {
+        return self.sessionState;
+    }
+
+    pub fn deinit(self: *Connection) void {
+        if (self.sessionState) |*s| s.zero();
+        self.keys.zero();
+    }
+
+    pub fn closeNotify(self: *Connection) void {
+        if (self.closed) return;
+        self.closed = true;
+        var wireBuf: [rec.maxWireLen]u8 = undefined;
+        const alertPayload = [_]u8{ 1, 0 };
+        const wire = rec.seal(
+            .alert,
+            &alertPayload,
+            self.txSeq,
+            self.keys.clientKeySlice(),
+            self.keys.clientIvSlice(),
+            self.keys.suite,
+            &wireBuf,
+        ) catch return;
+        self.txSeq +|= 1;
+        self.socket.writeAll(wire) catch {};
+    }
+
+    pub fn writeAll(self: *Connection, plaintext: []const u8) Error!void {
+        var wireBuf: [rec.maxWireLen]u8 = undefined;
+        var off: usize = 0;
+        while (off < plaintext.len) {
+            const chunk = @min(plaintext.len - off, rec.maxPlaintext);
+            const wire = rec.seal(
+                .application_data,
+                plaintext[off..][0..chunk],
+                self.txSeq,
+                self.keys.clientKeySlice(),
+                self.keys.clientIvSlice(),
+                self.keys.suite,
+                &wireBuf,
+            ) catch |e| return mapRecErr(e);
+            self.socket.writeAll(wire) catch return error.IoError;
+            if (self.txSeq == std.math.maxInt(u64)) return error.SequenceOverflow;
+            self.txSeq += 1;
+            off += chunk;
+        }
+    }
+
+    pub fn read(self: *Connection, dest: []u8) Error!usize {
+        if (dest.len == 0) return 0;
+        if (self.leftoverLen > 0) {
+            const n = @min(self.leftoverLen, dest.len);
+            @memcpy(dest[0..n], self.leftoverBuf[self.leftoverStart..][0..n]);
+            self.leftoverStart += n;
+            self.leftoverLen -= n;
+            if (self.leftoverLen == 0) self.leftoverStart = 0;
+            return n;
+        }
+        if (self.closed) return 0;
+
+        while (true) {
+            const r = (try readRecord(self.allocator, self.socket)) orelse {
+                if (self.allowTruncation) return 0;
+                return error.TlsRecordError;
+            };
+            defer self.allocator.free(r.fragment);
+
+            var plainBuf: [rec.maxPlaintext]u8 = undefined;
+            const plain = rec.open(
+                r.ct,
+                r.fragment,
+                self.rxSeq,
+                self.keys.serverKeySlice(),
+                self.keys.serverIvSlice(),
+                self.keys.suite,
+                &plainBuf,
+            ) catch |e| return mapRecErr(e);
+            if (self.rxSeq == std.math.maxInt(u64)) return error.SequenceOverflow;
+            self.rxSeq += 1;
+
+            switch (r.ct) {
+                .application_data => {
+                    if (plain.len == 0) continue;
+                    const take = @min(plain.len, dest.len);
+                    @memcpy(dest[0..take], plain[0..take]);
+                    if (plain.len > take) {
+                        const rem = plain.len - take;
+                        @memcpy(self.leftoverBuf[0..rem], plain[take..]);
+                        self.leftoverStart = 0;
+                        self.leftoverLen = rem;
+                    }
+                    return take;
+                },
+                .alert => {
+                    if (plain.len >= 2 and plain[0] == 1 and plain[1] == 0) {
+                        self.closed = true;
+                        return 0;
+                    }
+                    return error.TlsRecordError;
+                },
+                else => return error.TlsHandshakeFailed,
+            }
+        }
+    }
+};
+
+fn mapRecErr(err: rec.RecordError) Error {
+    return switch (err) {
+        error.SequenceOverflow => error.SequenceOverflow,
+        error.RecordTooLarge => error.RecordTooLarge,
+        error.InvalidKeyLength => error.InvalidKeyLength,
+        error.InvalidIvLength => error.InvalidIvLength,
+        error.TlsRecordError => error.TlsRecordError,
+    };
+}
+
+/// Performs a full or resumed native TLS 1.2 client handshake over `socket`.
+pub fn connect(
+    allocator: Allocator,
+    io: std.Io,
+    socket: *tcp.Socket,
+    host: []const u8,
+    opts: ConnectOptions,
+) Error!Connection {
+    var clientRandom: [32]u8 = undefined;
+    io.randomSecure(&clientRandom) catch return error.TlsHandshakeFailed;
+
+    var transcript: hs.Transcript = .{};
+    // Raw handshake bytes retained only when a client identity is configured
+    // so CertificateVerify (RFC 5246 §7.4.8) hashes the raw messages once.
+    const keepRaw = opts.clientCertPem != null and opts.clientKeyPem != null;
+    var rawTranscript: std.ArrayList(u8) = .empty;
+    defer rawTranscript.deinit(allocator);
+    const isIp = transportMod.isIpLiteral(host);
+    const sni: ?[]const u8 = if (host.len > 0 and !isIp) host else null;
+    const nowMs: i64 = clockMod.millisNow(io);
+    const offeredTicket: ?[]const u8 = if (opts.resumeSession) |s| blk: {
+        if (s.ticketLen > 0 and s.ticketUsable(nowMs)) break :blk s.ticket();
+        break :blk null;
+    } else null;
+    const offeredSid: []const u8 = if (opts.resumeSession) |s| blk: {
+        if (s.ticketLen == 0 or offeredTicket != null) break :blk s.id();
+        break :blk &.{};
+    } else &.{};
+
+    const chMsg = (hs.ClientHello{
+        .random = clientRandom,
+        .sessionId = offeredSid,
+        .cipherSuites = opts.cipherSuites,
+        .serverName = sni,
+        .alpn = opts.alpn,
+        .extendedMasterSecret = opts.extendedMasterSecret,
+        .renegotiationInfo = true,
+        .sessionTicket = offeredTicket,
+        .ticketSupport = true,
+    }).encode(allocator) catch return error.OutOfMemory;
+    defer allocator.free(chMsg);
+    transcript.update(chMsg);
+    if (keepRaw) rawTranscript.appendSlice(allocator, chMsg) catch return error.OutOfMemory;
+    try writeHandshakeRecord(socket, chMsg);
+
+    var hsBuf: std.ArrayList(u8) = .empty;
+    defer hsBuf.deinit(allocator);
+
+    const HsMsg = struct { msgType: hs.HandshakeType, raw: []u8 };
+    const nextHs = struct {
+        fn pop(a: Allocator, sock: *tcp.Socket, buf: *std.ArrayList(u8)) Error!HsMsg {
+            while (true) {
+                if (buf.items.len >= 4) {
+                    const mLen: usize = (@as(usize, buf.items[1]) << 16) |
+                        (@as(usize, buf.items[2]) << 8) | buf.items[3];
+                    const total = 4 + mLen;
+                    if (total > 1024 * 1024) return error.TlsHandshakeFailed;
+                    if (buf.items.len >= total) {
+                        const mt = hs.HandshakeType.fromWire(buf.items[0]) orelse return error.TlsHandshakeFailed;
+                        const owned = a.dupe(u8, buf.items[0..total]) catch return error.OutOfMemory;
+                        const rem = buf.items.len - total;
+                        if (rem > 0) std.mem.copyForwards(u8, buf.items[0..rem], buf.items[total..]);
+                        buf.items.len = rem;
+                        return .{ .msgType = mt, .raw = owned };
+                    }
+                }
+                const r = (try readRecord(a, sock)) orelse return error.TlsHandshakeFailed;
+                defer a.free(r.fragment);
+                if (r.ct == .alert) return error.TlsHandshakeFailed;
+                if (r.ct != .handshake) return error.TlsHandshakeFailed;
+                buf.appendSlice(a, r.fragment) catch return error.OutOfMemory;
+            }
+        }
+    }.pop;
+
+    // 1. ServerHello
+    const shMsg = try nextHs(allocator, socket, &hsBuf);
+    defer allocator.free(shMsg.raw);
+    if (shMsg.msgType != .server_hello) {
+        sendFatalAlert(socket, 10);
+        return error.TlsHandshakeFailed;
+    }
+    return continueFromServerHello(allocator, io, socket, host, opts, clientRandom, chMsg, shMsg.raw, hsBuf.items);
+}
+
+/// Completes a native TLS 1.2 client handshake starting immediately after a
+/// `ServerHello` has been received for an already-sent `ClientHello` (used by
+/// unified TLS 1.3 -> TLS 1.2 auto-negotiation on a single socket).
+/// Always checks `hs.hasDowngradeSentinel` when `opts.rejectDowngrade` is set.
+pub fn continueFromServerHello(
+    allocator: Allocator,
+    io: std.Io,
+    socket: *tcp.Socket,
+    host: []const u8,
+    opts: ConnectOptions,
+    clientRandom: [32]u8,
+    chMsg: []const u8,
+    shRaw: []const u8,
+    initialHsBuf: []const u8,
+) Error!Connection {
+    if (shRaw.len < 4 or shRaw[0] != @backingInt(hs.HandshakeType.server_hello)) {
+        sendFatalAlert(socket, 10);
+        return error.TlsHandshakeFailed;
+    }
+    var transcript: hs.Transcript = .{};
+    const keepRaw = opts.clientCertPem != null and opts.clientKeyPem != null;
+    var rawTranscript: std.ArrayList(u8) = .empty;
+    defer rawTranscript.deinit(allocator);
+    transcript.update(chMsg);
+    if (keepRaw) rawTranscript.appendSlice(allocator, chMsg) catch return error.OutOfMemory;
+
+    var hsBuf: std.ArrayList(u8) = .empty;
+    defer hsBuf.deinit(allocator);
+    if (initialHsBuf.len > 0) hsBuf.appendSlice(allocator, initialHsBuf) catch return error.OutOfMemory;
+
+    const HsMsg = struct { msgType: hs.HandshakeType, raw: []u8 };
+    const nextHs = struct {
+        fn pop(a: Allocator, sock: *tcp.Socket, buf: *std.ArrayList(u8)) Error!HsMsg {
+            while (true) {
+                if (buf.items.len >= 4) {
+                    const mLen: usize = (@as(usize, buf.items[1]) << 16) |
+                        (@as(usize, buf.items[2]) << 8) | buf.items[3];
+                    const total = 4 + mLen;
+                    if (total > 1024 * 1024) return error.TlsHandshakeFailed;
+                    if (buf.items.len >= total) {
+                        const mt = hs.HandshakeType.fromWire(buf.items[0]) orelse return error.TlsHandshakeFailed;
+                        const owned = a.dupe(u8, buf.items[0..total]) catch return error.OutOfMemory;
+                        const rem = buf.items.len - total;
+                        if (rem > 0) std.mem.copyForwards(u8, buf.items[0..rem], buf.items[total..]);
+                        buf.items.len = rem;
+                        return .{ .msgType = mt, .raw = owned };
+                    }
+                }
+                const r = (try readRecord(a, sock)) orelse return error.TlsHandshakeFailed;
+                defer a.free(r.fragment);
+                if (r.ct == .alert) return error.TlsHandshakeFailed;
+                if (r.ct != .handshake) return error.TlsHandshakeFailed;
+                buf.appendSlice(a, r.fragment) catch return error.OutOfMemory;
+            }
+        }
+    }.pop;
+
+    const sh = hs.decodeServerHello(allocator, shRaw[4..]) catch |e| switch (e) {
+        error.UnsupportedProtocol => return error.UnsupportedProtocol,
+        error.UnsupportedCipher => return error.UnsupportedCipher,
+        else => return error.TlsHandshakeFailed,
+    };
+    if (opts.rejectDowngrade and hs.hasDowngradeSentinel(sh.random)) {
+        sendFatalAlert(socket, 86); // inappropriate_fallback
+        return error.DowngradeDetected;
+    }
+    transcript.update(shRaw);
+    if (keepRaw) rawTranscript.appendSlice(allocator, shRaw) catch return error.OutOfMemory;
+
+    const usedEms = opts.extendedMasterSecret and sh.extendedMasterSecret;
+    const nowMs: i64 = clockMod.millisNow(io);
+    const ticketOffered: ?[]const u8 = if (opts.resumeSession) |s| blk: {
+        if (s.ticketLen > 0 and s.ticketUsable(nowMs)) break :blk s.ticket();
+        break :blk null;
+    } else null;
+
+    // Abbreviated resumption handshake (RFC 5246 §7.3 and RFC 5077 §3.4).
+    // Session ID resumption is recognized by the echoed ServerHello ID. Ticket
+    // resumption is recognized by the next server record: CCS (accepted, no
+    // renewal) or NewSessionTicket (accepted, renewed). A full handshake
+    // rejection starts with a different handshake message such as Certificate.
+    if (opts.resumeSession) |rsIn| {
+        var rs = rsIn.*;
+        var accepted = false;
+        var serverCcsRead = false;
+        if (ticketOffered != null) {
+            if (hsBuf.items.len == 0) {
+                const next = (try readRecord(allocator, socket)) orelse return error.TlsHandshakeFailed;
+                if (next.ct == .change_cipher_spec) {
+                    defer allocator.free(next.fragment);
+                    if (next.fragment.len != 1 or next.fragment[0] != 1) return error.TlsHandshakeFailed;
+                    accepted = true;
+                    serverCcsRead = true;
+                } else if (next.ct == .handshake) {
+                    hsBuf.appendSlice(allocator, next.fragment) catch {
+                        allocator.free(next.fragment);
+                        return error.OutOfMemory;
+                    };
+                    allocator.free(next.fragment);
+                } else {
+                    allocator.free(next.fragment);
+                    return error.TlsHandshakeFailed;
+                }
+            }
+            if (!accepted and !serverCcsRead and hsBuf.items.len > 0 and
+                hsBuf.items[0] == @backingInt(hs.HandshakeType.new_session_ticket))
+            {
+                const nstMsg = try nextHs(allocator, socket, &hsBuf);
+                defer allocator.free(nstMsg.raw);
+                if (nstMsg.msgType != .new_session_ticket) return error.TlsHandshakeFailed;
+                const nst = hs.decodeNewSessionTicket(nstMsg.raw[4..]) catch return error.TlsHandshakeFailed;
+                transcript.update(nstMsg.raw);
+                if (nst.ticket.len > 0 and nst.ticket.len <= rs.ticketBuf.len) {
+                    @memset(rs.ticketBuf[0..], 0);
+                    @memcpy(rs.ticketBuf[0..nst.ticket.len], nst.ticket);
+                    rs.ticketLen = @intCast(nst.ticket.len);
+                    rs.ticketLifetimeSecs = nst.lifetimeHint;
+                    rs.ticketIssuedMs = @intCast(@max(clockMod.millisNow(io), 0));
+                    rs.sessionIdLen = 0;
+                }
+                accepted = true;
+            }
+        } else if (sh.sessionIdLen > 0 and std.mem.eql(u8, sh.sessionId(), rs.id())) {
+            accepted = true;
+        }
+
+        if (accepted) {
+            if (sh.suite != rs.suite or rs.extendedMasterSecret != usedEms) {
+                sendFatalAlert(socket, 40);
+                return error.TlsHandshakeFailed;
+            }
+            var master = rs.masterSecret;
+            defer std.crypto.secureZero(u8, &master);
+            var keys = ks.deriveKeyBlock(sh.suite, master, clientRandom, sh.random);
+            errdefer keys.zero();
+
+            // Server sends ChangeCipherSpec + Finished first on abbreviated handshake.
+            if (!serverCcsRead) {
+                const sCcs = (try readRecord(allocator, socket)) orelse return error.TlsHandshakeFailed;
+                defer allocator.free(sCcs.fragment);
+                if (sCcs.ct != .change_cipher_spec or sCcs.fragment.len != 1 or sCcs.fragment[0] != 1) {
+                    return error.TlsHandshakeFailed;
+                }
+            }
+            const sFinRec = (try readRecord(allocator, socket)) orelse return error.TlsHandshakeFailed;
+            defer allocator.free(sFinRec.fragment);
+            if (sFinRec.ct != .handshake) return error.TlsHandshakeFailed;
+            var plainBuf: [rec.maxPlaintext]u8 = undefined;
+            const sFinPlain = rec.open(.handshake, sFinRec.fragment, 0, keys.serverKeySlice(), keys.serverIvSlice(), sh.suite, &plainBuf) catch |e| return mapRecErr(e);
+            if (sFinPlain.len != 16 or sFinPlain[0] != @backingInt(hs.HandshakeType.finished) or sFinPlain[3] != 12) {
+                return error.TlsHandshakeFailed;
+            }
+            const expectSrv = if (sh.suite.usesSha384())
+                ks.computeVerifyData(sh.suite, master, false, &transcript.finish384())
+            else
+                ks.computeVerifyData(sh.suite, master, false, &transcript.finish256());
+            if (!std.crypto.timing_safe.eql([12]u8, sFinPlain[4..16].*, expectSrv)) {
+                sendFatalAlert(socket, 51);
+                return error.TlsHandshakeFailed;
+            }
+            transcript.update(sFinPlain);
+
+            var ccsBuf: [6]u8 = undefined;
+            const ccsWire = rec.encodePlain(.change_cipher_spec, &.{1}, &ccsBuf) catch return error.TlsRecordError;
+            socket.writeAll(ccsWire) catch return error.IoError;
+
+            const cliVerify = if (sh.suite.usesSha384())
+                ks.computeVerifyData(sh.suite, master, true, &transcript.finish384())
+            else
+                ks.computeVerifyData(sh.suite, master, true, &transcript.finish256());
+            const cFinMsg = hs.encodeFinished(allocator, cliVerify) catch return error.OutOfMemory;
+            defer allocator.free(cFinMsg);
+            var wireBuf: [rec.maxWireLen]u8 = undefined;
+            const cFinWire = rec.seal(.handshake, cFinMsg, 0, keys.clientKeySlice(), keys.clientIvSlice(), sh.suite, &wireBuf) catch |e| return mapRecErr(e);
+            socket.writeAll(cFinWire) catch return error.IoError;
+
+            return .{
+                .allocator = allocator,
+                .io = io,
+                .socket = socket,
+                .keys = keys,
+                .negotiatedAlpn = sh.alpn,
+                .sessionState = rs,
+                .resumed = true,
+                .extendedMasterSecret = usedEms,
+                .renegotiationInfo = sh.renegotiationInfo,
+                .txSeq = 1,
+                .rxSeq = 1,
+                .allowTruncation = opts.allowTruncation,
+            };
+        }
+    }
+
+    // 2. Certificate
+    const certMsg = try nextHs(allocator, socket, &hsBuf);
+    defer allocator.free(certMsg.raw);
+    if (certMsg.msgType != .certificate) return error.TlsHandshakeFailed;
+    const ders = hs.decodeCertificate(allocator, certMsg.raw[4..]) catch return error.TlsHandshakeFailed;
+    defer {
+        for (ders) |d| allocator.free(d);
+        allocator.free(ders);
+    }
+    if (ders.len == 0) return error.MissingCertificate;
+    transcript.update(certMsg.raw);
+    if (keepRaw) rawTranscript.appendSlice(allocator, certMsg.raw) catch return error.OutOfMemory;
+
+    verifyMod.verifyServerChain(allocator, io, opts.verify, opts.caPem, host, ders) catch |e| switch (e) {
+        error.CertificateExpired => return error.CertificateExpired,
+        error.CertificateHostMismatch => return error.CertificateHostMismatch,
+        error.CertificateUntrusted => return error.CertificateUntrusted,
+        else => return error.TlsHandshakeFailed,
+    };
+
+    // 3. ServerKeyExchange
+    const skeMsg = try nextHs(allocator, socket, &hsBuf);
+    defer allocator.free(skeMsg.raw);
+    if (skeMsg.msgType != .server_key_exchange) return error.TlsHandshakeFailed;
+    const ske = hs.decodeServerKeyExchange(skeMsg.raw[4..]) catch return error.TlsHandshakeFailed;
+    if (ske.sigAlg == cipher.sigAlgEcdsaP256Sha256) {
+        var leaf = certMod.X509Certificate.parseDer(ders[0]) catch return error.TlsHandshakeFailed;
+        const leafPub = EcdsaP256.PublicKey.fromSec1(leaf.parsed.pubKey()) catch return error.CertificateSignatureInvalid;
+        const sig = EcdsaP256.Signature.fromDer(ske.signature) catch return error.CertificateSignatureInvalid;
+        var verifier = sig.verifier(leafPub) catch return error.CertificateSignatureInvalid;
+        verifier.update(&clientRandom);
+        verifier.update(&sh.random);
+        verifier.update(ske.params);
+        verifier.verify() catch return error.CertificateSignatureInvalid;
+    } else if (ske.sigAlg == cipher.sigAlgRsaPssRsaeSha256 or ske.sigAlg == cipher.sigAlgRsaPkcs1Sha256) {
+        var signed: [32 + 32 + 4 + 65]u8 = undefined;
+        @memcpy(signed[0..32], &clientRandom);
+        @memcpy(signed[32..64], &sh.random);
+        @memcpy(signed[64..][0..ske.params.len], ske.params);
+        const content = signed[0 .. 64 + ske.params.len];
+        if (ske.sigAlg == cipher.sigAlgRsaPssRsaeSha256) {
+            rsaMod.verifyPss(ders[0], content, ske.signature, .sha256) catch return error.CertificateSignatureInvalid;
+        } else {
+            rsaMod.verifyPkcs1(ders[0], content, ske.signature, .sha256) catch return error.CertificateSignatureInvalid;
+        }
+    } else return error.TlsHandshakeFailed;
+    transcript.update(skeMsg.raw);
+    if (keepRaw) rawTranscript.appendSlice(allocator, skeMsg.raw) catch return error.OutOfMemory;
+
+    // 4. Optional CertificateRequest (mTLS) + ServerHelloDone
+    var gotCertReq = false;
+    var nextMsg = try nextHs(allocator, socket, &hsBuf);
+    var nextOwned = true;
+    defer if (nextOwned) allocator.free(nextMsg.raw);
+    if (nextMsg.msgType == .certificate_request) {
+        gotCertReq = true;
+        transcript.update(nextMsg.raw);
+        if (keepRaw) rawTranscript.appendSlice(allocator, nextMsg.raw) catch return error.OutOfMemory;
+        allocator.free(nextMsg.raw);
+        nextOwned = false;
+        nextMsg = try nextHs(allocator, socket, &hsBuf);
+        nextOwned = true;
+    }
+    if (nextMsg.msgType != .server_hello_done or nextMsg.raw.len != 4) return error.TlsHandshakeFailed;
+    transcript.update(nextMsg.raw);
+    if (keepRaw) rawTranscript.appendSlice(allocator, nextMsg.raw) catch return error.OutOfMemory;
+
+    // 5. Client Certificate (if requested by server)
+    var sentClientCert = false;
+    if (gotCertReq) {
+        if (opts.clientCertPem != null and opts.clientKeyPem != null) {
+            var cliChain = certMod.parseCertificateChainPem(allocator, opts.clientCertPem.?) catch return error.MissingCertificate;
+            defer cliChain.deinit();
+            const cliCertMsg = hs.encodeCertificate(allocator, cliChain.certs) catch return error.OutOfMemory;
+            defer allocator.free(cliCertMsg);
+            transcript.update(cliCertMsg);
+            if (keepRaw) rawTranscript.appendSlice(allocator, cliCertMsg) catch return error.OutOfMemory;
+            try writeHandshakeRecord(socket, cliCertMsg);
+            sentClientCert = true;
+        } else {
+            const emptyCert = hs.encodeCertificate(allocator, &.{}) catch return error.OutOfMemory;
+            defer allocator.free(emptyCert);
+            transcript.update(emptyCert);
+            try writeHandshakeRecord(socket, emptyCert);
+        }
+    }
+
+    // 6. ECDHE key exchange -> pre-master secret + ClientKeyExchange
+    var pms: [32]u8 = undefined;
+    defer std.crypto.secureZero(u8, &pms);
+    var clientPubBuf: [65]u8 = undefined;
+    var clientPubLen: usize = 0;
+
+    switch (ske.curve) {
+        .x25519 => {
+            if (ske.pubKey.len != 32) return error.TlsHandshakeFailed;
+            var seed: [32]u8 = undefined;
+            io.randomSecure(&seed) catch return error.TlsHandshakeFailed;
+            const kp = X25519.KeyPair.generateDeterministic(seed);
+            std.crypto.secureZero(u8, &seed);
+            pms = X25519.scalarmult(kp.secret_key, ske.pubKey[0..32].*) catch return error.TlsHandshakeFailed;
+            @memcpy(clientPubBuf[0..32], &kp.public_key);
+            clientPubLen = 32;
+        },
+        .secp256r1 => {
+            if (ske.pubKey.len != 65 or ske.pubKey[0] != 0x04) return error.TlsHandshakeFailed;
+            const peerPt = P256.fromSec1(ske.pubKey) catch return error.TlsHandshakeFailed;
+            var scalar: [32]u8 = undefined;
+            io.randomSecure(&scalar) catch return error.TlsHandshakeFailed;
+            defer std.crypto.secureZero(u8, &scalar);
+            const ourPt = P256.basePoint.mul(scalar, .big) catch return error.TlsHandshakeFailed;
+            const sharedPt = peerPt.mul(scalar, .big) catch return error.TlsHandshakeFailed;
+            pms = sharedPt.affineCoordinates().x.toBytes(.big);
+            const sec1 = ourPt.toUncompressedSec1();
+            @memcpy(clientPubBuf[0..65], &sec1);
+            clientPubLen = 65;
+        },
+    }
+
+    const ckeMsg = hs.encodeClientKeyExchange(allocator, clientPubBuf[0..clientPubLen]) catch return error.OutOfMemory;
+    defer allocator.free(ckeMsg);
+    transcript.update(ckeMsg);
+    if (keepRaw) rawTranscript.appendSlice(allocator, ckeMsg) catch return error.OutOfMemory;
+    try writeHandshakeRecord(socket, ckeMsg);
+
+    // Master secret: Extended Master Secret (RFC 7627) when negotiated, else RFC 5246.
+    var master = if (usedEms)
+        (if (sh.suite.usesSha384())
+            ks.deriveExtendedMasterSecret(sh.suite, &pms, &transcript.finish384())
+        else
+            ks.deriveExtendedMasterSecret(sh.suite, &pms, &transcript.finish256()))
+    else
+        ks.deriveMasterSecret(sh.suite, &pms, clientRandom, sh.random);
+    defer std.crypto.secureZero(u8, &master);
+
+    // 7. Client CertificateVerify (mTLS, RFC 5246 §7.4.8)
+    // Note: in TLS 1.2, CertificateVerify signs the raw transcript hash up through CKE.
+    if (sentClientCert) {
+        var cvMsg: []u8 = undefined;
+        var rsaClientKey = rsaMod.parsePrivateKey(allocator, opts.clientKeyPem.?) catch null;
+        if (rsaClientKey) |*rk| {
+            defer rk.deinit();
+            var rsaSigBuf: [rsaMod.max_modulus_len]u8 = undefined;
+            const n = rsaMod.signPss(rk, .sha256, rawTranscript.items, io, &rsaSigBuf) catch return error.TlsHandshakeFailed;
+            cvMsg = hs.encodeCertificateVerify(allocator, cipher.sigAlgRsaPssRsaeSha256, rsaSigBuf[0..n]) catch return error.OutOfMemory;
+        } else {
+            var ecScalar = keyMod.parseEcPrivateScalar(allocator, opts.clientKeyPem.?) catch return error.PrivateKeyInvalid;
+            defer std.crypto.secureZero(u8, &ecScalar);
+            const ecPubPt = P256.basePoint.mul(ecScalar, .big) catch return error.PrivateKeyInvalid;
+            const ecKp = EcdsaP256.KeyPair{
+                .secret_key = EcdsaP256.SecretKey.fromBytes(ecScalar) catch return error.PrivateKeyInvalid,
+                .public_key = .{ .p = ecPubPt },
+            };
+            var noise: [EcdsaP256.noise_length]u8 = undefined;
+            io.randomSecure(&noise) catch return error.TlsHandshakeFailed;
+            var signer = ecKp.signer(noise) catch return error.TlsHandshakeFailed;
+            // RFC 5246 §7.4.8: CertificateVerify signs the raw handshake messages
+            // (EcdsaP256Sha256 hashes internally — do not pre-hash!).
+            signer.update(rawTranscript.items);
+            const cvSig = signer.finalize() catch return error.TlsHandshakeFailed;
+            var sigDerBuf: [EcdsaP256.Signature.der_encoded_length_max]u8 = undefined;
+            cvMsg = hs.encodeCertificateVerify(allocator, cipher.sigAlgEcdsaP256Sha256, cvSig.toDer(&sigDerBuf)) catch return error.OutOfMemory;
+        }
+        defer allocator.free(cvMsg);
+        transcript.update(cvMsg);
+        try writeHandshakeRecord(socket, cvMsg);
+    }
+
+    var keys = ks.deriveKeyBlock(sh.suite, master, clientRandom, sh.random);
+    errdefer keys.zero();
+
+    // 8. Send ChangeCipherSpec + encrypted Client Finished
+    var ccsBuf: [6]u8 = undefined;
+    const ccsWire = rec.encodePlain(.change_cipher_spec, &.{1}, &ccsBuf) catch return error.TlsRecordError;
+    socket.writeAll(ccsWire) catch return error.IoError;
+
+    const clientVerify = if (sh.suite.usesSha384())
+        ks.computeVerifyData(sh.suite, master, true, &transcript.finish384())
+    else
+        ks.computeVerifyData(sh.suite, master, true, &transcript.finish256());
+    const cFinMsg = hs.encodeFinished(allocator, clientVerify) catch return error.OutOfMemory;
+    defer allocator.free(cFinMsg);
+    transcript.update(cFinMsg);
+
+    var wireBuf: [rec.maxWireLen]u8 = undefined;
+    const cFinWire = rec.seal(.handshake, cFinMsg, 0, keys.clientKeySlice(), keys.clientIvSlice(), sh.suite, &wireBuf) catch |e| return mapRecErr(e);
+    socket.writeAll(cFinWire) catch return error.IoError;
+
+    // RFC 5077 §3.3: when ServerHello carries the session_ticket extension,
+    // the server sends NewSessionTicket before its ChangeCipherSpec. Capture
+    // it and include it in the transcript before verifying Server Finished.
+    var issuedTicket: ?ClientSession = null;
+    defer if (issuedTicket) |*s| s.zero();
+    if (sh.sessionTicket) {
+        const nstMsg = try nextHs(allocator, socket, &hsBuf);
+        defer allocator.free(nstMsg.raw);
+        if (nstMsg.msgType != .new_session_ticket) return error.TlsHandshakeFailed;
+        const nst = hs.decodeNewSessionTicket(nstMsg.raw[4..]) catch return error.TlsHandshakeFailed;
+        transcript.update(nstMsg.raw);
+        if (nst.ticket.len > 0 and nst.ticket.len <= ticketMod.maxTicketLen) {
+            var s: ClientSession = .{
+                .sessionId = @splat(0),
+                .sessionIdLen = 0,
+                .masterSecret = master,
+                .suite = sh.suite,
+                .extendedMasterSecret = usedEms,
+            };
+            @memcpy(s.ticketBuf[0..nst.ticket.len], nst.ticket);
+            s.ticketLen = @intCast(nst.ticket.len);
+            s.ticketLifetimeSecs = nst.lifetimeHint;
+            s.ticketIssuedMs = @intCast(@max(clockMod.millisNow(io), 0));
+            issuedTicket = s;
+        }
+    }
+
+    // 9. Receive Server ChangeCipherSpec + encrypted Server Finished
+    const sCcs = (try readRecord(allocator, socket)) orelse return error.TlsHandshakeFailed;
+    defer allocator.free(sCcs.fragment);
+    if (sCcs.ct != .change_cipher_spec or sCcs.fragment.len != 1 or sCcs.fragment[0] != 1) {
+        return error.TlsHandshakeFailed;
+    }
+
+    const sFinRec = (try readRecord(allocator, socket)) orelse return error.TlsHandshakeFailed;
+    defer allocator.free(sFinRec.fragment);
+    if (sFinRec.ct != .handshake) return error.TlsHandshakeFailed;
+    var plainBuf: [rec.maxPlaintext]u8 = undefined;
+    const sFinPlain = rec.open(.handshake, sFinRec.fragment, 0, keys.serverKeySlice(), keys.serverIvSlice(), sh.suite, &plainBuf) catch |e| return mapRecErr(e);
+    if (sFinPlain.len != 16 or sFinPlain[0] != @backingInt(hs.HandshakeType.finished) or sFinPlain[3] != 12) {
+        return error.TlsHandshakeFailed;
+    }
+    const expectedServerVerify = if (sh.suite.usesSha384())
+        ks.computeVerifyData(sh.suite, master, false, &transcript.finish384())
+    else
+        ks.computeVerifyData(sh.suite, master, false, &transcript.finish256());
+    if (!std.crypto.timing_safe.eql([12]u8, sFinPlain[4..16].*, expectedServerVerify)) {
+        sendFatalAlert(socket, 51);
+        return error.TlsHandshakeFailed;
+    }
+
+    const savedSession: ?ClientSession = if (issuedTicket) |s| s else if (!sh.sessionTicket and sh.sessionIdLen > 0) .{
+        .sessionId = sh.sessionIdBuf,
+        .sessionIdLen = sh.sessionIdLen,
+        .masterSecret = master,
+        .suite = sh.suite,
+        .extendedMasterSecret = usedEms,
+    } else null;
+
+    return .{
+        .allocator = allocator,
+        .io = io,
+        .socket = socket,
+        .keys = keys,
+        .negotiatedAlpn = sh.alpn,
+        .sessionState = savedSession,
+        .resumed = false,
+        .extendedMasterSecret = usedEms,
+        .renegotiationInfo = sh.renegotiationInfo,
+        .txSeq = 1,
+        .rxSeq = 1,
+        .allowTruncation = opts.allowTruncation,
+    };
+}

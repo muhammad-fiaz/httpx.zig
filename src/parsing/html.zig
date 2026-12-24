@@ -47,6 +47,7 @@ const HtmlToken = struct {
 
 const ScanResult = struct {
     tokens: []HtmlToken,
+    /// Whether error is present.
     hasError: bool,
 };
 
@@ -291,17 +292,25 @@ pub fn changedRanges(allocator: Allocator, oldSrc: []const u8, newSrc: []const u
     const newDiff = newToks.len - prefix - suffix;
     return @max(oldDiff, newDiff);
 }
-/// Limits for the HTML parser.
+/// Validation schema for `Limits`.
 pub const LimitsSchema = z.objectOf(.{
+    // Maximum source size in bytes. Defaults to 64 MiB.
     .maxInputSize = z.withDefault(z.positiveInt(usize, .{}), 64 * 1024 * 1024),
+    // Maximum number of nodes. Defaults to `dom.MAX_NODES`.
     .maxNodes = z.withDefault(z.integer(u32, .{ .min = 1, .max = dom.MAX_NODES }), dom.MAX_NODES),
+    // Maximum element nesting depth. Defaults to `dom.MAX_DEPTH`.
     .maxDepth = z.withDefault(z.integer(u32, .{ .min = 1, .max = dom.MAX_DEPTH }), dom.MAX_DEPTH),
+    // Maximum attributes per element. Defaults to `256`.
     .maxAttrs = z.withDefault(z.positiveInt(u32, .{}), 256),
+    // Maximum size of one attribute value in bytes. Defaults to `8192`.
     .maxAttrValue = z.withDefault(z.positiveInt(usize, .{}), 8192),
+    // Maximum size of one raw-text block in bytes. Defaults to 4 MiB.
     .maxTextBlock = z.withDefault(z.positiveInt(usize, .{}), 4 * 1024 * 1024),
 }, .{});
+/// Limits for the HTML parser.
 pub const Limits = LimitsSchema.Value;
 
+/// HTML parsing errors.
 pub const ParseError = error{
     OutOfMemory,
     TooManyNodes,
@@ -324,6 +333,7 @@ const RAW_TEXT_ELEMENTS = std.StaticStringMap(void).initComptime(.{
     .{ "script", {} }, .{ "style", {} }, .{ "textarea", {} }, .{ "title", {} },
 });
 
+/// Parses HTML into a document tree using `arena`.
 pub fn parse(arena: Allocator, htmlSrc: []const u8, limits: Limits) ParseError!Tree {
     var scratch: [4096]u8 = undefined;
     const issue = z.checkFirst(LimitsSchema, limits, &scratch, .{}) catch

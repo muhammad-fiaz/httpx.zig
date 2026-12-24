@@ -1,0 +1,65 @@
+---
+title: robots.txt
+description: Parse robots.txt rules, evaluate Allow/Disallow longest-match precedence, and read crawl delays and sitemap directives.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "robots.txt"
+  - "parseRobots"
+  - "RobotsFile"
+  - "isAllowed"
+---
+
+`httpx.parsing.init(allocator, config).parseRobots(source)` parses `robots.txt` directives into a `RobotsFile` that evaluates `User-agent`, `Allow`, `Disallow`, `Crawl-delay`, and `Sitemap` rules.
+
+## Parse and evaluate rules
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const robotsTxt =
+        \\User-agent: *
+        \\Disallow: /admin/
+        \\Allow: /admin/public/
+        \\Crawl-delay: 2
+        \\Sitemap: https://example.com/sitemap.xml
+    ;
+
+    var robots = try httpx.parsing.init(allocator, .{}).parseRobots(robotsTxt);
+    defer robots.deinit();
+
+    std.debug.print("dashboard={}\n", .{robots.isAllowed("MyBot", "/admin/dashboard")});
+    std.debug.print("public={}\n", .{robots.isAllowed("MyBot", "/admin/public/status")});
+    std.debug.print("sitemaps={d}\n", .{robots.sitemaps.len});
+}
+```
+
+```text
+dashboard=false
+public=true
+sitemaps=1
+```
+
+## Matching semantics and helpers
+
+- `isAllowed(userAgent, path)` applies longest-match precedence and wildcard support (`*` and `$`).
+- An empty `Disallow:` rule allows all paths; unmatched paths are allowed by default.
+- Use `client.robots.fetch(url, opts)` to fetch and parse `/robots.txt` over HTTP.
+- On the server side, `ctx.robots(content)` serves `text/plain; charset=utf-8`.
+
+## Next steps
+
+- [XML Sitemaps](/httpx.zig/docs/parsing/sitemaps/)
+- [Feeds (RSS, Atom, JSON)](/httpx.zig/docs/parsing/feeds/)
+- [Client connectivity and parsing](/httpx.zig/docs/client/connectivity-and-parsing/)
+
+## Source
+
+- [robots.txt parser (`src/parsing/robots.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/parsing/robots.zig)

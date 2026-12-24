@@ -1,0 +1,123 @@
+---
+title: HTTP/3 and QUIC
+description: HTTP/3 over QUIC with QPACK, TLS 1.3, congestion control, 0-RTT early data, and UDP transport.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "HTTP/3 and QUIC"
+  - "protocols"
+---
+
+HTTP/3 runs over QUIC (UDP) with TLS 1.3 built into the handshake. It is exported under `httpx.http3` and `httpx.quic` and enabled through the client and server configuration.
+
+## Enable HTTP/3
+
+Client:
+
+```zig
+var client = httpx.Client.init(allocator, io, .{
+    .httpVersion = .http3,
+    .http3 = true,
+});
+defer client.deinit();
+```
+
+Server:
+
+```zig
+var server = try httpx.Server.init(allocator, io, .{
+    .host = "0.0.0.0",
+    .port = 8443,
+    .protocols = .{
+        .http3 = true,
+    },
+    .tls = .{
+        .certPem = certPem,
+        .keyPem = keyPem,
+    },
+    .http3Options = .{
+        // QUIC transport parameters
+    },
+});
+defer server.deinit();
+```
+
+`server.isHttp3Ready()` reports whether the HTTP/3 endpoint is active. Check the examples (`http3Client.zig`, `http3Quic.zig`, `http3ZeroRtt.zig`) for complete certificate setup.
+
+## HTTP/3 features
+
+- HTTP/3 framing over QUIC streams: HEADERS, DATA, SETTINGS, GOAWAY, MAX_PUSH_ID, CANCEL_PUSH, and frame types.
+- QPACK header compression with encoder and decoder streams, dynamic table capacity, blocked stream handling, and required insert counts.
+- Control stream and unidirectional stream handling, GREASE frame and setting tolerance.
+- Request/response mapping to QUIC streams with streaming request and response bodies.
+- Server mounting on the existing router, so routes, middleware, REST, docs, and GraphQL work identically to HTTP/1.1 and HTTP/2.
+- A `HEAD` response reports the corresponding selected `GET` representation's content coding and length while omitting DATA frames ([server response handling](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/server/http/core.zig)).
+- A handler-supplied `Content-Encoding` marks its body as pre-encoded and bypasses automatic response compression.
+
+## QUIC features
+
+- RFC 9000 connection IDs, version negotiation, and packet number spaces.
+- TLS 1.3 handshake integrated with QUIC transport parameters; ALPN `h3`.
+- Congestion control (NewReno and Cubic) and loss recovery with PTO, ACK tracking, and path validation.
+- Stream flow control and connection flow control.
+- 0-RTT early data support with conservative client policy: `.earlyData = .{ .enabled = true }`, while `.allowUnsafeMethods` defaults to false.
+- QUIC configuration is nested under the client's `.protocols.http3.quic` and the server's `.http3Options`.
+
+## 0-RTT example
+
+```zig
+// Cold handshake caches the NewSessionTicket
+var res1 = try client.get("https://127.0.0.1:8443/initial", .{
+    .httpVersion = .http3,
+    .tls = .{ .verify = .caBundle, .caPem = demoCertPem },
+});
+defer res1.deinit();
+
+client.close();
+
+// Resume on a new connection with early data
+var res2 = try client.get("https://127.0.0.1:8443/early-data", .{
+    .httpVersion = .http3,
+    .tls = .{ .verify = .caBundle, .caPem = demoCertPem },
+    .earlyData = .{ .enabled = true },
+});
+defer res2.deinit();
+```
+
+Only enable early data for replay-safe requests. Servers may reject 0-RTT data; the client handles rejection and retries safely where allowed.
+
+```mermaid
+sequenceDiagram
+    participant Client as httpx.Client
+    participant QUIC as httpx.quic
+    participant Server as httpx.Server (h3)
+    Client->>QUIC: Initial + TLS 1.3 ClientHello
+    QUIC->>Server: UDP Initial Packet (ALPN h3)
+    Server-->>QUIC: Handshake + NewSessionTicket
+    QUIC-->>Client: Session ticket cached
+    Client->>QUIC: GET /initial (1-RTT)
+    QUIC->>Server: HTTP/3 HEADERS + DATA
+    Server-->>QUIC: 200 OK
+    Client->>QUIC: close() -> new connection with earlyData
+    Client->>QUIC: GET /early-data (0-RTT)
+    QUIC->>Server: Initial + 0-RTT Stream Frame
+    Server-->>QUIC: Accept or reject 0-RTT
+```
+
+## Multiplexing
+
+`client.batch(requests, .{ .httpVersion = .http3 })` multiplexes same-origin batch requests over one pooled HTTP/3 connection when retries are disabled. HTTP/3 stream scheduling and flow control are handled by the transport.
+
+## Limits and validation
+
+QUIC handshake timeouts, idle timeouts, max UDP payload, stream limits, and flow-control windows are configurable through the QUIC config schemas. Invalid transport parameters, packet numbers, or frame sequences are rejected with QUIC transport errors.
+
+## Next steps
+
+- [HTTP/2](/httpx.zig/docs/protocols/http2/)
+- [TLS](/httpx.zig/docs/protocols/tls/)
+- [HTTPS / HTTP/3 examples](/httpx.zig/docs/examples/protocols/)
+
+## Source
+
+- [Protocol engines (`src/protocols/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/protocols/)
