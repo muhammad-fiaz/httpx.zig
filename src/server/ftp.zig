@@ -31,6 +31,7 @@ const CallbacksSchema = z.objectOf(.{
     .store = z.withDefault(typedSchema(?*const fn (?*anyopaque, []const u8, []const u8) bool), null),
     .directory = z.withDefault(typedSchema(?*const fn (?*anyopaque, []const u8, bool) bool), null),
     .remove = z.withDefault(typedSchema(?*const fn (?*anyopaque, []const u8) bool), null),
+    .rename = z.withDefault(typedSchema(?*const fn (?*anyopaque, []const u8, []const u8) bool), null),
     .size = z.withDefault(typedSchema(?*const fn (?*anyopaque, []const u8) ?u64), null),
 }, .{});
 /// FTP server session callbacks.
@@ -170,6 +171,9 @@ const Session = struct {
     tlsServer: ?*tlsServerMod.Server = null,
     /// `PROT P` negotiated: data connections are TLS-wrapped.
     protPrivate: bool = false,
+    /// Pending source path from `RNFR` awaiting `RNTO`.
+    renameFromBuf: [512]u8 = undefined,
+    renameFromLen: usize = 0,
 
     fn init(allocator: Allocator, io: std.Io, control: *tcp.Socket, cfg: Config, tlsServer: ?*tlsServerMod.Server) Session {
         return .{ .allocator = allocator, .io = io, .control = control, .cfg = cfg, .tlsServer = tlsServer };
@@ -314,6 +318,37 @@ const Session = struct {
                 return true;
             };
             try self.reply(if (f(self.cfg.callbacks.context, arg)) "250 File deleted" else "550 Delete failed");
+            return true;
+        }
+        if (std.mem.eql(u8, name, "RNFR")) {
+            if (self.cfg.callbacks.rename == null) {
+                try self.reply("502 Rename unavailable");
+                return true;
+            }
+            if (arg.len == 0 or arg.len > self.renameFromBuf.len) {
+                self.renameFromLen = 0;
+                try self.reply("501 Invalid RNFR path");
+                return true;
+            }
+            @memcpy(self.renameFromBuf[0..arg.len], arg);
+            self.renameFromLen = arg.len;
+            try self.reply("350 Ready for RNTO");
+            return true;
+        }
+        if (std.mem.eql(u8, name, "RNTO")) {
+            const f = self.cfg.callbacks.rename orelse {
+                self.renameFromLen = 0;
+                try self.reply("502 Rename unavailable");
+                return true;
+            };
+            if (self.renameFromLen == 0) {
+                try self.reply("503 Bad sequence of commands (RNFR required)");
+                return true;
+            }
+            const fromPath = self.renameFromBuf[0..self.renameFromLen];
+            const ok = f(self.cfg.callbacks.context, fromPath, arg);
+            self.renameFromLen = 0;
+            try self.reply(if (ok) "250 Rename successful" else "550 Rename failed");
             return true;
         }
         if (std.mem.eql(u8, name, "SIZE")) {

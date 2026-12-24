@@ -451,7 +451,7 @@ export const APP_FEATURES: readonly FeatureEntry[] = [
     category: 'http-client',
     scope: 'client',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/client/downloads.zig'), 'Available on FTP uploads & CallbackReader'),
+      'httpx.zig': sup('native', httpxSrc('src/common/http/body.zig'), 'ProgressSource wrapping any BodySource plus FTP upload progress callbacks'),
       'std.http': no(),
     },
   },
@@ -661,9 +661,9 @@ export const APP_FEATURES: readonly FeatureEntry[] = [
     id: 'ftp-rename',
     name: 'File renaming (RNFR/RNTO)',
     category: 'ftp-transfer',
-    scope: 'client',
+    scope: 'both',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/client/ftp.zig'), 'Client rename() sends RNFR/RNTO'),
+      'httpx.zig': sup('native', httpxSrc('src/server/ftp.zig'), 'Client rename() and server RNFR/RNTO callback handling'),
       'std.http': no(),
     },
   },
@@ -693,7 +693,7 @@ export const APP_FEATURES: readonly FeatureEntry[] = [
     category: 'ftp-transfer',
     scope: 'both',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/sockets/tcp.zig'), 'Via socket read/write timeouts'),
+      'httpx.zig': sup('native', httpxSrc('src/client/ftp.zig'), 'Configurable timeoutMs applied across control and passive/active data sockets on client and server'),
       'std.http': no(),
     },
   },
@@ -735,7 +735,7 @@ export const APP_FEATURES: readonly FeatureEntry[] = [
     category: 'realtime',
     scope: 'client',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/web/http/sse/parser.zig'), 'Tracks lastId & retryMs; caller redials'),
+      'httpx.zig': sup('native', httpxSrc('src/web/http/sse/client.zig'), 'ReconnectingEventSource sending Last-Event-ID and honoring retry: backoff'),
       'std.http': no(),
     },
   },
@@ -775,7 +775,7 @@ export const APP_FEATURES: readonly FeatureEntry[] = [
     category: 'realtime',
     scope: 'both',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/server/http/core.zig'), 'Supported via normal HTTP timeouts'),
+      'httpx.zig': sup('native', httpxSrc('src/web/http/sse/client.zig'), 'LongPoller with per-poll timeouts, interval pacing, maxPolls, and cancellation'),
       'std.http': par('stdlib', stdSrc('std/http/Server.zig'), 'Manual handler loop'),
     },
   },

@@ -221,6 +221,48 @@ pub const Session = struct {
         try self.writeFrame(opcode, payload, true, rsv1);
     }
 
+    /// Sends a single RFC 6455 message fragment (`fin = false` for intermediate
+    /// chunks; pass `.continuation` for chunks after the first fragment).
+    pub fn sendFragment(self: *Session, opcode: Opcode, payload: []const u8, fin: bool) Error!void {
+        if (self.closed or self.closeSent) return error.NotOpen;
+        if (payload.len > self.config.maxFrame) return error.FrameTooLarge;
+        try self.writeFrame(opcode, payload, fin, false);
+    }
+
+    /// Streams an arbitrary byte reader across RFC 6455 fragmented frames
+    /// without buffering the entire message in memory.
+    pub fn sendStream(self: *Session, kind: MessageKind, reader: anytype, chunkSize: usize) Error!void {
+        if (self.closed or self.closeSent) return error.NotOpen;
+        const cap = @min(@max(chunkSize, 1), self.config.maxFrame);
+        const buf = self.allocator.alloc(u8, cap) catch return error.OutOfMemory;
+        defer self.allocator.free(buf);
+
+        const firstOpcode: Opcode = if (kind == .text) .text else .binary;
+        var sentFirst = false;
+        while (true) {
+            const n = reader.read(buf) catch return error.IoError;
+            if (n == 0) {
+                if (!sentFirst) {
+                    try self.writeFrame(firstOpcode, "", true, false);
+                } else {
+                    try self.writeFrame(.continuation, "", true, false);
+                }
+                return;
+            }
+            const op: Opcode = if (!sentFirst) firstOpcode else .continuation;
+            sentFirst = true;
+            try self.writeFrame(op, buf[0..n], false, false);
+        }
+    }
+
+    /// Updates read and write operation timeouts on the session and underlying transport.
+    pub fn setTimeouts(self: *Session, readMs: u32, writeMs: u32) void {
+        self.config.readMs = readMs;
+        self.config.writeMs = writeMs;
+        self.transport.setReadTimeoutMs(readMs);
+        self.transport.setWriteTimeoutMs(writeMs);
+    }
+
     /// Sends a ping with an optional payload (at most 125 bytes).
     pub fn ping(self: *Session, payload: []const u8) Error!void {
         if (payload.len > 125) return error.ProtocolError;

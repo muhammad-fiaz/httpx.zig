@@ -204,6 +204,51 @@ test "bodySource sliceReader incremental reading" {
     try std.testing.expectEqualStrings("Hello, w", buf[0..n5]);
 }
 
+/// Callback invoked as chunks are pulled from a `ProgressSource`.
+pub const UploadProgressFn = *const fn (ctx: ?*anyopaque, bytesSent: u64, totalBytes: ?u64) void;
+
+/// Wraps any `BodySource` to emit incremental upload progress updates without
+/// extra buffering or allocations.
+pub const ProgressSource = struct {
+    inner: BodySource,
+    progressCtx: ?*anyopaque = null,
+    onProgress: UploadProgressFn,
+    bytesSent: u64 = 0,
+
+    fn readAdapter(ptr: *anyopaque, buf: []u8) anyerror!usize {
+        const self: *ProgressSource = @ptrCast(@alignCast(ptr));
+        const n = try self.inner.read(buf);
+        if (n > 0) {
+            self.bytesSent += n;
+            self.onProgress(self.progressCtx, self.bytesSent, self.inner.contentLength);
+        }
+        return n;
+    }
+
+    fn resetAdapter(ptr: *anyopaque) anyerror!void {
+        const self: *ProgressSource = @ptrCast(@alignCast(ptr));
+        try self.inner.reset();
+        self.bytesSent = 0;
+    }
+
+    fn closeAdapter(ptr: *anyopaque) void {
+        const self: *ProgressSource = @ptrCast(@alignCast(ptr));
+        self.inner.close();
+    }
+
+    /// Returns a `BodySource` view backed by this `ProgressSource`.
+    pub fn source(self: *ProgressSource) BodySource {
+        return .{
+            .ptr = self,
+            .readFn = readAdapter,
+            .contentLength = self.inner.contentLength,
+            .trailersFn = self.inner.trailersFn,
+            .resetFn = if (self.inner.resetFn != null) resetAdapter else null,
+            .closeFn = if (self.inner.closeFn != null) closeAdapter else null,
+        };
+    }
+};
+
 test "bodySource empty" {
     const bs = BodySource.empty();
     try std.testing.expectEqual(@as(?u64, 0), bs.contentLength);
@@ -214,4 +259,34 @@ test "bodySource empty" {
     try std.testing.expect(trailers == null);
     try std.testing.expect(bs.canReset());
     try bs.reset();
+}
+
+test "ProgressSource reports incremental upload byte counts and resets cleanly" {
+    const payload = "0123456789abcdef";
+    var sliceSrc = SliceReader.init(payload);
+    const Tracker = struct {
+        calls: usize = 0,
+        lastSent: u64 = 0,
+        lastTotal: ?u64 = null,
+        fn cb(ctx: ?*anyopaque, sent: u64, total: ?u64) void {
+            const t: *@This() = @ptrCast(@alignCast(ctx.?));
+            t.calls += 1;
+            t.lastSent = sent;
+            t.lastTotal = total;
+        }
+    };
+    var tracker = Tracker{};
+    var prog = ProgressSource{
+        .inner = sliceSrc.source(),
+        .progressCtx = &tracker,
+        .onProgress = Tracker.cb,
+    };
+    const bs = prog.source();
+    var chunk: [6]u8 = undefined;
+    while ((try bs.read(&chunk)) > 0) {}
+    try std.testing.expectEqual(@as(usize, 3), tracker.calls);
+    try std.testing.expectEqual(@as(u64, 16), tracker.lastSent);
+    try std.testing.expectEqual(@as(?u64, 16), tracker.lastTotal);
+    try bs.reset();
+    try std.testing.expectEqual(@as(u64, 0), prog.bytesSent);
 }

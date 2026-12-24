@@ -479,7 +479,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'tls-https',
     scope: 'both',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/sockets/tcp.zig'), 'Applies underlying socket read/write timeouts'),
+      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/tls13/client.zig'), 'Explicit ConnectOptions.handshakeTimeoutMs applied to TLS 1.2/1.3 handshakes'),
       'std.http': no(),
     },
   },
@@ -631,7 +631,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'websockets',
     scope: 'both',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/protocols/websocket/session.zig'), 'Frame-by-frame API'),
+      'httpx.zig': sup('native', httpxSrc('src/protocols/websocket/session.zig'), 'Session.sendFragment() and sendStream() across RFC 6455 continuation frames'),
       'std.http': no(),
     },
   },
@@ -641,7 +641,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'websockets',
     scope: 'both',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/sockets/tcp.zig'), 'Via socket read/write timeouts'),
+      'httpx.zig': sup('native', httpxSrc('src/protocols/websocket/session.zig'), 'Session.Config readMs/writeMs/closeMs and dynamic setTimeouts()'),
       'std.http': no(),
     },
   },
@@ -1087,7 +1087,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'http-caching',
     scope: 'client',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/client/cache.zig'), 'Core Sections 3, 4, 5 implemented; excludes SWR/SIE'),
+      'httpx.zig': sup('native', httpxSrc('src/client/cache.zig'), 'RFC 9111 Sections 3, 4, 5 plus RFC 5861 stale-while-revalidate and stale-if-error'),
       'std.http': no(),
     },
   },
@@ -1257,7 +1257,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'http-caching',
     scope: 'client',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/client/cache.zig'), 'Directive parsed in CacheDirectives (RFC 5861); no automatic background fetch'),
+      'httpx.zig': sup('native', httpxSrc('src/client/cache.zig'), 'lookupStaleWhileRevalidate() returning stale representation and conditional validators (RFC 5861)'),
       'std.http': no(),
     },
   },

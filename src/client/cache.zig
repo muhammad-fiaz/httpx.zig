@@ -530,6 +530,62 @@ pub const HttpCache = struct {
         return entry.cloneResponse(outAllocator) catch null;
     }
 
+    /// Stale cached response paired with conditional validators for RFC 5861
+    /// `stale-while-revalidate` asynchronous background refresh.
+    pub const StaleRevalidateHit = struct {
+        response: Response,
+        ifNoneMatch: ?[]u8,
+        ifModifiedSince: ?[]u8,
+
+        /// Releases the response and owned validator strings.
+        pub fn deinit(self: *StaleRevalidateHit, allocator: Allocator) void {
+            self.response.deinit();
+            if (self.ifNoneMatch) |v| allocator.free(v);
+            if (self.ifModifiedSince) |v| allocator.free(v);
+        }
+    };
+
+    /// Returns a stale cached response and conditional validators when the entry
+    /// lies within its RFC 5861 `stale-while-revalidate` window so callers can
+    /// serve the stale representation immediately while revalidating asynchronously.
+    pub fn lookupStaleWhileRevalidate(
+        self: *HttpCache,
+        outAllocator: Allocator,
+        method: Method,
+        url: []const u8,
+        reqHeaders: []const Header,
+    ) ?StaleRevalidateHit {
+        if (!self.cfg.enabled) return null;
+        if (method != .GET and method != .HEAD) return null;
+        const reqDirs = parseCacheControl(reqHeaders);
+        if (reqDirs.noStore or reqDirs.noCache) return null;
+
+        const key = stripFragment(url);
+        const nowSec = nowSeconds(self.io);
+
+        self.mu.lock();
+        defer self.mu.unlock();
+
+        const idx = self.findMatchLocked(method, key, reqHeaders) orelse return null;
+        var entry = &self.entries.items[idx];
+        if (entry.directives.mustRevalidate or entry.directives.noStore) return null;
+
+        const window = entry.directives.staleWhileRevalidate orelse return null;
+        const lifetime = computeFreshnessLifetime(entry, self.cfg.shared) orelse 0;
+        const age = computeCurrentAge(entry, nowSec);
+        if (age < lifetime) return null; // still fresh; normal lookup handles it
+        const staleness = age - lifetime;
+        if (staleness > window) return null;
+
+        const resp = entry.cloneResponse(outAllocator) catch return null;
+        const inm: ?[]u8 = if (entry.etag) |e| (outAllocator.dupe(u8, e) catch null) else null;
+        const ims: ?[]u8 = if (entry.lastModified) |lm| (outAllocator.dupe(u8, lm) catch null) else null;
+
+        self.accessSeq += 1;
+        entry.lastAccessSeq = self.accessSeq;
+        return .{ .response = resp, .ifNoneMatch = inm, .ifModifiedSince = ims };
+    }
+
     /// Serializes all currently cached entries to a portable JSON document
     /// (with base64-encoded bodies so binary payloads round-trip cleanly).
     pub fn exportJson(self: *HttpCache, outAllocator: Allocator) ![]u8 {

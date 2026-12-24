@@ -408,6 +408,8 @@ pub const Client = struct {
         // Allows truncated handshake data to be accepted during tests.
         // Defaults to `false`.
         .allowTruncation = z.withDefault(z.boolean(.{}), false),
+        // Optional per-handshake read/write timeout in milliseconds.
+        .handshakeTimeoutMs = z.optional(z.integer(u32, .{})),
     }, .{});
     /// Per-connection overrides. Every field is optional: null inherits the
     /// corresponding `Config` value (explicit values win per field only).
@@ -638,6 +640,11 @@ pub const Client = struct {
         }
         const effCertPem = opts.clientCertPem orelse self.config.clientCertPem;
         const effKeyPem = opts.clientKeyPem orelse self.config.clientKeyPem;
+
+        if (opts.handshakeTimeoutMs) |hsMs| {
+            socket.setReadTimeoutMs(hsMs);
+            socket.setWriteTimeoutMs(hsMs);
+        }
 
         if (maxVersion == .tls12) {
             var c12 = try tls12Client.connect(a, self.io, socket, host, .{
