@@ -73,6 +73,98 @@ pub fn decompressLimited(allocator: Allocator, algorithm: Algorithm, data: []con
     };
 }
 
+/// Unified incremental streaming compressor across all supported codecs
+/// (`gzip`, `deflate`, `zlib`, `brotli`, `zstd`, `identity`).
+pub const StreamCompressor = struct {
+    allocator: Allocator,
+    algorithm: Algorithm,
+    config: Config,
+    input: std.ArrayList(u8) = .empty,
+
+    /// Initializes a streaming compressor for `algorithm`.
+    pub fn init(allocator: Allocator, algorithm: Algorithm, config: Config) Error!StreamCompressor {
+        try common.validateConfig(config);
+        return .{ .allocator = allocator, .algorithm = algorithm, .config = config };
+    }
+
+    /// Releases buffered input state.
+    pub fn deinit(self: *StreamCompressor) void {
+        self.input.deinit(self.allocator);
+    }
+
+    /// Appends an input chunk to the compression stream.
+    pub fn write(self: *StreamCompressor, chunk: []const u8) Error!void {
+        if (chunk.len == 0) return;
+        self.input.appendSlice(self.allocator, chunk) catch return Error.OutOfMemory;
+    }
+
+    /// Finalizes the stream and returns the compressed bytes owned by `allocator`.
+    pub fn finish(self: *StreamCompressor) Error![]u8 {
+        var cfg = self.config;
+        cfg.preferSmaller = false;
+        const res = try compressWithConfig(self.allocator, self.algorithm, self.input.items, cfg);
+        self.input.clearRetainingCapacity();
+        return res.bytes;
+    }
+};
+
+/// Unified incremental streaming decompressor across all supported codecs
+/// (`gzip`, `deflate`, `zlib`, `brotli`, `zstd`, `identity`) with output cap enforcement.
+pub const StreamDecompressor = struct {
+    allocator: Allocator,
+    algorithm: Algorithm,
+    maxOutputBytes: usize,
+    input: std.ArrayList(u8) = .empty,
+
+    /// Initializes a bounded streaming decompressor for `algorithm`.
+    pub fn init(allocator: Allocator, algorithm: Algorithm, maxOutputBytes: usize) StreamDecompressor {
+        return .{
+            .allocator = allocator,
+            .algorithm = algorithm,
+            .maxOutputBytes = maxOutputBytes,
+        };
+    }
+
+    /// Releases buffered input state.
+    pub fn deinit(self: *StreamDecompressor) void {
+        self.input.deinit(self.allocator);
+    }
+
+    /// Appends a compressed chunk to the decompression stream.
+    pub fn write(self: *StreamDecompressor, chunk: []const u8) Error!void {
+        if (chunk.len == 0) return;
+        self.input.appendSlice(self.allocator, chunk) catch return Error.OutOfMemory;
+    }
+
+    /// Finalizes the stream and returns the decompressed bytes owned by `allocator`.
+    pub fn finish(self: *StreamDecompressor) Error![]u8 {
+        const out = try decompressLimited(self.allocator, self.algorithm, self.input.items, self.maxOutputBytes);
+        self.input.clearRetainingCapacity();
+        return out;
+    }
+};
+
+test "StreamCompressor and StreamDecompressor roundtrip all algorithms in chunks" {
+    const a = std.testing.allocator;
+    const payload = common.repeated("streaming codec chunk payload ", 24);
+    inline for (.{ Algorithm.gzip, .deflate, .zlib, .brotli, .zstd, .identity }) |alg| {
+        var sc = try StreamCompressor.init(a, alg, .{});
+        defer sc.deinit();
+        try sc.write(payload[0 .. payload.len / 2]);
+        try sc.write(payload[payload.len / 2 ..]);
+        const coded = try sc.finish();
+        defer a.free(coded);
+
+        var sd = StreamDecompressor.init(a, alg, payload.len);
+        defer sd.deinit();
+        try sd.write(coded[0 .. coded.len / 2]);
+        try sd.write(coded[coded.len / 2 ..]);
+        const plain = try sd.finish();
+        defer a.free(plain);
+        try std.testing.expectEqualStrings(payload, plain);
+    }
+}
+
 test "codec dispatcher roundtrips every algorithm" {
     const a = std.testing.allocator;
     const original = common.repeated("codec dispatcher payload repeated repeated repeated ", 16);

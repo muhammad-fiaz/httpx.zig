@@ -70,6 +70,15 @@ pub const Resolver = struct {
     /// Per-lookup port and address-family overrides.
     pub const LookupOptions = LookupOptionsSchema.Value;
 
+    /// Starts an asynchronous DNS lookup on `self.io` and returns a cancellable `std.Io.Future`.
+    pub fn lookupAsync(
+        self: Resolver,
+        host: []const u8,
+        opts: LookupOptions,
+    ) std.Io.ConcurrentError!std.Io.Future(Error![]addressMod.Address) {
+        return self.io.concurrent(Resolver.lookup, .{ self, host, opts });
+    }
+
     /// Resolve `host` to addresses (system order preserved). Caller owns the returned slice.
     ///
     /// Uses the `std.Io` networking backend first, falling back to the OS
@@ -422,6 +431,106 @@ test "std.Io resolver returns canonical project addresses" {
     defer std.testing.allocator.free(addrs);
     try std.testing.expect(addrs.len >= 1);
     for (addrs) |addr| try std.testing.expectEqual(@as(u16, 80), addr.port);
+}
+
+/// RFC 8305 Section 5 Happy Eyeballs parallel staggered TCP dialer.
+///
+/// Interleaves `addrs` by address family and launches up to 4 concurrent
+/// connection attempts staggered by `staggerMs` (default 250 ms per RFC 8305).
+/// Returns the first connected `tcp.Socket` and closes any late-arriving losers.
+pub fn dialHappyEyeballs(
+    io: std.Io,
+    addrs: []const addressMod.Address,
+    preferredFirst: addressMod.Family,
+    staggerMs: u32,
+) !@import("../sockets/root.zig").tcp.Socket {
+    const tcpMod = @import("../sockets/root.zig").tcp;
+    const clockMod = @import("../common/root.zig").clock;
+    if (addrs.len == 0) return error.NoAddresses;
+
+    var orderedBuf: [16]addressMod.Address = undefined;
+    const count = @min(addrs.len, orderedBuf.len);
+    @memcpy(orderedBuf[0..count], addrs[0..count]);
+    interleaveHappyEyeballsInPlace(orderedBuf[0..count], preferredFirst);
+
+    if (builtin.single_threaded or count == 1) {
+        for (orderedBuf[0..count]) |*a| {
+            if (tcpMod.connectAddress(io, a)) |s| return s else |_| {}
+        }
+        return error.ConnectFailed;
+    }
+
+    const maxRace = @min(count, 4);
+    const RaceState = struct {
+        io: std.Io,
+        mu: std.atomic.Value(bool) = .init(false),
+        won: std.atomic.Value(bool) = .init(false),
+        winner: ?tcpMod.Socket = null,
+
+        fn lock(self: *@This()) void {
+            while (self.mu.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+                std.atomic.spinLoopHint();
+            }
+        }
+        fn unlock(self: *@This()) void {
+            self.mu.store(false, .release);
+        }
+    };
+
+    const WorkerArg = struct {
+        state: *RaceState,
+        addr: addressMod.Address,
+        delayMs: u32,
+    };
+
+    var state = RaceState{ .io = io };
+    var args: [4]WorkerArg = undefined;
+    var threads: [4]?std.Thread = @splat(null);
+
+    const runAttempt = struct {
+        fn run(arg: *WorkerArg) void {
+            if (arg.delayMs > 0) {
+                var elapsed: u32 = 0;
+                while (elapsed < arg.delayMs) {
+                    if (arg.state.won.load(.acquire)) return;
+                    const step: u32 = @min(10, arg.delayMs - elapsed);
+                    clockMod.sleepMillis(arg.state.io, step);
+                    elapsed += step;
+                }
+            }
+            if (arg.state.won.load(.acquire)) return;
+            var a = arg.addr;
+            var sock = tcpMod.connectAddress(arg.state.io, &a) catch return;
+            arg.state.lock();
+            if (!arg.state.won.load(.monotonic)) {
+                arg.state.winner = sock;
+                arg.state.won.store(true, .release);
+                arg.state.unlock();
+            } else {
+                arg.state.unlock();
+                sock.close();
+            }
+        }
+    }.run;
+
+    for (0..maxRace) |i| {
+        args[i] = .{
+            .state = &state,
+            .addr = orderedBuf[i],
+            .delayMs = @intCast(i * @as(usize, staggerMs)),
+        };
+        threads[i] = std.Thread.spawn(.{}, runAttempt, .{&args[i]}) catch null;
+    }
+    for (&threads) |*mt| {
+        if (mt.*) |t| t.join();
+    }
+    if (state.winner) |w| return w;
+
+    // Fallback to any remaining addresses beyond the initial parallel race batch.
+    for (orderedBuf[maxRace..count]) |*a| {
+        if (tcpMod.connectAddress(io, a)) |s| return s else |_| {}
+    }
+    return error.ConnectFailed;
 }
 
 test "interleaveHappyEyeballsInPlace alternates address families per RFC 8305" {

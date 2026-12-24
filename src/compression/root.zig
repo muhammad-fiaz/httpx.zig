@@ -49,6 +49,10 @@ pub const compressWithConfig = codec.compressWithConfig;
 pub const decompress = codec.decompress;
 /// Decompresses data while enforcing a maximum output size.
 pub const decompressLimited = codec.decompressLimited;
+/// Unified incremental streaming compressor across all codecs.
+pub const StreamCompressor = codec.StreamCompressor;
+/// Unified incremental streaming decompressor across all codecs.
+pub const StreamDecompressor = codec.StreamDecompressor;
 
 comptime {
     _ = gzip;

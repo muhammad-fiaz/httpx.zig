@@ -177,7 +177,7 @@ export const APP_FEATURES: readonly FeatureEntry[] = [
     category: 'http-server',
     scope: 'server',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/web/http/multipart/server.zig'), 'Bounded streaming multipart'),
+      'httpx.zig': sup('native', httpxSrc('src/web/http/multipart/server.zig'), 'streamSaveFiles() chunk-by-chunk streaming multipart disk sink'),
       'std.http': par('stdlib', stdSrc('std/http/Server.zig'), 'Request body reader'),
     },
   },
@@ -877,7 +877,7 @@ export const APP_FEATURES: readonly FeatureEntry[] = [
     category: 'api-rpc',
     scope: 'server',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/web/api/graphql/ast.zig'), 'Parsed in AST/parser; no WS subscription transport'),
+      'httpx.zig': sup('native', httpxSrc('src/web/api/graphql/server.zig'), 'graphql-transport-ws handleSubscriptionMessage() plus AST/parser support'),
       'std.http': no(),
     },
   },

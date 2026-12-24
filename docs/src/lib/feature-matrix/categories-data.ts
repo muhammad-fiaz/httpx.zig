@@ -369,7 +369,7 @@ export const DATA_FEATURES: readonly FeatureEntry[] = [
     category: 'data-formats',
     scope: 'both',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/common/http/body.zig'), 'BodySource / CallbackReader'),
+      'httpx.zig': sup('native', httpxSrc('src/utils/json.zig'), 'writeNdjson() plus BodySource/CallbackReader streaming producers'),
       'std.http': sup('stdlib', stdSrc('std/json.zig'), 'std.json.Stringify writer'),
     },
   },
@@ -379,7 +379,7 @@ export const DATA_FEATURES: readonly FeatureEntry[] = [
     category: 'data-formats',
     scope: 'both',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/common/stream.zig'), 'Chunked/stream readers; JSON parses buffered slices'),
+      'httpx.zig': sup('native', httpxSrc('src/utils/json.zig'), 'Incremental NdjsonStream(T) plus streaming chunk/multipart/SAX readers'),
       'std.http': sup('stdlib', stdSrc('std/json.zig'), 'std.json.Scanner streaming'),
     },
   },
@@ -419,7 +419,7 @@ export const DATA_FEATURES: readonly FeatureEntry[] = [
     category: 'data-formats',
     scope: 'shared',
     libraries: {
-      'httpx.zig': par('stdlib', httpxSrc('src/utils/json.zig'), 'Via std.json stringify hooks'),
+      'httpx.zig': sup('native', httpxSrc('src/utils/json.zig'), 'Serializer(T) interface plus std.json stringify hooks'),
       'std.http': sup('stdlib', stdSrc('std/json.zig'), 'jsonStringify hook'),
     },
   },
@@ -429,7 +429,7 @@ export const DATA_FEATURES: readonly FeatureEntry[] = [
     category: 'data-formats',
     scope: 'shared',
     libraries: {
-      'httpx.zig': par('stdlib', httpxSrc('src/utils/json.zig'), 'Via std.json parse hooks'),
+      'httpx.zig': sup('native', httpxSrc('src/utils/json.zig'), 'Deserializer(T) interface plus std.json parse hooks'),
       'std.http': sup('stdlib', stdSrc('std/json.zig'), 'jsonParse hook'),
     },
   },
@@ -945,7 +945,7 @@ export const DATA_FEATURES: readonly FeatureEntry[] = [
     category: 'networking-transport',
     scope: 'both',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/concurrency/worker.zig'), 'Thread/worker pool over std.Io'),
+      'httpx.zig': sup('native', httpxSrc('src/concurrency/worker.zig'), 'spawnFuture() std.Io.Future concurrency plus bounded worker Pool'),
       'std.http': par('stdlib', stdSrc('std/http/Client.zig'), 'Uses caller-supplied std.Io'),
     },
   },
@@ -1057,7 +1057,7 @@ export const DATA_FEATURES: readonly FeatureEntry[] = [
     category: 'compression',
     scope: 'shared',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/compression/brotli.zig'), 'StreamingCompressor for Brotli'),
+      'httpx.zig': sup('native', httpxSrc('src/compression/codec.zig'), 'Unified StreamCompressor across gzip, deflate, zlib, brotli, and zstd'),
       'std.http': no(),
     },
   },
@@ -1067,7 +1067,7 @@ export const DATA_FEATURES: readonly FeatureEntry[] = [
     category: 'compression',
     scope: 'shared',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/compression/brotli.zig'), 'StreamingDecompressor for Brotli'),
+      'httpx.zig': sup('native', httpxSrc('src/compression/codec.zig'), 'Unified bounded StreamDecompressor across gzip, deflate, zlib, brotli, and zstd'),
       'std.http': sup('stdlib', stdSrc('std/http.zig'), 'bodyReaderDecompressing'),
     },
   },

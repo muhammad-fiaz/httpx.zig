@@ -286,6 +286,206 @@ fn looksLikeIpv6(text: []const u8) bool {
 // In-process mock SOCKS5 server for deterministic offline testing
 
 /// Loopback mock SOCKS5 server used by tests.
+/// Decoded RFC 1928 Section 7 SOCKS5 UDP relay datagram.
+pub const UdpDatagram = struct {
+    frag: u8,
+    destHost: []const u8,
+    destPort: u16,
+    payload: []const u8,
+};
+
+/// Active SOCKS5 UDP ASSOCIATE control session and bound UDP relay address (RFC 1928 Section 4).
+pub const UdpAssociation = struct {
+    control: tcpMod.Socket,
+    relayAddr: addressMod.Address,
+
+    /// Closes the TCP control channel, terminating the UDP association per RFC 1928.
+    pub fn close(self: *UdpAssociation) void {
+        self.control.close();
+    }
+};
+
+/// Encodes a SOCKS5 UDP relay datagram (`RSV(2) + FRAG(1) + ATYP(1) + DST.ADDR + DST.PORT + DATA`).
+pub fn encodeUdpDatagram(allocator: Allocator, destHost: []const u8, destPort: u16, payload: []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, &.{ 0x00, 0x00, 0x00 });
+    if (addressMod.parseIp4U32(destHost)) |ip4| {
+        try out.append(allocator, 0x01);
+        var b: [4]u8 = undefined;
+        std.mem.writeInt(u32, &b, ip4, .big);
+        try out.appendSlice(allocator, &b);
+    } else if (addressMod.Address.parseIp(destHost)) |addr| {
+        if (addr.family == .ip6) {
+            try out.append(allocator, 0x04);
+            try out.appendSlice(allocator, &addr.bytes);
+        } else {
+            try out.append(allocator, 0x01);
+            try out.appendSlice(allocator, addr.bytes[0..4]);
+        }
+    } else |_| {
+        if (destHost.len == 0 or destHost.len > 255) return Error.ProtocolViolation;
+        try out.append(allocator, 0x03);
+        try out.append(allocator, @intCast(destHost.len));
+        try out.appendSlice(allocator, destHost);
+    }
+    var pBuf: [2]u8 = undefined;
+    std.mem.writeInt(u16, &pBuf, destPort, .big);
+    try out.appendSlice(allocator, &pBuf);
+    try out.appendSlice(allocator, payload);
+    return out.toOwnedSlice(allocator);
+}
+
+/// Decodes a SOCKS5 UDP relay datagram (RFC 1928 Section 7).
+pub fn decodeUdpDatagram(raw: []const u8, ipBuf: *[64]u8) Error!UdpDatagram {
+    if (raw.len < 7) return Error.ProtocolViolation;
+    if (raw[0] != 0x00 or raw[1] != 0x00) return Error.ProtocolViolation;
+    const frag = raw[2];
+    const atyp = raw[3];
+    var pos: usize = 4;
+    var host: []const u8 = "";
+    switch (atyp) {
+        0x01 => {
+            if (pos + 4 + 2 > raw.len) return Error.ProtocolViolation;
+            host = std.fmt.bufPrint(ipBuf, "{d}.{d}.{d}.{d}", .{ raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3] }) catch return Error.ProtocolViolation;
+            pos += 4;
+        },
+        0x03 => {
+            if (pos >= raw.len) return Error.ProtocolViolation;
+            const dlen = raw[pos];
+            pos += 1;
+            if (pos + dlen + 2 > raw.len) return Error.ProtocolViolation;
+            host = raw[pos .. pos + dlen];
+            pos += dlen;
+        },
+        0x04 => {
+            if (pos + 16 + 2 > raw.len) return Error.ProtocolViolation;
+            var a = addressMod.Address{ .family = .ip6, .port = 0 };
+            a.bytes = raw[pos..][0..16].*;
+            host = a.formatBuf(ipBuf);
+            pos += 16;
+        },
+        else => return Error.ProtocolViolation,
+    }
+    const port = std.mem.readInt(u16, raw[pos..][0..2], .big);
+    pos += 2;
+    return .{
+        .frag = frag,
+        .destHost = host,
+        .destPort = port,
+        .payload = raw[pos..],
+    };
+}
+
+/// Opens a SOCKS5 `UDP ASSOCIATE` (`CMD = 0x03`) relay session with the proxy.
+pub fn udpAssociate(
+    allocator: Allocator,
+    io: std.Io,
+    proxyHost: []const u8,
+    proxyPort: u16,
+    username: ?[]const u8,
+    password: ?[]const u8,
+) !UdpAssociation {
+    var sock = if (addressMod.Address.parseIp(proxyHost)) |parsed| blk: {
+        var addr = parsed;
+        addr.port = proxyPort;
+        break :blk tcpMod.connectAddress(io, &addr) catch return Error.ProxyConnectFailed;
+    } else |_| blk: {
+        const addrs = (resolveMod.Resolver.init(allocator, io, .{})).lookup(proxyHost, .{ .port = proxyPort }) catch return Error.ProxyConnectFailed;
+        defer allocator.free(addrs);
+        if (addrs.len == 0) return Error.ProxyConnectFailed;
+        for (addrs) |*raddr| {
+            if (tcpMod.connectAddress(io, raddr)) |s| break :blk s else |_| {}
+        }
+        return Error.ProxyConnectFailed;
+    };
+    errdefer sock.close();
+
+    const wantAuth = username != null;
+    if (wantAuth and password == null) return Error.AuthFailed;
+    try sock.writeAll(&[_]u8{ 0x05, 1, if (wantAuth) 0x02 else 0x00 });
+
+    var resp: [2]u8 = undefined;
+    _ = try readExact(&sock, &resp);
+    if (resp[0] != 0x05) return Error.ProtocolViolation;
+    if (resp[1] == 0x02) {
+        const u = username orelse return Error.AuthFailed;
+        const p = password orelse return Error.AuthFailed;
+        if (u.len > 255 or p.len > 255) return Error.AuthFailed;
+        var authBuf: [515]u8 = undefined;
+        var pos: usize = 0;
+        authBuf[pos] = 0x01;
+        pos += 1;
+        authBuf[pos] = @intCast(u.len);
+        pos += 1;
+        @memcpy(authBuf[pos..][0..u.len], u);
+        pos += u.len;
+        authBuf[pos] = @intCast(p.len);
+        pos += 1;
+        @memcpy(authBuf[pos..][0..p.len], p);
+        pos += p.len;
+        try sock.writeAll(authBuf[0..pos]);
+        var authResp: [2]u8 = undefined;
+        _ = try readExact(&sock, &authResp);
+        if (authResp[0] != 0x01 or authResp[1] != 0x00) return Error.AuthFailed;
+    } else if (resp[1] != 0x00) {
+        return Error.NoAcceptableAuth;
+    }
+
+    try sock.writeAll(&[_]u8{ 0x05, @backingInt(Command.udpAssociate), 0x00, 0x01, 0, 0, 0, 0, 0, 0 });
+    var head: [4]u8 = undefined;
+    _ = try readExact(&sock, &head);
+    if (head[0] != 0x05) return Error.ProtocolViolation;
+    if (head[1] != 0x00) return Error.ProxyConnectFailed;
+
+    var relay = addressMod.Address{ .family = .ip4, .port = 0 };
+    switch (head[3]) {
+        0x01 => {
+            var b4: [4]u8 = undefined;
+            _ = try readExact(&sock, &b4);
+            relay.family = .ip4;
+            relay.bytes[0..4].* = b4;
+        },
+        0x04 => {
+            var b16: [16]u8 = undefined;
+            _ = try readExact(&sock, &b16);
+            relay.family = .ip6;
+            relay.bytes = b16;
+        },
+        0x03 => {
+            var lBuf: [1]u8 = undefined;
+            _ = try readExact(&sock, &lBuf);
+            var domBuf: [255]u8 = undefined;
+            _ = try readExact(&sock, domBuf[0..lBuf[0]]);
+            relay = addressMod.Address.parseIp(domBuf[0..lBuf[0]]) catch addressMod.Address.loopback4(0);
+        },
+        else => return Error.ProtocolViolation,
+    }
+    var pBytes: [2]u8 = undefined;
+    _ = try readExact(&sock, &pBytes);
+    relay.port = std.mem.readInt(u16, &pBytes, .big);
+    return .{ .control = sock, .relayAddr = relay };
+}
+
+test "SOCKS5 UDP datagram encode and decode round-trips IPv4, IPv6, and domain addresses" {
+    const a = std.testing.allocator;
+    var ipBuf: [64]u8 = undefined;
+
+    const pkt4 = try encodeUdpDatagram(a, "127.0.0.1", 5353, "hello-udp");
+    defer a.free(pkt4);
+    const dec4 = try decodeUdpDatagram(pkt4, &ipBuf);
+    try std.testing.expectEqualStrings("127.0.0.1", dec4.destHost);
+    try std.testing.expectEqual(@as(u16, 5353), dec4.destPort);
+    try std.testing.expectEqualStrings("hello-udp", dec4.payload);
+
+    const pktDom = try encodeUdpDatagram(a, "dns.example", 53, "query");
+    defer a.free(pktDom);
+    const decDom = try decodeUdpDatagram(pktDom, &ipBuf);
+    try std.testing.expectEqualStrings("dns.example", decDom.destHost);
+    try std.testing.expectEqual(@as(u16, 53), decDom.destPort);
+    try std.testing.expectEqualStrings("query", decDom.payload);
+}
+
 pub const MockSocksServer = struct {
     listener: tcpMod.Listener,
     port: u16,

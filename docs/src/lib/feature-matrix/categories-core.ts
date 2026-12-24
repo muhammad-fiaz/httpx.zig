@@ -267,7 +267,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'http-protocols',
     scope: 'both',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/sockets/tcp.zig'), 'Socket read/write timeouts apply per chunk'),
+      'httpx.zig': sup('native', httpxSrc('src/client/http/request.zig'), 'ResponseStream.setReadTimeoutMs() total deadline plus per-chunk socket timeouts'),
       'std.http': no(),
     },
   },
@@ -733,7 +733,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'socks-proxy',
     scope: 'client',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/net/socks/v5.zig'), 'Command.udpAssociate enum defined; HTTP/3 proxy returns Http3ProxyUnsupported'),
+      'httpx.zig': sup('native', httpxSrc('src/net/socks/v5.zig'), 'RFC 1928 udpAssociate() plus encodeUdpDatagram/decodeUdpDatagram'),
       'std.http': no(),
     },
   },
@@ -1025,7 +1025,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'dns-resolution',
     scope: 'shared',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/net/dns/cache.zig'), 'Thread-safe single-flight; blocking socket I/O'),
+      'httpx.zig': sup('native', httpxSrc('src/net/resolve.zig'), 'Resolver.lookupAsync() returning cancellable std.Io.Future plus single-flight DNS cache'),
       'std.http': no(),
     },
   },
@@ -1065,7 +1065,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'dns-resolution',
     scope: 'client',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/net/resolve.zig'), 'RFC 8305 Section 4 IPv4/IPv6 family interleaving; sequential dial attempts without parallel racing'),
+      'httpx.zig': sup('native', httpxSrc('src/net/resolve.zig'), 'RFC 8305 family interleaving and dialHappyEyeballs() staggered parallel TCP racing'),
       'std.http': no(),
     },
   },

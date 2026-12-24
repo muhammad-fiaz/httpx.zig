@@ -476,6 +476,30 @@ test "pool cancel queued tasks" {
     try std.testing.expectEqual(@as(usize, 0), p.stats.completed.load(.monotonic));
 }
 
+/// Spawns an asynchronous concurrent task on `io` returning a `std.Io.Future`.
+/// Callers await or cancel the returned future explicitly.
+pub fn spawnFuture(
+    io: std.Io,
+    comptime func: anytype,
+    args: std.meta.ArgsTuple(@TypeOf(func)),
+) std.Io.ConcurrentError!std.Io.Future(@typeInfo(@TypeOf(func)).@"fn".return_type.?) {
+    return io.concurrent(func, args);
+}
+
+test "spawnFuture executes async work and returns typed result" {
+    if (builtin.single_threaded) return;
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const add = struct {
+        fn run(a: u32, b: u32) u32 {
+            return a + b;
+        }
+    }.run;
+    var fut = try spawnFuture(io, add, .{ 19, 23 });
+    try std.testing.expectEqual(@as(u32, 42), fut.await(io));
+}
+
 fn dummy(_: ?*anyopaque, _: *std.atomic.Value(bool)) anyerror!void {}
 
 fn failTask(_: ?*anyopaque, _: *std.atomic.Value(bool)) anyerror!void {

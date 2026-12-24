@@ -307,6 +307,143 @@ test "classifies JSON media types precisely and validates Content-Type syntax" {
     for (rejected) |ct| try testing.expect(!isJsonMediaType(ct));
 }
 
+/// Custom serializer interface for type `T`.
+pub fn Serializer(comptime T: type) type {
+    return struct {
+        encodeFn: *const fn (allocator: Allocator, value: T) anyerror![]u8,
+
+        /// Encodes `value` into an owned byte slice using `encodeFn`.
+        pub fn encode(self: @This(), allocator: Allocator, value: T) anyerror![]u8 {
+            return self.encodeFn(allocator, value);
+        }
+    };
+}
+
+/// Custom deserializer interface for type `T`.
+pub fn Deserializer(comptime T: type) type {
+    return struct {
+        decodeFn: *const fn (allocator: Allocator, bytes: []const u8) anyerror!T,
+
+        /// Decodes `bytes` into `T` using `decodeFn`.
+        pub fn decode(self: @This(), allocator: Allocator, bytes: []const u8) anyerror!T {
+            return self.decodeFn(allocator, bytes);
+        }
+    };
+}
+
+/// Streams a slice of values as newline-delimited JSON (NDJSON / JSON Lines) into `writer`.
+pub fn writeNdjson(allocator: Allocator, comptime T: type, items: []const T, writer: anytype) !void {
+    for (items) |item| {
+        const line = try std.json.Stringify.valueAlloc(allocator, item, .{});
+        defer allocator.free(line);
+        try writer.writeAll(line);
+        try writer.writeAll("\n");
+    }
+}
+
+/// Incremental NDJSON (newline-delimited JSON) stream deserializer.
+/// Feeds arbitrary byte chunks and invokes `onItem` for each complete JSON record.
+pub fn NdjsonStream(comptime T: type) type {
+    return struct {
+        allocator: Allocator,
+        buf: std.ArrayList(u8) = .empty,
+
+        pub fn init(allocator: Allocator) @This() {
+            return .{ .allocator = allocator };
+        }
+
+        pub fn deinit(self: *@This()) void {
+            self.buf.deinit(self.allocator);
+        }
+
+        pub fn feed(
+            self: *@This(),
+            chunk: []const u8,
+            ctx: ?*anyopaque,
+            onItem: *const fn (ctx: ?*anyopaque, value: T) anyerror!void,
+        ) !void {
+            if (chunk.len > 0) try self.buf.appendSlice(self.allocator, chunk);
+            var start: usize = 0;
+            while (std.mem.indexOfScalarPos(u8, self.buf.items, start, '\n')) |nl| {
+                const rawLine = std.mem.trim(u8, self.buf.items[start..nl], " \t\r");
+                start = nl + 1;
+                if (rawLine.len == 0) continue;
+                var parsed = try std.json.parseFromSlice(T, self.allocator, rawLine, .{ .ignore_unknown_fields = true });
+                defer parsed.deinit();
+                try onItem(ctx, parsed.value);
+            }
+            if (start > 0) {
+                const rem = self.buf.items.len - start;
+                if (rem > 0) std.mem.copyForwards(u8, self.buf.items[0..rem], self.buf.items[start..]);
+                self.buf.items.len = rem;
+            }
+        }
+
+        pub fn finish(
+            self: *@This(),
+            ctx: ?*anyopaque,
+            onItem: *const fn (ctx: ?*anyopaque, value: T) anyerror!void,
+        ) !void {
+            const rawLine = std.mem.trim(u8, self.buf.items, " \t\r\n");
+            if (rawLine.len == 0) return;
+            var parsed = try std.json.parseFromSlice(T, self.allocator, rawLine, .{ .ignore_unknown_fields = true });
+            defer parsed.deinit();
+            self.buf.items.len = 0;
+            try onItem(ctx, parsed.value);
+        }
+    };
+}
+
+test "NDJSON streaming serialization/deserialization and custom Serializer/Deserializer" {
+    const a = std.testing.allocator;
+    const Item = struct { id: u32, name: []const u8 };
+
+    var wire = std.ArrayList(u8).empty;
+    defer wire.deinit(a);
+    var lw = std.Io.Writer.Allocating.fromArrayList(a, &wire);
+    defer wire = lw.toArrayList();
+    try writeNdjson(a, Item, &.{ .{ .id = 1, .name = "one" }, .{ .id = 2, .name = "two" } }, &lw.writer);
+
+    var stream = NdjsonStream(Item).init(a);
+    defer stream.deinit();
+    var sum: u32 = 0;
+    const cb = struct {
+        fn on(ctx: ?*anyopaque, val: Item) anyerror!void {
+            const s: *u32 = @ptrCast(@alignCast(ctx.?));
+            s.* += val.id;
+        }
+    }.on;
+    // Feed in small arbitrary chunks across line boundaries.
+    const written = lw.written();
+    var pos: usize = 0;
+    while (pos < written.len) {
+        const step = @min(5, written.len - pos);
+        try stream.feed(written[pos .. pos + step], &sum, cb);
+        pos += step;
+    }
+    try stream.finish(&sum, cb);
+    try std.testing.expectEqual(@as(u32, 3), sum);
+
+    const ser = Serializer(u32){
+        .encodeFn = struct {
+            fn enc(alloc: Allocator, v: u32) anyerror![]u8 {
+                return std.fmt.allocPrint(alloc, "v:{d}", .{v});
+            }
+        }.enc,
+    };
+    const de = Deserializer(u32){
+        .decodeFn = struct {
+            fn dec(_: Allocator, bytes: []const u8) anyerror!u32 {
+                if (!std.mem.startsWith(u8, bytes, "v:")) return error.InvalidFormat;
+                return std.fmt.parseInt(u32, bytes[2..], 10);
+            }
+        }.dec,
+    };
+    const encoded = try ser.encode(a, 99);
+    defer a.free(encoded);
+    try std.testing.expectEqual(@as(u32, 99), try de.decode(a, encoded));
+}
+
 test "reads arbitrary JSON keys that are not Zig identifiers" {
     const testing = std.testing;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);

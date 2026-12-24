@@ -414,6 +414,27 @@ pub const ResponseStream = struct {
     headers: []Header,
     /// Streaming response body source.
     body: BodySource,
+    /// Optional I/O handle for streaming deadline checks.
+    io: ?std.Io = null,
+    /// Optional monotonic millisecond deadline for streaming body reads.
+    readDeadlineMs: ?i64 = null,
+
+    /// Sets a total streaming read timeout relative to now (0 clears the deadline).
+    pub fn setReadTimeoutMs(self: *ResponseStream, io: std.Io, timeoutMs: u64) void {
+        self.io = io;
+        if (timeoutMs == 0) {
+            self.readDeadlineMs = null;
+            return;
+        }
+        const now = clockMod.monotonicMillis(io);
+        self.readDeadlineMs = now +| @as(i64, @intCast(@min(timeoutMs, @as(u64, std.math.maxInt(i64)))));
+    }
+
+    fn checkDeadline(self: *const ResponseStream) Error!void {
+        const deadline = self.readDeadlineMs orelse return;
+        const io = self.io orelse return;
+        if (clockMod.monotonicMillis(io) >= deadline) return Error.Timeout;
+    }
 
     /// Closes the body source and releases the response headers.
     pub fn deinit(self: *ResponseStream) void {
@@ -435,6 +456,7 @@ pub const ResponseStream = struct {
 
     /// Read incremental body chunks into `buf`. Returns 0 on EOF.
     pub fn read(self: *ResponseStream, buf: []u8) anyerror!usize {
+        try self.checkDeadline();
         return self.body.read(buf);
     }
 
@@ -444,6 +466,7 @@ pub const ResponseStream = struct {
         errdefer list.deinit(self.allocator);
         var chunkBuf: [16 * 1024]u8 = undefined;
         while (true) {
+            try self.checkDeadline();
             const n = try self.body.read(&chunkBuf);
             if (n == 0) break;
             if (n > maxBytes -| list.items.len) return Error.ResponseTooLarge;

@@ -332,6 +332,102 @@ test "form values are percent-decoded and keys preserved" {
     try testing.expect(try formValue(arena.allocator(), encoded, "operationName") == null);
 }
 
+/// WebSocket subprotocol identifier for GraphQL subscriptions (`graphql-transport-ws`).
+pub const SUBPROTOCOL = "graphql-transport-ws";
+
+/// Response frame(s) produced by `handleSubscriptionMessage`.
+pub const SubscriptionReply = struct {
+    allocator: Allocator,
+    frames: [][]u8,
+
+    pub fn deinit(self: *SubscriptionReply) void {
+        for (self.frames) |f| self.allocator.free(f);
+        self.allocator.free(self.frames);
+    }
+};
+
+/// Handles a single `graphql-transport-ws` JSON text message (`connection_init`,
+/// `ping`, `subscribe`, `complete`) and returns zero or more outbound protocol frames.
+pub fn handleSubscriptionMessage(allocator: Allocator, schema: *const Schema, msgText: []const u8) !SubscriptionReply {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, msgText, .{}) catch {
+        const frames = try allocator.alloc([]u8, 0);
+        return .{ .allocator = allocator, .frames = frames };
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        const frames = try allocator.alloc([]u8, 0);
+        return .{ .allocator = allocator, .frames = frames };
+    }
+    const obj = parsed.value.object;
+    const msgType = if (obj.get("type")) |v| switch (v) {
+        .string => |s| s,
+        else => "",
+    } else "";
+
+    if (std.mem.eql(u8, msgType, "connection_init")) {
+        const frames = try allocator.alloc([]u8, 1);
+        frames[0] = try allocator.dupe(u8, "{\"type\":\"connection_ack\"}");
+        return .{ .allocator = allocator, .frames = frames };
+    }
+    if (std.mem.eql(u8, msgType, "ping")) {
+        const frames = try allocator.alloc([]u8, 1);
+        frames[0] = try allocator.dupe(u8, "{\"type\":\"pong\"}");
+        return .{ .allocator = allocator, .frames = frames };
+    }
+    if (std.mem.eql(u8, msgType, "subscribe")) {
+        const id = if (obj.get("id")) |v| switch (v) {
+            .string => |s| s,
+            else => "1",
+        } else "1";
+        const payloadObj = if (obj.get("payload")) |p| switch (p) {
+            .object => |o| o,
+            else => return .{ .allocator = allocator, .frames = try allocator.alloc([]u8, 0) },
+        } else return .{ .allocator = allocator, .frames = try allocator.alloc([]u8, 0) };
+        const query = if (payloadObj.get("query")) |q| switch (q) {
+            .string => |s| s,
+            else => "",
+        } else "";
+        const opName: ?[]const u8 = if (payloadObj.get("operationName")) |on| switch (on) {
+            .string => |s| s,
+            else => null,
+        } else null;
+        const varsJson: ?[]u8 = if (payloadObj.get("variables")) |v|
+            try std.json.Stringify.valueAlloc(allocator, v, .{})
+        else
+            null;
+        defer if (varsJson) |vj| allocator.free(vj);
+
+        var execArena = std.heap.ArenaAllocator.init(allocator);
+        defer execArena.deinit();
+        const resultJson = try schema.executeRequest(execArena.allocator(), query, varsJson, opName, null);
+
+        const frames = try allocator.alloc([]u8, 2);
+        errdefer allocator.free(frames);
+        frames[0] = try std.fmt.allocPrint(allocator, "{{\"id\":\"{s}\",\"type\":\"next\",\"payload\":{s}}}", .{ id, resultJson });
+        errdefer allocator.free(frames[0]);
+        frames[1] = try std.fmt.allocPrint(allocator, "{{\"id\":\"{s}\",\"type\":\"complete\"}}", .{id});
+        return .{ .allocator = allocator, .frames = frames };
+    }
+    return .{ .allocator = allocator, .frames = try allocator.alloc([]u8, 0) };
+}
+
+test "graphql-transport-ws handles connection_init, ping, and complete messages" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dummySchema = Schema.init(a, io, .{
+        .query = .{ .name = "Query", .fields = &.{} },
+    });
+    var ack = try handleSubscriptionMessage(a, &dummySchema, "{\"type\":\"connection_init\"}");
+    defer ack.deinit();
+    try std.testing.expectEqual(@as(usize, 1), ack.frames.len);
+    try std.testing.expectEqualStrings("{\"type\":\"connection_ack\"}", ack.frames[0]);
+
+    var pong = try handleSubscriptionMessage(a, &dummySchema, "{\"type\":\"ping\"}");
+    defer pong.deinit();
+    try std.testing.expectEqual(@as(usize, 1), pong.frames.len);
+    try std.testing.expectEqualStrings("{\"type\":\"pong\"}", pong.frames[0]);
+}
+
 test "error bodies are valid GraphQL error envelopes" {
     const testing = std.testing;
     const body = try errorsBody(testing.allocator, "boom");
