@@ -336,6 +336,8 @@ pub const auth = struct {
     pub const jwt = @import("web/http/auth/root.zig").jwtAuth;
     /// OAuth 2.0 (RFC 6749), token refresh, and OpenID Connect discovery helpers.
     pub const oauth2 = @import("web/http/auth/root.zig").oauth2Auth;
+    /// Custom authentication providers and cookie-based session authentication.
+    pub const provider = @import("web/http/auth/root.zig").providerAuth;
     /// Role-Based Access Control (RBAC) policy and authorization middleware helpers.
     pub const rbac = @import("web/http/auth/root.zig").rbacAuth;
 };

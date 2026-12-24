@@ -491,7 +491,7 @@ export const DATA_FEATURES: readonly FeatureEntry[] = [
     category: 'html-xml',
     scope: 'shared',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/parsing/xml.zig'), 'Node serialization helpers'),
+      'httpx.zig': sup('native', httpxSrc('src/parsing/xml.zig'), 'serializeDocument() with XML declaration, entity escaping, comments, and CDATA'),
       'std.http': no(),
     },
   },
@@ -591,7 +591,7 @@ export const DATA_FEATURES: readonly FeatureEntry[] = [
     category: 'html-xml',
     scope: 'shared',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/parsing/sitemap.zig'), 'Parser-focused module'),
+      'httpx.zig': sup('native', httpxSrc('src/parsing/sitemap.zig'), 'generate() and generateIndex() emitting sitemaps.org 0.9 XML'),
       'std.http': no(),
     },
   },
@@ -693,7 +693,7 @@ export const DATA_FEATURES: readonly FeatureEntry[] = [
     category: 'auth-authz',
     scope: 'server',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/web/http/middleware/security.zig'), 'Cookie/header primitives'),
+      'httpx.zig': sup('native', httpxSrc('src/web/http/auth/provider.zig'), 'SessionAuth cookie extractor and AuthProvider adapter'),
       'std.http': no(),
     },
   },
@@ -743,7 +743,7 @@ export const DATA_FEATURES: readonly FeatureEntry[] = [
     category: 'auth-authz',
     scope: 'server',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/web/http/middleware/root.zig'), 'Via middleware hooks'),
+      'httpx.zig': sup('native', httpxSrc('src/web/http/auth/provider.zig'), 'Pluggable AuthProvider vtable and enforceAuth() middleware'),
       'std.http': no(),
     },
   },

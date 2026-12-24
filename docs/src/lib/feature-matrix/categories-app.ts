@@ -371,7 +371,7 @@ export const APP_FEATURES: readonly FeatureEntry[] = [
     category: 'http-client',
     scope: 'client',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/client/cookies.zig'), 'In-memory Jar with serialization helpers'),
+      'httpx.zig': sup('native', httpxSrc('src/client/cookies.zig'), 'Jar.exportJson/importJson and saveToFile/loadFromFile'),
       'std.http': no(),
     },
   },
@@ -1019,7 +1019,7 @@ export const APP_FEATURES: readonly FeatureEntry[] = [
     category: 'observability-testing',
     scope: 'both',
     libraries: {
-      'httpx.zig': par('native', httpxSrc('src/observability/trace.zig'), 'Trace/span IDs via traceparent'),
+      'httpx.zig': sup('native', httpxSrc('src/observability/trace.zig'), 'CorrelationId.generate() and extractFromHeaders() for X-Correlation-ID/X-Request-ID/traceparent'),
       'std.http': no(),
     },
   },

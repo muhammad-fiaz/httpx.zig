@@ -18,6 +18,7 @@ const std = @import("std");
 const clock = @import("../common/root.zig").clock;
 const Allocator = std.mem.Allocator;
 const sync = @import("../common/root.zig").sync;
+const fsMod = @import("../common/root.zig").fs;
 const parseMod = @import("../common/root.zig").parse;
 const z = @import("zigantic");
 
@@ -107,6 +108,103 @@ pub const Jar = struct {
         self.mu.lock();
         defer self.mu.unlock();
         return self.cookies.items.len == 0;
+    }
+
+    const SerializedCookie = struct {
+        name: []const u8,
+        value: []const u8,
+        domain: []const u8,
+        path: []const u8,
+        expiresMs: ?i64 = null,
+        hostOnly: bool = true,
+        secure: bool = false,
+        httpOnly: bool = false,
+        sameSite: []const u8 = "lax",
+    };
+
+    const SerializedJar = struct {
+        version: u32 = 1,
+        cookies: []const SerializedCookie,
+    };
+
+    /// Serializes all stored cookies to a portable JSON document.
+    pub fn exportJson(self: *Jar, outAllocator: Allocator) ![]u8 {
+        var arena = std.heap.ArenaAllocator.init(outAllocator);
+        defer arena.deinit();
+        const tmp = arena.allocator();
+
+        self.mu.lock();
+        const list = try tmp.alloc(SerializedCookie, self.cookies.items.len);
+        for (self.cookies.items, 0..) |c, i| {
+            list[i] = .{
+                .name = try tmp.dupe(u8, c.name),
+                .value = try tmp.dupe(u8, c.value),
+                .domain = try tmp.dupe(u8, c.domain),
+                .path = try tmp.dupe(u8, c.path),
+                .expiresMs = c.expiresMs,
+                .hostOnly = c.hostOnly,
+                .secure = c.secure,
+                .httpOnly = c.httpOnly,
+                .sameSite = @tagName(c.sameSite),
+            };
+        }
+        self.mu.unlock();
+
+        const snap = SerializedJar{ .version = 1, .cookies = list };
+        return std.json.Stringify.valueAlloc(outAllocator, snap, .{});
+    }
+
+    /// Loads cookies from a JSON document previously created by `exportJson`.
+    pub fn importJson(self: *Jar, jsonBytes: []const u8) !void {
+        var parsed = try std.json.parseFromSlice(SerializedJar, self.allocator, jsonBytes, .{
+            .ignore_unknown_fields = true,
+        });
+        defer parsed.deinit();
+
+        self.mu.lock();
+        defer self.mu.unlock();
+        for (parsed.value.cookies) |sc| {
+            if (self.cookies.items.len >= self.maxCookies) break;
+            const ss: SameSite = if (std.ascii.eqlIgnoreCase(sc.sameSite, "strict"))
+                .strict
+            else if (std.ascii.eqlIgnoreCase(sc.sameSite, "none"))
+                .none
+            else
+                .lax;
+            const nameOwned = try self.allocator.dupe(u8, sc.name);
+            errdefer self.allocator.free(nameOwned);
+            const valOwned = try self.allocator.dupe(u8, sc.value);
+            errdefer self.allocator.free(valOwned);
+            const domOwned = try self.allocator.dupe(u8, sc.domain);
+            errdefer self.allocator.free(domOwned);
+            const pathOwned = try self.allocator.dupe(u8, sc.path);
+            errdefer self.allocator.free(pathOwned);
+            try self.cookies.append(self.allocator, .{
+                .name = nameOwned,
+                .value = valOwned,
+                .domain = domOwned,
+                .path = pathOwned,
+                .expiresMs = sc.expiresMs,
+                .hostOnly = sc.hostOnly,
+                .secure = sc.secure,
+                .httpOnly = sc.httpOnly,
+                .sameSite = ss,
+            });
+        }
+    }
+
+    /// Persists all stored cookies to `path` on disk.
+    pub fn saveToFile(self: *Jar, path: []const u8) !void {
+        const bytes = try self.exportJson(self.allocator);
+        defer self.allocator.free(bytes);
+        try fsMod.writeFile(path, bytes);
+    }
+
+    /// Restores stored cookies from `path` on disk (capped at 4 MiB).
+    pub fn loadFromFile(self: *Jar, path: []const u8) !void {
+        const bytes = try fsMod.readFileLimited(self.allocator, path, 4 * 1024 * 1024);
+        defer self.allocator.free(bytes);
+        try self.importJson(bytes);
     }
 
     /// Releases resources owned by this instance.
@@ -562,4 +660,14 @@ test "SameSite=None requires Secure" {
     jar.setFromHeader("secure=1; SameSite=None; Secure; Path=/", "example.com");
     try std.testing.expectEqual(@as(usize, 1), jar.cookies.items.len);
     try std.testing.expect(jar.cookies.items[0].sameSite == .none);
+
+    const exported = try jar.exportJson(std.testing.allocator);
+    defer std.testing.allocator.free(exported);
+
+    var restored = Jar.init(std.testing.allocator, jar.io, .{});
+    defer restored.deinit();
+    try restored.importJson(exported);
+    try std.testing.expectEqual(@as(usize, 1), restored.cookies.items.len);
+    try std.testing.expectEqualStrings("secure", restored.cookies.items[0].name);
+    try std.testing.expectEqualStrings("1", restored.cookies.items[0].value);
 }

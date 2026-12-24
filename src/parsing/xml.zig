@@ -503,6 +503,95 @@ test "xml parser enforces configured input size before parsing" {
     try std.testing.expectEqual(@as(u32, 2), tree.len());
 }
 
+fn appendEscapedXml(out: *std.ArrayList(u8), allocator: Allocator, text: []const u8, isAttr: bool) !void {
+    for (text) |c| {
+        switch (c) {
+            '&' => try out.appendSlice(allocator, "&amp;"),
+            '<' => try out.appendSlice(allocator, "&lt;"),
+            '>' => try out.appendSlice(allocator, "&gt;"),
+            '"' => if (isAttr) try out.appendSlice(allocator, "&quot;") else try out.append(allocator, c),
+            '\'' => if (isAttr) try out.appendSlice(allocator, "&apos;") else try out.append(allocator, c),
+            else => try out.append(allocator, c),
+        }
+    }
+}
+
+fn serializeNode(out: *std.ArrayList(u8), allocator: Allocator, tree: *const Tree, idx: u32) !void {
+    const n = tree.get(idx);
+    switch (n.kind) {
+        .document => {
+            var child = n.firstChild;
+            while (child != dom.NO_NODE) : (child = tree.get(child).nextSibling) {
+                try serializeNode(out, allocator, tree, child);
+            }
+        },
+        .element => {
+            try out.append(allocator, '<');
+            try out.appendSlice(allocator, n.tag);
+            for (n.attrs) |attr| {
+                try out.append(allocator, ' ');
+                try out.appendSlice(allocator, attr.name);
+                try out.appendSlice(allocator, "=\"");
+                try appendEscapedXml(out, allocator, attr.value, true);
+                try out.append(allocator, '"');
+            }
+            if (n.firstChild == dom.NO_NODE) {
+                try out.appendSlice(allocator, "/>");
+            } else {
+                try out.append(allocator, '>');
+                var child = n.firstChild;
+                while (child != dom.NO_NODE) : (child = tree.get(child).nextSibling) {
+                    try serializeNode(out, allocator, tree, child);
+                }
+                try out.appendSlice(allocator, "</");
+                try out.appendSlice(allocator, n.tag);
+                try out.append(allocator, '>');
+            }
+        },
+        .text => try appendEscapedXml(out, allocator, n.data, false),
+        .comment => {
+            try out.appendSlice(allocator, "<!--");
+            try out.appendSlice(allocator, n.data);
+            try out.appendSlice(allocator, "-->");
+        },
+        .cdata => {
+            try out.appendSlice(allocator, "<![CDATA[");
+            try out.appendSlice(allocator, n.data);
+            try out.appendSlice(allocator, "]]>");
+        },
+        else => {},
+    }
+}
+
+/// Serializes an entire XML `Tree` to an owned UTF-8 XML document string,
+/// optionally prepending `<?xml version="1.0" encoding="UTF-8"?>`.
+pub fn serializeDocument(allocator: Allocator, tree: *const Tree, includeDeclaration: bool) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    if (includeDeclaration) {
+        try out.appendSlice(allocator, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+    }
+    if (tree.len() > 0) {
+        try serializeNode(&out, allocator, tree, 0);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+test "xml serializeDocument round-trips elements, attributes, text, comments, and CDATA" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const src = "<root id=\"1\"><item>Tom &amp; Jerry</item><empty/><!--ok--><![CDATA[raw]]></root>";
+    const tree = try parse(arena.allocator(), src, .{ .lenient = false });
+
+    const serialized = try serializeDocument(a, &tree, true);
+    defer a.free(serialized);
+    try std.testing.expect(std.mem.startsWith(u8, serialized, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+    try std.testing.expect(std.mem.indexOf(u8, serialized, "Tom &amp; Jerry") != null);
+    try std.testing.expect(std.mem.indexOf(u8, serialized, "<empty/>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, serialized, "<![CDATA[raw]]>") != null);
+}
+
 test "xml strict mode requires one document element and whitespace outside it" {
     const a = std.testing.allocator;
     var validArena = std.heap.ArenaAllocator.init(a);

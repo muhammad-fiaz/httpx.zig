@@ -99,6 +99,34 @@ pub fn parse(headerValue: []const u8) ParseError!Context {
     };
 }
 
+/// Correlation ID utilities (`X-Correlation-ID` / `X-Request-ID`).
+pub const CorrelationId = struct {
+    pub const headerName = "X-Correlation-ID";
+    pub const altHeaderName = "X-Request-ID";
+    pub const formattedLen = 32;
+
+    /// Generates a cryptographically random 32-hex-character correlation ID.
+    pub fn generate(io: std.Io, out: *[CorrelationId.formattedLen]u8) []const u8 {
+        var raw: [16]u8 = undefined;
+        io.random(&raw);
+        const hex = std.fmt.bytesToHex(raw, .lower);
+        @memcpy(out, &hex);
+        return out[0..CorrelationId.formattedLen];
+    }
+
+    /// Extracts a correlation ID from `headers` (prefers `X-Correlation-ID`,
+    /// then `X-Request-ID`, then `traceparent`).
+    pub fn extractFromHeaders(headers: anytype) ?[]const u8 {
+        var fallback: ?[]const u8 = null;
+        for (headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, CorrelationId.headerName) and h.value.len > 0) return h.value;
+            if (fallback == null and std.ascii.eqlIgnoreCase(h.name, altHeaderName) and h.value.len > 0) fallback = h.value;
+            if (fallback == null and std.ascii.eqlIgnoreCase(h.name, "traceparent") and h.value.len > 0) fallback = h.value;
+        }
+        return fallback;
+    }
+};
+
 test "w3c traceparent roundtrips and rejects invalid inputs" {
     const raw = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
     const ctx = try parse(raw);
@@ -113,4 +141,19 @@ test "w3c traceparent roundtrips and rejects invalid inputs" {
     try std.testing.expectError(ParseError.InvalidParentId, parse("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01"));
     try std.testing.expectError(ParseError.InvalidLength, parse("00-abc"));
     try std.testing.expectError(ParseError.InvalidFormat, parse("00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01"));
+}
+
+test "CorrelationId generates 32-hex IDs and extracts from headers with precedence" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var buf: [CorrelationId.formattedLen]u8 = undefined;
+    const id = CorrelationId.generate(io, &buf);
+    try std.testing.expectEqual(@as(usize, 32), id.len);
+    try std.testing.expect(isLowerHex(id));
+
+    const H = struct { name: []const u8, value: []const u8 };
+    const hdrs = [_]H{
+        .{ .name = "X-Request-ID", .value = "req-1" },
+        .{ .name = "X-Correlation-ID", .value = "corr-2" },
+    };
+    try std.testing.expectEqualStrings("corr-2", CorrelationId.extractFromHeaders(&hdrs).?);
 }
