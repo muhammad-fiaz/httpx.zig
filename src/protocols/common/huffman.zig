@@ -14,7 +14,7 @@
 //! QPACK.
 
 const std = @import("std");
-pub const table = @import("huffmantable.zig");
+pub const table = @import("huffmanTable.zig");
 
 /// Huffman decoding errors.
 pub const Error = error{

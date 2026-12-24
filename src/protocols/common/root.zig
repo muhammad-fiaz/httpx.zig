@@ -6,7 +6,7 @@
 
 pub const integer = @import("integer.zig");
 pub const huffman = @import("huffman.zig");
-pub const huffmanTable = @import("huffmantable.zig");
+pub const huffmanTable = @import("huffmanTable.zig");
 
 test {
     _ = integer;
