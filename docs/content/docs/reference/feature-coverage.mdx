@@ -15,7 +15,7 @@ Compare `httpx.zig` (`v0.2.7`) with Zig's built-in `std.http` (`Zig 0.17.1`).
 ## TLS notes
 
 - `httpx.zig` implements native TLS 1.3 (`src/protocols/tls/tls13/`, RFC 8446) and native TLS 1.2 (`src/protocols/tls/tls12/`, RFC 5246) for both client and server on top of Zig's `std.crypto` primitives. Zig's standard library includes a TLS client only.
-- `tls.Client` and `tls.Server` negotiate versions via `minVersion` and `maxVersion` with single-socket TLS 1.2/1.3 dispatch, configurable `tls13CipherSuites` and `tls12CipherSuites`, ECDSA P-256/P-384, Ed25519, and RSA (PSS/PKCS#1 SHA-256/384/512) certificates, mTLS, ALPN, and automatic session ticket resumption. See [Native TLS 1.3 and TLS 1.2](/httpx.zig/docs/protocols/tls/).
+- `tls.Client` and `tls.Server` negotiate versions via `minVersion` and `maxVersion` with single-socket TLS 1.2/1.3 dispatch, configurable `tls13CipherSuites` and `tls12CipherSuites`, ECDSA P-256/P-384, Ed25519, and RSA (up to 4096-bit, PSS/PKCS#1 SHA-256/384/512) certificates, mTLS, ALPN, and automatic session ticket resumption. Functional interoperability is validated against Go `crypto/tls` (`1.27.5`) and OpenSSL (`4.1.0`), which is distinct from an independent cryptographic security audit. See [Native TLS 1.3 and TLS 1.2](/httpx.zig/docs/protocols/tls/).
 
 ## Related documentation
 

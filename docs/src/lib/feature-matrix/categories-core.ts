@@ -469,7 +469,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'tls-https',
     scope: 'both',
     libraries: {
-      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/tls13/server.zig'), 'PEM/DER/PKCS#12 for ECDSA P-256/P-384, Ed25519, and RSA (PSS/PKCS#1 SHA-256/384/512)'),
+      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/tls13/server.zig'), 'PEM/DER/PKCS#12 for ECDSA P-256/P-384, Ed25519, and RSA <= 4096-bit (PSS/PKCS#1 SHA-256/384/512)'),
       'std.http': no('Client-only trust bundle'),
     },
   },
