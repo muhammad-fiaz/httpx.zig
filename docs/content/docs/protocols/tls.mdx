@@ -93,6 +93,8 @@ The certificate module parses X.509 certificates and validates:
 
 `httpx.tls.trustStore` builds a trust store from DER or PEM roots (`TrustStore.addCertDer`, `addCertPem`). `httpx.tls.certificate.CertificateChain` exposes parsed chain entries.
 
+During a TLS handshake, verification checks the chain against the configured trust store, validity window, CA basic constraints, hostname/IP SANs, and signatures. Standalone OCSP response and Certificate Transparency SCT parsing helpers exist in `src/protocols/tls/common/ocsp.zig` and `src/protocols/tls/common/sct.zig`, but the handshake does not perform automatic live CRL or OCSP network revocation fetching.
+
 ## Session resumption and 0-RTT
 
 TLS 1.3 `NewSessionTicket` messages for AES-128-GCM/SHA-256, AES-256-GCM/SHA-384, and ChaCha20-Poly1305/SHA-256 are cached per host, port, and ALPN policy (`client.session`). Tickets for `TLS_AES_256_GCM_SHA384` carry a 48-byte SHA-384 PSK and are issued, captured, and resumed like SHA-256 tickets. Resumption uses PSK tickets, and early data is available when the ticket advertises `maxEarlyData`. The 0-RTT client early traffic secret uses the negotiated suite's hash: SHA-256 for 32-byte PSKs and SHA-384 for 48-byte PSKs. The client's `.earlyData` option controls 0-RTT, and `client.close()` releases idle pooled connections so the next connection can resume.
@@ -113,9 +115,9 @@ Native TLS 1.3 and TLS 1.2 handshakes, cipher suites, P-256/X25519/hybrid key ex
 
 ### Remaining limitations
 
-- **RSA key size and signing:** RSA keys above 4096 bits are not supported (`std.crypto.ff.Modulus(4096)`), and RSA private-key signing does not use CRT or multiplicative blinding.
-- **Revocation checking:** OCSP stapling and SCT parsing helpers are provided, but automatic live CRL/OCSP network revocation fetching is not performed during handshakes.
-- **Cryptographic assurance:** Functional interoperability testing against Go and OpenSSL verifies protocol compatibility, not formal cryptographic security. An independent cryptographic audit has not been performed.
+- **RSA key size and signing:** RSA keys are supported up to 4096 bits (`std.crypto.ff.Modulus(4096)`); keys larger than 4096 bits are rejected. RSA private-key signing (`src/protocols/tls/common/rsa.zig`) uses modular exponentiation over `(n, d)` without Chinese Remainder Theorem (CRT) parameters or multiplicative blinding.
+- **Certificate revocation:** OCSP stapling (`src/protocols/tls/common/ocsp.zig`) and SCT (`src/protocols/tls/common/sct.zig`) parsing helpers are provided, distinct from automatic live CRL or OCSP network fetching. During a TLS handshake, peer certificates are validated against the trust store (chain signatures, validity period, CA constraints, and hostname/IP SANs) without outbound CRL/OCSP queries or automatic staple enforcement.
+- **Independent cryptographic review:** Neither the native TLS 1.2 nor the native TLS 1.3 implementation has undergone an independent cryptographic security audit by a qualified external specialist. Interoperability tests against Go `crypto/tls` (`1.27.5`) and OpenSSL (`4.1.0`) validate functional protocol compatibility only and do not constitute a security audit.
 
 ## Low-level client API
 

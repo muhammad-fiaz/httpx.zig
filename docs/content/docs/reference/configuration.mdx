@@ -35,7 +35,14 @@ All options are anonymous struct literals passed at initialization or call time.
   </Tab>
 </Tabs>
 
-Per-request overrides: `method`, `headers`, `query`, `body`, `json`, `form`, `text`, `contentType`, `multipart`, `followRedirects`, `maxRedirects`, `allowLfLineEndings`, `httpVersion`, `http10`, `http11`, `http2`, `http3`, `tls`, `cookie`, `cache`, `basicAuth`, `bearerAuth`, `timeoutMs`, `maxResponseSize`, `maxRetries`, `retryMs`, `retryStatusCodes`, `retryUnsafeMethods`, `proxy`, `earlyData`, `cancel`.
+Per-request overrides: `method`, `headers`, `query`, `body`, `json`, `form`, `text`, `contentType`, `multipart`, `followRedirects`, `maxRedirects`, `allowLfLineEndings`, `httpVersion`, `http10`, `http11`, `http2`, `http3`, `tls`, `cookie`, `cache`, `basicAuth`, `bearerAuth`, `timeoutMs`, `maxResponseSize`, `maxRetries`, `retryMs`, `retryStatusCodes`, `retryUnsafeMethods`, `proxy`, `proxyChain`, `earlyData`, `cancel`.
+
+### TLS configuration notes
+
+- Native TLS defaults to `minVersion = .tls13`, `maxVersion = .tls13`, `verify = .caBundle`, and `allowTruncation = false`.
+- RSA keys are supported up to 4096 bits (`std.crypto.ff.Modulus(4096)`), and RSA private-key signing does not use CRT or multiplicative blinding.
+- Handshake verification checks chain signatures, validity window, CA constraints, and hostname/IP SANs against the trust store; OCSP/SCT parsing helpers are available separately, and automatic live CRL/OCSP revocation fetching is not performed during handshakes.
+- Neither the native TLS 1.2 nor TLS 1.3 engine has completed an independent cryptographic audit; see [Native TLS 1.3 and TLS 1.2](/httpx.zig/docs/protocols/tls/).
 
 ## Server and Web defaults
 
