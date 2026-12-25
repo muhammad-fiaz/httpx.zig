@@ -772,20 +772,48 @@ pub fn acceptWithClientHello(
         defer allocator.free(cvMsg.raw);
         if (cvMsg.msgType != .certificate_verify) return error.ClientCertificateInvalid;
         const cv = hs.decodeCertificateVerify(cvMsg.raw[4..]) catch return error.ClientCertificateInvalid;
-        if (cv.sigAlg == cipher.sigAlgEcdsaP256Sha256) {
+        if (cv.sigAlg == cipher.sigAlgEcdsaP256Sha256 or cv.sigAlg == cipher.sigAlgEcdsaP384Sha384) {
             var leaf = certMod.X509Certificate.parseDer(leafBytes) catch return error.ClientCertificateInvalid;
-            const pubKey = EcdsaP256.PublicKey.fromSec1(leaf.parsed.pubKey()) catch return error.ClientCertificateInvalid;
-            const cvSig = EcdsaP256.Signature.fromDer(cv.signature) catch return error.ClientCertificateInvalid;
-            var verifier = cvSig.verifier(pubKey) catch return error.ClientCertificateInvalid;
-            verifier.update(rawTranscript.items);
-            verifier.verify() catch return error.ClientCertificateInvalid;
-        } else if (cv.sigAlg == cipher.sigAlgEcdsaP384Sha384) {
-            var leaf = certMod.X509Certificate.parseDer(leafBytes) catch return error.ClientCertificateInvalid;
-            const pubKey = EcdsaP384.PublicKey.fromSec1(leaf.parsed.pubKey()) catch return error.ClientCertificateInvalid;
-            const cvSig = EcdsaP384.Signature.fromDer(cv.signature) catch return error.ClientCertificateInvalid;
-            var verifier = cvSig.verifier(pubKey) catch return error.ClientCertificateInvalid;
-            verifier.update(rawTranscript.items);
-            verifier.verify() catch return error.ClientCertificateInvalid;
+            const leafCurve = switch (leaf.parsed.pub_key_algo) {
+                .X9_62_id_ecPublicKey => |c| c,
+                else => return error.ClientCertificateInvalid,
+            };
+            const useSha384 = cv.sigAlg == cipher.sigAlgEcdsaP384Sha384;
+            switch (leafCurve) {
+                .X9_62_prime256v1 => {
+                    if (useSha384) {
+                        const Ecdsa256_384 = std.crypto.sign.ecdsa.Ecdsa(P256, std.crypto.hash.sha2.Sha384);
+                        const pubKey = Ecdsa256_384.PublicKey.fromSec1(leaf.parsed.pubKey()) catch return error.ClientCertificateInvalid;
+                        const cvSig = Ecdsa256_384.Signature.fromDer(cv.signature) catch return error.ClientCertificateInvalid;
+                        var verifier = cvSig.verifier(pubKey) catch return error.ClientCertificateInvalid;
+                        verifier.update(rawTranscript.items);
+                        verifier.verify() catch return error.ClientCertificateInvalid;
+                    } else {
+                        const pubKey = EcdsaP256.PublicKey.fromSec1(leaf.parsed.pubKey()) catch return error.ClientCertificateInvalid;
+                        const cvSig = EcdsaP256.Signature.fromDer(cv.signature) catch return error.ClientCertificateInvalid;
+                        var verifier = cvSig.verifier(pubKey) catch return error.ClientCertificateInvalid;
+                        verifier.update(rawTranscript.items);
+                        verifier.verify() catch return error.ClientCertificateInvalid;
+                    }
+                },
+                .secp384r1 => {
+                    if (useSha384) {
+                        const pubKey = EcdsaP384.PublicKey.fromSec1(leaf.parsed.pubKey()) catch return error.ClientCertificateInvalid;
+                        const cvSig = EcdsaP384.Signature.fromDer(cv.signature) catch return error.ClientCertificateInvalid;
+                        var verifier = cvSig.verifier(pubKey) catch return error.ClientCertificateInvalid;
+                        verifier.update(rawTranscript.items);
+                        verifier.verify() catch return error.ClientCertificateInvalid;
+                    } else {
+                        const Ecdsa384_256 = std.crypto.sign.ecdsa.Ecdsa(P384, std.crypto.hash.sha2.Sha256);
+                        const pubKey = Ecdsa384_256.PublicKey.fromSec1(leaf.parsed.pubKey()) catch return error.ClientCertificateInvalid;
+                        const cvSig = Ecdsa384_256.Signature.fromDer(cv.signature) catch return error.ClientCertificateInvalid;
+                        var verifier = cvSig.verifier(pubKey) catch return error.ClientCertificateInvalid;
+                        verifier.update(rawTranscript.items);
+                        verifier.verify() catch return error.ClientCertificateInvalid;
+                    }
+                },
+                else => return error.ClientCertificateInvalid,
+            }
         } else if (cv.sigAlg == cipher.sigAlgEd25519) {
             var leaf = certMod.X509Certificate.parseDer(leafBytes) catch return error.ClientCertificateInvalid;
             if (leaf.parsed.pub_key_algo != .curveEd25519) return error.ClientCertificateInvalid;

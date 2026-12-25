@@ -588,24 +588,56 @@ pub fn continueFromServerHello(
     defer allocator.free(skeMsg.raw);
     if (skeMsg.msgType != .server_key_exchange) return error.TlsHandshakeFailed;
     const ske = hs.decodeServerKeyExchange(skeMsg.raw[4..]) catch return error.TlsHandshakeFailed;
-    if (ske.sigAlg == cipher.sigAlgEcdsaP256Sha256) {
+    if (ske.sigAlg == cipher.sigAlgEcdsaP256Sha256 or ske.sigAlg == cipher.sigAlgEcdsaP384Sha384) {
         var leaf = certMod.X509Certificate.parseDer(ders[0]) catch return error.TlsHandshakeFailed;
-        const leafPub = EcdsaP256.PublicKey.fromSec1(leaf.parsed.pubKey()) catch return error.CertificateSignatureInvalid;
-        const sig = EcdsaP256.Signature.fromDer(ske.signature) catch return error.CertificateSignatureInvalid;
-        var verifier = sig.verifier(leafPub) catch return error.CertificateSignatureInvalid;
-        verifier.update(&clientRandom);
-        verifier.update(&sh.random);
-        verifier.update(ske.params);
-        verifier.verify() catch return error.CertificateSignatureInvalid;
-    } else if (ske.sigAlg == cipher.sigAlgEcdsaP384Sha384) {
-        var leaf = certMod.X509Certificate.parseDer(ders[0]) catch return error.TlsHandshakeFailed;
-        const leafPub = EcdsaP384.PublicKey.fromSec1(leaf.parsed.pubKey()) catch return error.CertificateSignatureInvalid;
-        const sig = EcdsaP384.Signature.fromDer(ske.signature) catch return error.CertificateSignatureInvalid;
-        var verifier = sig.verifier(leafPub) catch return error.CertificateSignatureInvalid;
-        verifier.update(&clientRandom);
-        verifier.update(&sh.random);
-        verifier.update(ske.params);
-        verifier.verify() catch return error.CertificateSignatureInvalid;
+        const curve = switch (leaf.parsed.pub_key_algo) {
+            .X9_62_id_ecPublicKey => |c| c,
+            else => return error.CertificateSignatureInvalid,
+        };
+        const useSha384 = ske.sigAlg == cipher.sigAlgEcdsaP384Sha384;
+        switch (curve) {
+            .X9_62_prime256v1 => {
+                if (useSha384) {
+                    const Ecdsa256_384 = std.crypto.sign.ecdsa.Ecdsa(P256, std.crypto.hash.sha2.Sha384);
+                    const leafPub = Ecdsa256_384.PublicKey.fromSec1(leaf.parsed.pubKey()) catch return error.CertificateSignatureInvalid;
+                    const sig = Ecdsa256_384.Signature.fromDer(ske.signature) catch return error.CertificateSignatureInvalid;
+                    var verifier = sig.verifier(leafPub) catch return error.CertificateSignatureInvalid;
+                    verifier.update(&clientRandom);
+                    verifier.update(&sh.random);
+                    verifier.update(ske.params);
+                    verifier.verify() catch return error.CertificateSignatureInvalid;
+                } else {
+                    const leafPub = EcdsaP256.PublicKey.fromSec1(leaf.parsed.pubKey()) catch return error.CertificateSignatureInvalid;
+                    const sig = EcdsaP256.Signature.fromDer(ske.signature) catch return error.CertificateSignatureInvalid;
+                    var verifier = sig.verifier(leafPub) catch return error.CertificateSignatureInvalid;
+                    verifier.update(&clientRandom);
+                    verifier.update(&sh.random);
+                    verifier.update(ske.params);
+                    verifier.verify() catch return error.CertificateSignatureInvalid;
+                }
+            },
+            .secp384r1 => {
+                if (useSha384) {
+                    const leafPub = EcdsaP384.PublicKey.fromSec1(leaf.parsed.pubKey()) catch return error.CertificateSignatureInvalid;
+                    const sig = EcdsaP384.Signature.fromDer(ske.signature) catch return error.CertificateSignatureInvalid;
+                    var verifier = sig.verifier(leafPub) catch return error.CertificateSignatureInvalid;
+                    verifier.update(&clientRandom);
+                    verifier.update(&sh.random);
+                    verifier.update(ske.params);
+                    verifier.verify() catch return error.CertificateSignatureInvalid;
+                } else {
+                    const Ecdsa384_256 = std.crypto.sign.ecdsa.Ecdsa(P384, std.crypto.hash.sha2.Sha256);
+                    const leafPub = Ecdsa384_256.PublicKey.fromSec1(leaf.parsed.pubKey()) catch return error.CertificateSignatureInvalid;
+                    const sig = Ecdsa384_256.Signature.fromDer(ske.signature) catch return error.CertificateSignatureInvalid;
+                    var verifier = sig.verifier(leafPub) catch return error.CertificateSignatureInvalid;
+                    verifier.update(&clientRandom);
+                    verifier.update(&sh.random);
+                    verifier.update(ske.params);
+                    verifier.verify() catch return error.CertificateSignatureInvalid;
+                }
+            },
+            else => return error.CertificateSignatureInvalid,
+        }
     } else if (ske.sigAlg == cipher.sigAlgEd25519) {
         var leaf = certMod.X509Certificate.parseDer(ders[0]) catch return error.TlsHandshakeFailed;
         if (leaf.parsed.pub_key_algo != .curveEd25519) return error.CertificateSignatureInvalid;
