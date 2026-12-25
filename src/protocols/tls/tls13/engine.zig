@@ -425,6 +425,18 @@ pub const Engine = struct {
     /// TLS 1.2 cipher suite wire codes advertised alongside TLS 1.3 suites
     /// when `allowTls12Fallback` is true.
     tls12FallbackSuites: []const u16 = &DEFAULT_TLS12_FALLBACK_SUITES,
+    /// Client-side flags requesting OCSP stapling and CT SCTs in ClientHello.
+    requestOcspStaple: bool = false,
+    requestSct: bool = false,
+    /// Server-side DER OCSP response and serialized CT SCT list to staple on leaf cert.
+    ocspResponseDer: ?[]const u8 = null,
+    sctListBytes: ?[]const u8 = null,
+    /// Set by `negotiateClientHello` when the peer requested OCSP stapling or SCTs.
+    peerRequestsOcsp: bool = false,
+    peerRequestsSct: bool = false,
+    /// Captured stapled OCSP DER and CT SCT list from peer's leaf CertificateEntry.
+    stapledOcspDer: ?[]u8 = null,
+    peerSctList: ?[]u8 = null,
 
     /// RFC 5077 ticket to include in the combined TLS 1.3/TLS 1.2 ClientHello
     /// when `allowTls12Fallback` is enabled. Null advertises an empty
@@ -586,6 +598,14 @@ pub const Engine = struct {
         if (self.sniHostname) |sni| {
             self.allocator.free(sni);
             self.sniHostname = null;
+        }
+        if (self.stapledOcspDer) |ocspDer| {
+            self.allocator.free(ocspDer);
+            self.stapledOcspDer = null;
+        }
+        if (self.peerSctList) |sctList| {
+            self.allocator.free(sctList);
+            self.peerSctList = null;
         }
         if (self.negotiatedAlpn) |alpn| {
             self.allocator.free(alpn);
@@ -833,6 +853,8 @@ pub const Engine = struct {
             .alpnProtocols = alpnProtocols,
             .serverName = serverName,
             .quicTransportParams = quicTransportParams,
+            .requestOcspStaple = quicTransportParams == null and self.requestOcspStaple,
+            .requestSct = quicTransportParams == null and self.requestSct,
         };
 
         const encoded = try ch.encode(self.allocator);
@@ -1244,6 +1266,8 @@ pub const Engine = struct {
         self.peerOffersRsaPss256 = false;
         self.peerOffersRsaPss384 = false;
         self.peerOffersRsaPss512 = false;
+        self.peerRequestsOcsp = false;
+        self.peerRequestsSct = false;
         self.peerSupportsX25519 = false;
         self.peerSupportsP256 = false;
         self.peerP256Key = null;
@@ -1373,6 +1397,10 @@ pub const Engine = struct {
                         if (group == @backingInt(handshakeMod.NamedGroup.secp256r1)) self.peerSupportsP256 = true;
                     }
                 }
+            } else if (extType == @backingInt(handshakeMod.ExtensionType.status_request)) {
+                if (data.len >= 1 and data[0] == 1) self.peerRequestsOcsp = true;
+            } else if (extType == @backingInt(handshakeMod.ExtensionType.signed_certificate_timestamp)) {
+                self.peerRequestsSct = true;
             }
             // All other extensions are skipped (middlebox compat, versions, SNI...).
 
@@ -1628,6 +1656,33 @@ pub const Engine = struct {
             const extLen: usize = (@as(usize, msg[pos]) << 8) | msg[pos + 1];
             pos += 2;
             if (pos + extLen > listEnd) return error.ProtocolViolation;
+            // Parse leaf certificate extensions for stapled OCSP response (RFC 8446 §4.4.2.1)
+            // and Certificate Transparency SCTs (RFC 6962).
+            if (ders.items.len == 1 and extLen > 0) {
+                var ep: usize = pos;
+                const eEnd = pos + extLen;
+                while (ep + 4 <= eEnd) {
+                    const et = std.mem.readInt(u16, msg[ep..][0..2], .big);
+                    const el: usize = (@as(usize, msg[ep + 2]) << 8) | msg[ep + 3];
+                    ep += 4;
+                    if (ep + el > eEnd) return error.ProtocolViolation;
+                    const ed = msg[ep..][0..el];
+                    if (et == @backingInt(handshakeMod.ExtensionType.status_request)) {
+                        // CertificateStatus: status_type(1=ocsp) + u24 response_len + response_der
+                        if (ed.len >= 4 and ed[0] == 1) {
+                            const rLen: usize = (@as(usize, ed[1]) << 16) | (@as(usize, ed[2]) << 8) | ed[3];
+                            if (4 + rLen == ed.len) {
+                                if (self.stapledOcspDer) |old| self.allocator.free(old);
+                                self.stapledOcspDer = try self.allocator.dupe(u8, ed[4..][0..rLen]);
+                            }
+                        }
+                    } else if (et == @backingInt(handshakeMod.ExtensionType.signed_certificate_timestamp)) {
+                        if (self.peerSctList) |old| self.allocator.free(old);
+                        self.peerSctList = try self.allocator.dupe(u8, ed);
+                    }
+                    ep += el;
+                }
+            }
             pos += extLen;
         }
         self.transcript.feed(msg);
@@ -2172,13 +2227,42 @@ pub const Engine = struct {
                 if (certs.items.len > 0) {
                     var listBuf = std.ArrayList(u8).empty;
                     defer listBuf.deinit(self.allocator);
-                    for (certs.items) |der| {
+                    for (certs.items, 0..) |der, certIdx| {
                         const len: u24 = @intCast(der.len);
                         try listBuf.append(self.allocator, @intCast((len >> 16) & 0xFF));
                         try listBuf.append(self.allocator, @intCast((len >> 8) & 0xFF));
                         try listBuf.append(self.allocator, @intCast(len & 0xFF));
                         try listBuf.appendSlice(self.allocator, der);
-                        try listBuf.appendSlice(self.allocator, &.{ 0x00, 0x00 }); // empty extensions
+                        var entryExts = std.ArrayList(u8).empty;
+                        defer entryExts.deinit(self.allocator);
+                        if (certIdx == 0) {
+                            if (self.peerRequestsOcsp) {
+                                if (self.ocspResponseDer) |ocspDer| {
+                                    const bodyLen: usize = 4 + ocspDer.len;
+                                    if (bodyLen <= std.math.maxInt(u16)) {
+                                        try entryExts.appendSlice(self.allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, @backingInt(handshakeMod.ExtensionType.status_request))));
+                                        try entryExts.appendSlice(self.allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, @intCast(bodyLen))));
+                                        try entryExts.append(self.allocator, 0x01); // status_type = ocsp
+                                        const rLen: u24 = @intCast(ocspDer.len);
+                                        try entryExts.append(self.allocator, @intCast((rLen >> 16) & 0xFF));
+                                        try entryExts.append(self.allocator, @intCast((rLen >> 8) & 0xFF));
+                                        try entryExts.append(self.allocator, @intCast(rLen & 0xFF));
+                                        try entryExts.appendSlice(self.allocator, ocspDer);
+                                    }
+                                }
+                            }
+                            if (self.peerRequestsSct) {
+                                if (self.sctListBytes) |sctBytes| {
+                                    if (sctBytes.len <= std.math.maxInt(u16)) {
+                                        try entryExts.appendSlice(self.allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, @backingInt(handshakeMod.ExtensionType.signed_certificate_timestamp))));
+                                        try entryExts.appendSlice(self.allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, @intCast(sctBytes.len))));
+                                        try entryExts.appendSlice(self.allocator, sctBytes);
+                                    }
+                                }
+                            }
+                        }
+                        try listBuf.appendSlice(self.allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, @intCast(entryExts.items.len))));
+                        try listBuf.appendSlice(self.allocator, entryExts.items);
                     }
                     const total: u24 = @intCast(listBuf.items.len);
                     try certBody.append(self.allocator, @intCast((total >> 16) & 0xFF));

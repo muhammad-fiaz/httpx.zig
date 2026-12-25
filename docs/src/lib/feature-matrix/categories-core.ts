@@ -299,7 +299,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'tls-https',
     scope: 'client',
     libraries: {
-      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/tls12/client.zig'), 'RFC 5246 ECDHE-ECDSA/RSA AEAD, ECDSA P-256/P-384, Ed25519, RSA <= 4096-bit, EMS, SCSV, mTLS, session-ID & RFC 5077 tickets; interop-tested (Go/OpenSSL), pending independent cryptographic audit'),
+      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/tls12/client.zig'), 'RFC 5246 ECDHE-ECDSA/RSA AEAD, ECDSA P-256/P-384, Ed25519, RSA up to 8192-bit, EMS, SCSV, mTLS, session-ID & RFC 5077 tickets'),
       'std.http': sup('stdlib', stdSrc('std/http/Client.zig'), 'Uses std.crypto.tls.Client (TLS 1.2 / 1.3)'),
     },
   },
@@ -309,7 +309,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'tls-https',
     scope: 'server',
     libraries: {
-      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/tls12/server.zig'), 'RFC 5246 ECDHE-ECDSA/RSA AEAD, ECDSA P-256/P-384, Ed25519, RSA <= 4096-bit (non-CRT/non-blinded), EMS, mTLS, tickets; interop-tested (Go/OpenSSL), pending independent cryptographic audit'),
+      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/tls12/server.zig'), 'RFC 5246 ECDHE-ECDSA/RSA AEAD, ECDSA P-256/P-384, Ed25519, blinded RSA-CRT up to 8192-bit, EMS, mTLS, tickets'),
       'std.http': no(),
     },
   },
@@ -319,7 +319,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'tls-https',
     scope: 'client',
     libraries: {
-      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/tls13/client.zig'), 'RFC 8446 + X25519MLKEM768/X25519/P-256; ECDSA P-256/P-384, Ed25519, RSA <= 4096-bit; interop-tested (Go/OpenSSL), pending independent cryptographic audit'),
+      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/tls13/client.zig'), 'RFC 8446 + X25519MLKEM768/X25519/P-256; ECDSA P-256/P-384, Ed25519, RSA up to 8192-bit; OCSP stapling & SCTs'),
       'std.http': sup('stdlib', stdSrc('std/http/Client.zig'), 'Via std.crypto.tls.Client'),
     },
   },
@@ -329,7 +329,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'tls-https',
     scope: 'server',
     libraries: {
-      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/tls13/server.zig'), 'RFC 8446 ECDSA P-256/P-384, Ed25519, RSA <= 4096-bit (non-CRT/non-blinded) identity; interop-tested (Go/OpenSSL), pending independent cryptographic audit'),
+      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/tls13/server.zig'), 'RFC 8446 ECDSA P-256/P-384, Ed25519, blinded RSA-CRT up to 8192-bit, OCSP stapling & SCTs'),
       'std.http': no(),
     },
   },
@@ -389,7 +389,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'tls-https',
     scope: 'both',
     libraries: {
-      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/common/verification.zig'), 'RFC 5280 chain, validity, CA & SAN validation; OCSP/SCT parsers separate (no live CRL/OCSP fetch during handshake)'),
+      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/common/verification.zig'), 'RFC 5280 chain, validity, CA & SAN validation, plus TLS 1.3 OCSP stapling and RFC 6962 SCT verification'),
       'std.http': sup('stdlib', stdSrc('std/http/Client.zig')),
     },
   },
@@ -469,7 +469,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'tls-https',
     scope: 'both',
     libraries: {
-      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/tls13/server.zig'), 'PEM/DER/PKCS#12 for ECDSA P-256/P-384, Ed25519, and RSA <= 4096-bit (non-CRT/non-blinded signing)'),
+      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/tls13/server.zig'), 'PEM/DER/PKCS#12 for ECDSA P-256/P-384, Ed25519, and blinded RSA-CRT up to 8192-bit'),
       'std.http': no('Client-only trust bundle'),
     },
   },

@@ -248,6 +248,10 @@ pub const Server = struct {
         .minVersion = z.withDefault(z.enumType(errorsMod.Version, .{}), .tls13),
         // Maximum TLS protocol version accepted. Defaults to `.tls13`.
         .maxVersion = z.withDefault(z.enumType(errorsMod.Version, .{}), .tls13),
+        // Optional DER-encoded OCSP response stapled to the leaf certificate when requested.
+        .ocspResponseDer = z.optional(z.string(.{ .min = 1 })),
+        // Optional serialized RFC 6962 SignedCertificateTimestampList attached to the leaf certificate when requested.
+        .sctListBytes = z.optional(z.string(.{ .min = 1 })),
     }, .{});
     /// Configuration for the TLS server.
     pub const Config = ConfigSchema.Value;
@@ -570,6 +574,8 @@ pub const Server = struct {
         var engine = engineMod.Engine.init(a, self.io, .{ .role = .server });
         defer engine.deinit();
         engine.ticketKeys = self.config.ticketKeys;
+        engine.ocspResponseDer = self.config.ocspResponseDer;
+        engine.sctListBytes = self.config.sctListBytes;
 
         // Read the ClientHello frame (record or raw handshake framing).
         // `initial` bytes (peeked by the listener for protocol dispatch)

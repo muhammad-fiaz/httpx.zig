@@ -630,15 +630,15 @@ pub fn acceptWithClientHello(
             skeSig = sigBuf[0..n];
         } else if (ch.sigRsaPkcs1Sha256) {
             skeSigAlg = cipher.sigAlgRsaPkcs1Sha256;
-            const n = rsaMod.signPkcs1(rk, .sha256, content, &sigBuf) catch return error.TlsHandshakeFailed;
+            const n = rsaMod.signPkcs1(rk, .sha256, content, io, &sigBuf) catch return error.TlsHandshakeFailed;
             skeSig = sigBuf[0..n];
         } else if (ch.sigRsaPkcs1Sha384) {
             skeSigAlg = cipher.sigAlgRsaPkcs1Sha384;
-            const n = rsaMod.signPkcs1(rk, .sha384, content, &sigBuf) catch return error.TlsHandshakeFailed;
+            const n = rsaMod.signPkcs1(rk, .sha384, content, io, &sigBuf) catch return error.TlsHandshakeFailed;
             skeSig = sigBuf[0..n];
         } else if (ch.sigRsaPkcs1Sha512) {
             skeSigAlg = cipher.sigAlgRsaPkcs1Sha512;
-            const n = rsaMod.signPkcs1(rk, .sha512, content, &sigBuf) catch return error.TlsHandshakeFailed;
+            const n = rsaMod.signPkcs1(rk, .sha512, content, io, &sigBuf) catch return error.TlsHandshakeFailed;
             skeSig = sigBuf[0..n];
         } else return error.TlsHandshakeFailed;
     } else if (edKpOpt) |edKp| {

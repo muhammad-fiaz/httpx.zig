@@ -1,8 +1,9 @@
 //! Native RSA signing and verification for TLS 1.2 and TLS 1.3.
 //!
-//! Uses `std.crypto.ff` modular exponentiation for private-key operations and
-//! `std.crypto.Certificate.rsa` for public-key verification. Private keys stay
-//! in fixed-size stack buffers and are zeroed on `deinit`.
+//! Uses `std.crypto.ff` constant-time Montgomery modular arithmetic for RSA-CRT
+//! private-key signing with CSPRNG multiplicative blinding and Bellcore
+//! fault-attack verification, plus public-key verification for keys up to 8192
+//! bits. Private keys stay in fixed-size stack buffers and are zeroed on `deinit`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -11,26 +12,49 @@ const Rsa = std.crypto.Certificate.rsa;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Sha384 = std.crypto.hash.sha2.Sha384;
 const Sha512 = std.crypto.hash.sha2.Sha512;
-const Modulus = std.crypto.ff.Modulus(4096);
+const Modulus = std.crypto.ff.Modulus(8192);
+const HalfModulus = std.crypto.ff.Modulus(4096);
+const BigUint = std.crypto.ff.Uint(8192);
+const HalfUint = std.crypto.ff.Uint(4096);
 
-/// Maximum supported RSA modulus size in bytes.
-pub const max_modulus_len = 512;
-const max_bits = max_modulus_len * 8;
+/// Maximum supported RSA modulus size in bytes (8192 bits).
+pub const max_modulus_len = 1024;
+const max_prime_len = 512;
+const max_pubexp_len = 16;
 
 /// Hash algorithm used with RSA signatures.
 pub const HashAlg = enum { sha256, sha384, sha512 };
 
-/// Parsed RSA private key. Holds big-endian modulus and private exponent.
+/// Parsed RSA private key with full PKCS#1 CRT parameters.
 pub const PrivateKey = struct {
     n_buf: [max_modulus_len]u8 = @splat(0),
+    e_buf: [max_pubexp_len]u8 = @splat(0),
     d_buf: [max_modulus_len]u8 = @splat(0),
+    p_buf: [max_prime_len]u8 = @splat(0),
+    q_buf: [max_prime_len]u8 = @splat(0),
+    dp_buf: [max_prime_len]u8 = @splat(0),
+    dq_buf: [max_prime_len]u8 = @splat(0),
+    qinv_buf: [max_prime_len]u8 = @splat(0),
     n_len: usize = 0,
+    e_len: usize = 0,
     d_len: usize = 0,
+    p_len: usize = 0,
+    q_len: usize = 0,
+    dp_len: usize = 0,
+    dq_len: usize = 0,
+    qinv_len: usize = 0,
+    has_crt: bool = false,
 
-    /// Zeroes the private key material.
+    /// Zeroes all private key material.
     pub fn deinit(self: *PrivateKey) void {
         std.crypto.secureZero(u8, &self.n_buf);
+        std.crypto.secureZero(u8, &self.e_buf);
         std.crypto.secureZero(u8, &self.d_buf);
+        std.crypto.secureZero(u8, &self.p_buf);
+        std.crypto.secureZero(u8, &self.q_buf);
+        std.crypto.secureZero(u8, &self.dp_buf);
+        std.crypto.secureZero(u8, &self.dq_buf);
+        std.crypto.secureZero(u8, &self.qinv_buf);
         self.* = undefined;
     }
 
@@ -44,8 +68,33 @@ pub const PrivateKey = struct {
         return self.n_buf[max_modulus_len - self.n_len ..];
     }
 
+    /// Big-endian public exponent bytes.
+    pub fn publicExponent(self: *const PrivateKey) []const u8 {
+        return self.e_buf[max_pubexp_len - self.e_len ..];
+    }
+
     fn exponent(self: *const PrivateKey) []const u8 {
         return self.d_buf[max_modulus_len - self.d_len ..];
+    }
+
+    fn prime1(self: *const PrivateKey) []const u8 {
+        return self.p_buf[max_prime_len - self.p_len ..];
+    }
+
+    fn prime2(self: *const PrivateKey) []const u8 {
+        return self.q_buf[max_prime_len - self.q_len ..];
+    }
+
+    fn exponent1(self: *const PrivateKey) []const u8 {
+        return self.dp_buf[max_prime_len - self.dp_len ..];
+    }
+
+    fn exponent2(self: *const PrivateKey) []const u8 {
+        return self.dq_buf[max_prime_len - self.dq_len ..];
+    }
+
+    fn coefficient(self: *const PrivateKey) []const u8 {
+        return self.qinv_buf[max_prime_len - self.qinv_len ..];
     }
 };
 
@@ -88,12 +137,44 @@ fn parsePkcs1(der: []const u8, out: *PrivateKey) !void {
     const e = try readPositiveInt(seq, n.next);
     const d = try readPositiveInt(seq, e.next);
     if (n.bytes.len < 64 or n.bytes.len > max_modulus_len or d.bytes.len > max_modulus_len) return error.InvalidKey;
+    if (e.bytes.len == 0 or e.bytes.len > max_pubexp_len) return error.InvalidKey;
     if (n.bytes[n.bytes.len - 1] & 1 == 0) return error.InvalidKey;
 
     out.n_len = n.bytes.len;
     @memcpy(out.n_buf[max_modulus_len - n.bytes.len ..], n.bytes);
+    out.e_len = e.bytes.len;
+    @memcpy(out.e_buf[max_pubexp_len - e.bytes.len ..], e.bytes);
     out.d_len = d.bytes.len;
     @memcpy(out.d_buf[max_modulus_len - d.bytes.len ..], d.bytes);
+
+    // Parse CRT parameters (p, q, dp, dq, qinv) when present in PKCS#1.
+    if (d.next < seq.len) {
+        const p = readPositiveInt(seq, d.next) catch return;
+        const q = readPositiveInt(seq, p.next) catch return;
+        const dp = readPositiveInt(seq, q.next) catch return;
+        const dq = readPositiveInt(seq, dp.next) catch return;
+        const qinv = readPositiveInt(seq, dq.next) catch return;
+        if (p.bytes.len > 0 and p.bytes.len <= max_prime_len and
+            q.bytes.len > 0 and q.bytes.len <= max_prime_len and
+            dp.bytes.len > 0 and dp.bytes.len <= max_prime_len and
+            dq.bytes.len > 0 and dq.bytes.len <= max_prime_len and
+            qinv.bytes.len > 0 and qinv.bytes.len <= max_prime_len and
+            (p.bytes[p.bytes.len - 1] & 1) == 1 and
+            (q.bytes[q.bytes.len - 1] & 1) == 1)
+        {
+            out.p_len = p.bytes.len;
+            @memcpy(out.p_buf[max_prime_len - p.bytes.len ..], p.bytes);
+            out.q_len = q.bytes.len;
+            @memcpy(out.q_buf[max_prime_len - q.bytes.len ..], q.bytes);
+            out.dp_len = dp.bytes.len;
+            @memcpy(out.dp_buf[max_prime_len - dp.bytes.len ..], dp.bytes);
+            out.dq_len = dq.bytes.len;
+            @memcpy(out.dq_buf[max_prime_len - dq.bytes.len ..], dq.bytes);
+            out.qinv_len = qinv.bytes.len;
+            @memcpy(out.qinv_buf[max_prime_len - qinv.bytes.len ..], qinv.bytes);
+            out.has_crt = true;
+        }
+    }
 }
 
 fn parseDerKey(der: []const u8, out: *PrivateKey) !void {
@@ -120,17 +201,23 @@ fn parseDerKey(der: []const u8, out: *PrivateKey) !void {
 /// or raw DER (PKCS#1 or PKCS#8).
 pub fn parsePrivateKey(allocator: Allocator, input: []const u8) !PrivateKey {
     var key: PrivateKey = .{};
-    errdefer std.crypto.secureZero(u8, &key.n_buf);
+    errdefer key.deinit();
     if (std.mem.indexOf(u8, input, "-----BEGIN") != null) {
         if (std.mem.indexOf(u8, input, "RSA PRIVATE KEY") != null) {
             const der = certMod.decodePemBlock(allocator, input, "RSA PRIVATE KEY") catch return error.InvalidKey;
-            defer allocator.free(der);
+            defer {
+                std.crypto.secureZero(u8, der);
+                allocator.free(der);
+            }
             try parseDerKey(der, &key);
             return key;
         }
         if (std.mem.indexOf(u8, input, "PRIVATE KEY") != null) {
             const der = certMod.decodePemBlock(allocator, input, "PRIVATE KEY") catch return error.InvalidKey;
-            defer allocator.free(der);
+            defer {
+                std.crypto.secureZero(u8, der);
+                allocator.free(der);
+            }
             try parseDerKey(der, &key);
             return key;
         }
@@ -140,12 +227,108 @@ pub fn parsePrivateKey(allocator: Allocator, input: []const u8) !PrivateKey {
     return key;
 }
 
-fn privateOp(key: *const PrivateKey, em: []const u8, out: []u8) !void {
+/// Computes `prime - 2` in big-endian bytes for Fermat modular inversion (`r^(p-2) mod p`).
+fn primeMinusTwo(prime: []const u8, out: *[max_prime_len]u8) ![]const u8 {
+    if (prime.len == 0 or prime.len > max_prime_len) return error.SignFailed;
+    @memcpy(out[0..prime.len], prime);
+    var borrow: u16 = 2;
+    var i: usize = prime.len;
+    while (i > 0) {
+        i -= 1;
+        const cur: i32 = @as(i32, out[i]) - @as(i32, borrow);
+        if (cur < 0) {
+            out[i] = @intCast(cur + 256);
+            borrow = 1;
+        } else {
+            out[i] = @intCast(cur);
+            borrow = 0;
+            break;
+        }
+    }
+    if (borrow != 0) return error.SignFailed;
+    return out[0..prime.len];
+}
+
+/// Blinded constant-time modular exponentiation modulo prime `prime` using
+/// CSPRNG multiplicative blinding `r` and Fermat inverse `r^(prime-2) mod prime`.
+fn blindedCrtPow(
+    mod_prime: HalfModulus,
+    prime_bytes: []const u8,
+    exp_bytes: []const u8,
+    pub_exp: []const u8,
+    msg_fe: HalfModulus.Fe,
+    io: std.Io,
+) !HalfModulus.Fe {
+    var r_bytes: [max_prime_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &r_bytes);
+    var r_fe: HalfModulus.Fe = mod_prime.one();
+    var attempts: usize = 0;
+    while (attempts < 16) : (attempts += 1) {
+        io.randomSecure(r_bytes[0..prime_bytes.len]) catch return error.SignFailed;
+        const r_uint = HalfUint.fromBytes(r_bytes[0..prime_bytes.len], .big) catch continue;
+        const cand = mod_prime.reduce(r_uint);
+        if (!cand.isZero() and !HalfModulus.Fe.eql(cand, mod_prime.one())) {
+            r_fe = cand;
+            break;
+        }
+    } else return error.SignFailed;
+
+    var pm2_buf: [max_prime_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &pm2_buf);
+    const pm2 = try primeMinusTwo(prime_bytes, &pm2_buf);
+
+    const r_inv = mod_prime.powWithEncodedExponent(r_fe, pm2, .big) catch return error.SignFailed;
+    const blind = mod_prime.powWithEncodedPublicExponent(r_fe, pub_exp, .big) catch return error.SignFailed;
+    const blinded_msg = mod_prime.mul(msg_fe, blind);
+    const blinded_sig = mod_prime.powWithEncodedExponent(blinded_msg, exp_bytes, .big) catch return error.SignFailed;
+    return mod_prime.mul(blinded_sig, r_inv);
+}
+
+fn privateOp(key: *const PrivateKey, em: []const u8, io: std.Io, out: []u8) !void {
     if (em.len != key.n_len or out.len < key.n_len) return error.InvalidKey;
-    const mod = Modulus.fromBytes(key.modulus(), .big) catch return error.SignFailed;
-    const base = Modulus.Fe.fromBytes(mod, em, .big) catch return error.SignFailed;
-    const sig = mod.powWithEncodedExponent(base, key.exponent(), .big) catch return error.SignFailed;
-    sig.toBytes(out[0..key.n_len], .big) catch return error.SignFailed;
+    const mod_n = Modulus.fromBytes(key.modulus(), .big) catch return error.SignFailed;
+    const em_fe = Modulus.Fe.fromBytes(mod_n, em, .big) catch return error.SignFailed;
+
+    var sig_fe: Modulus.Fe = undefined;
+    if (key.has_crt) {
+        const mod_p = HalfModulus.fromBytes(key.prime1(), .big) catch return error.SignFailed;
+        const mod_q = HalfModulus.fromBytes(key.prime2(), .big) catch return error.SignFailed;
+        const em_uint = BigUint.fromBytes(em, .big) catch return error.SignFailed;
+
+        const mp = mod_p.reduce(em_uint);
+        const mq = mod_q.reduce(em_uint);
+
+        const sp = try blindedCrtPow(mod_p, key.prime1(), key.exponent1(), key.publicExponent(), mp, io);
+        const sq = try blindedCrtPow(mod_q, key.prime2(), key.exponent2(), key.publicExponent(), mq, io);
+
+        var sq_bytes: [max_prime_len]u8 = undefined;
+        defer std.crypto.secureZero(u8, &sq_bytes);
+        sq.toBytes(sq_bytes[0..key.q_len], .big) catch return error.SignFailed;
+        const sq_uint = HalfUint.fromBytes(sq_bytes[0..key.q_len], .big) catch return error.SignFailed;
+        const sq_mod_p = mod_p.reduce(sq_uint);
+
+        const diff = mod_p.sub(sp, sq_mod_p);
+        const qinv_fe = HalfModulus.Fe.fromBytes(mod_p, key.coefficient(), .big) catch return error.SignFailed;
+        const h = mod_p.mul(qinv_fe, diff);
+
+        var h_bytes: [max_prime_len]u8 = undefined;
+        defer std.crypto.secureZero(u8, &h_bytes);
+        h.toBytes(h_bytes[0..key.p_len], .big) catch return error.SignFailed;
+
+        // Garner recombination: s = sq + h * q (guaranteed < n).
+        const sq_n = Modulus.Fe.fromBytes(mod_n, sq_bytes[0..key.q_len], .big) catch return error.SignFailed;
+        const h_n = Modulus.Fe.fromBytes(mod_n, h_bytes[0..key.p_len], .big) catch return error.SignFailed;
+        const q_n = Modulus.Fe.fromBytes(mod_n, key.prime2(), .big) catch return error.SignFailed;
+        sig_fe = mod_n.add(sq_n, mod_n.mul(h_n, q_n));
+    } else {
+        sig_fe = mod_n.powWithEncodedExponent(em_fe, key.exponent(), .big) catch return error.SignFailed;
+    }
+
+    // Bellcore fault-attack check: verify s^e == em (mod n) before returning.
+    const verified = mod_n.powWithEncodedPublicExponent(sig_fe, key.publicExponent(), .big) catch return error.SignFailed;
+    if (!Modulus.Fe.eql(verified, em_fe)) return error.SignFailed;
+
+    sig_fe.toBytes(out[0..key.n_len], .big) catch return error.SignFailed;
 }
 
 fn pkcs1Prefix(comptime Hash: type) []const u8 {
@@ -157,7 +340,7 @@ fn pkcs1Prefix(comptime Hash: type) []const u8 {
     };
 }
 
-fn signPkcs1With(comptime Hash: type, key: *const PrivateKey, msg: []const u8, out: *[max_modulus_len]u8) !usize {
+fn signPkcs1With(comptime Hash: type, key: *const PrivateKey, msg: []const u8, io: std.Io, out: *[max_modulus_len]u8) !usize {
     const k = key.n_len;
     const prefix = pkcs1Prefix(Hash);
     const tLen = prefix.len + Hash.digest_length;
@@ -171,16 +354,16 @@ fn signPkcs1With(comptime Hash: type, key: *const PrivateKey, msg: []const u8, o
     em[2 + psLen] = 0x00;
     @memcpy(em[3 + psLen ..][0..prefix.len], prefix);
     Hash.hash(msg, em[3 + psLen + prefix.len ..][0..Hash.digest_length], .{});
-    try privateOp(key, em, out);
+    try privateOp(key, em, io, out);
     return k;
 }
 
-/// Signs `msg` with RSASSA-PKCS1-v1_5 and the selected hash.
-pub fn signPkcs1(key: *const PrivateKey, alg: HashAlg, msg: []const u8, out: *[max_modulus_len]u8) !usize {
+/// Signs `msg` with RSASSA-PKCS1-v1_5 and the selected hash using blinded RSA-CRT.
+pub fn signPkcs1(key: *const PrivateKey, alg: HashAlg, msg: []const u8, io: std.Io, out: *[max_modulus_len]u8) !usize {
     return switch (alg) {
-        .sha256 => signPkcs1With(Sha256, key, msg, out),
-        .sha384 => signPkcs1With(Sha384, key, msg, out),
-        .sha512 => signPkcs1With(Sha512, key, msg, out),
+        .sha256 => signPkcs1With(Sha256, key, msg, io, out),
+        .sha384 => signPkcs1With(Sha384, key, msg, io, out),
+        .sha512 => signPkcs1With(Sha512, key, msg, io, out),
     };
 }
 
@@ -203,7 +386,7 @@ fn mgf1(comptime Hash: type, out: []u8, seed: []const u8) void {
     }
 }
 
-fn signPssWith(comptime Hash: type, key: *const PrivateKey, msg: []const u8, salt: []const u8, out: *[max_modulus_len]u8) !usize {
+fn signPssWith(comptime Hash: type, key: *const PrivateKey, msg: []const u8, salt: []const u8, io: std.Io, out: *[max_modulus_len]u8) !usize {
     const k = key.n_len;
     const hLen = Hash.digest_length;
     if (salt.len != hLen or k < hLen + hLen + 2) return error.SignFailed;
@@ -245,11 +428,11 @@ fn signPssWith(comptime Hash: type, key: *const PrivateKey, msg: []const u8, sal
     @memcpy(em[db_len..][0..hLen], &h);
     em[emLen - 1] = 0xbc;
 
-    try privateOp(key, em, out);
+    try privateOp(key, em, io, out);
     return k;
 }
 
-/// Signs `msg` with RSASSA-PSS (salt length equals the hash length).
+/// Signs `msg` with RSASSA-PSS (salt length equals the hash length) using blinded RSA-CRT.
 pub fn signPss(key: *const PrivateKey, alg: HashAlg, msg: []const u8, io: std.Io, out: *[max_modulus_len]u8) !usize {
     var salt: [64]u8 = undefined;
     const sLen: usize = switch (alg) {
@@ -259,9 +442,9 @@ pub fn signPss(key: *const PrivateKey, alg: HashAlg, msg: []const u8, io: std.Io
     };
     io.randomSecure(salt[0..sLen]) catch return error.SignFailed;
     return switch (alg) {
-        .sha256 => signPssWith(Sha256, key, msg, salt[0..32], out),
-        .sha384 => signPssWith(Sha384, key, msg, salt[0..48], out),
-        .sha512 => signPssWith(Sha512, key, msg, salt[0..64], out),
+        .sha256 => signPssWith(Sha256, key, msg, salt[0..32], io, out),
+        .sha384 => signPssWith(Sha384, key, msg, salt[0..48], io, out),
+        .sha512 => signPssWith(Sha512, key, msg, salt[0..64], io, out),
     };
 }
 
@@ -277,7 +460,71 @@ fn loadPublicKey(leafDer: []const u8) !PubKeyParts {
     return .{ .modulus = parts.modulus, .exponent = parts.exponent };
 }
 
-/// Verifies an RSASSA-PSS signature with the RSA public key in `leafDer`.
+fn verifyPssLarge(comptime Hash: type, modulus: []const u8, exp: []const u8, msg: []const u8, sig: []const u8) !void {
+    const k = modulus.len;
+    const hLen = Hash.digest_length;
+    if (k < hLen + hLen + 2 or k > max_modulus_len or sig.len != k) return error.InvalidSignature;
+    const mod_n = Modulus.fromBytes(modulus, .big) catch return error.InvalidSignature;
+    const s_fe = Modulus.Fe.fromBytes(mod_n, sig, .big) catch return error.InvalidSignature;
+    const em_fe = mod_n.powWithEncodedPublicExponent(s_fe, exp, .big) catch return error.InvalidSignature;
+    var em_buf: [max_modulus_len]u8 = undefined;
+    em_fe.toBytes(em_buf[0..k], .big) catch return error.InvalidSignature;
+    const em = em_buf[0..k];
+    if (em[k - 1] != 0xbc) return error.InvalidSignature;
+    const modBits = (k - 1) * 8 + (8 - @as(usize, @clz(modulus[0])));
+    const emBits = modBits - 1;
+    const zero_bits = 8 * k - emBits;
+    if (zero_bits > 0 and (em[0] >> @intCast(8 - zero_bits)) != 0) return error.InvalidSignature;
+    const db_len = k - hLen - 1;
+    const h = em[db_len..][0..hLen];
+    var db_buf: [max_modulus_len]u8 = undefined;
+    const db = db_buf[0..db_len];
+    @memcpy(db, em[0..db_len]);
+    var mask_buf: [max_modulus_len]u8 = undefined;
+    const mask = mask_buf[0..db_len];
+    mgf1(Hash, mask, h);
+    for (db, mask) |*d, m| d.* ^= m;
+    if (zero_bits > 0) db[0] &= @as(u8, 0xff) >> @intCast(zero_bits);
+    const ps_len = db_len - hLen - 1;
+    for (db[0..ps_len]) |b| if (b != 0) return error.InvalidSignature;
+    if (db[ps_len] != 0x01) return error.InvalidSignature;
+    const salt = db[ps_len + 1 ..][0..hLen];
+    var m_hash: [hLen]u8 = undefined;
+    Hash.hash(msg, &m_hash, .{});
+    var m_prime: [8 + hLen + hLen]u8 = undefined;
+    @memset(m_prime[0..8], 0);
+    @memcpy(m_prime[8..][0..hLen], &m_hash);
+    @memcpy(m_prime[8 + hLen ..][0..hLen], salt);
+    var h_expected: [hLen]u8 = undefined;
+    Hash.hash(&m_prime, &h_expected, .{});
+    if (!std.crypto.timing_safe.eql([hLen]u8, h[0..hLen].*, h_expected)) return error.InvalidSignature;
+}
+
+fn verifyPkcs1Large(comptime Hash: type, modulus: []const u8, exp: []const u8, msg: []const u8, sig: []const u8) !void {
+    const k = modulus.len;
+    const prefix = pkcs1Prefix(Hash);
+    const tLen = prefix.len + Hash.digest_length;
+    if (k < tLen + 11 or k > max_modulus_len or sig.len != k) return error.InvalidSignature;
+    const mod_n = Modulus.fromBytes(modulus, .big) catch return error.InvalidSignature;
+    const s_fe = Modulus.Fe.fromBytes(mod_n, sig, .big) catch return error.InvalidSignature;
+    const em_fe = mod_n.powWithEncodedPublicExponent(s_fe, exp, .big) catch return error.InvalidSignature;
+    var em_buf: [max_modulus_len]u8 = undefined;
+    em_fe.toBytes(em_buf[0..k], .big) catch return error.InvalidSignature;
+    var expected_buf: [max_modulus_len]u8 = undefined;
+    const expected = expected_buf[0..k];
+    expected[0] = 0x00;
+    expected[1] = 0x01;
+    const psLen = k - tLen - 3;
+    @memset(expected[2 .. 2 + psLen], 0xff);
+    expected[2 + psLen] = 0x00;
+    @memcpy(expected[3 + psLen ..][0..prefix.len], prefix);
+    Hash.hash(msg, expected[3 + psLen + prefix.len ..][0..Hash.digest_length], .{});
+    var diff: u8 = 0;
+    for (em_buf[0..k], expected) |a, b| diff |= a ^ b;
+    if (diff != 0) return error.InvalidSignature;
+}
+
+/// Verifies an RSASSA-PSS signature with the RSA public key in `leafDer` (up to 8192-bit).
 pub fn verifyPss(leafDer: []const u8, msg: []const u8, sig: []const u8, alg: HashAlg) !void {
     const comps = try loadPublicKey(leafDer);
     switch (comps.modulus.len) {
@@ -291,11 +538,15 @@ pub fn verifyPss(leafDer: []const u8, msg: []const u8, sig: []const u8, alg: Has
                 .sha512 => Rsa.PSSSignature.verify(modulus_len, sig_arr, msg, pk, Sha512) catch return error.InvalidSignature,
             }
         },
-        else => return error.InvalidSignature,
+        else => switch (alg) {
+            .sha256 => try verifyPssLarge(Sha256, comps.modulus, comps.exponent, msg, sig),
+            .sha384 => try verifyPssLarge(Sha384, comps.modulus, comps.exponent, msg, sig),
+            .sha512 => try verifyPssLarge(Sha512, comps.modulus, comps.exponent, msg, sig),
+        },
     }
 }
 
-/// Verifies an RSASSA-PKCS1-v1_5 signature with the RSA public key in `leafDer`.
+/// Verifies an RSASSA-PKCS1-v1_5 signature with the RSA public key in `leafDer` (up to 8192-bit).
 pub fn verifyPkcs1(leafDer: []const u8, msg: []const u8, sig: []const u8, alg: HashAlg) !void {
     const comps = try loadPublicKey(leafDer);
     switch (comps.modulus.len) {
@@ -309,7 +560,11 @@ pub fn verifyPkcs1(leafDer: []const u8, msg: []const u8, sig: []const u8, alg: H
                 .sha512 => Rsa.PKCS1v1_5Signature.verify(modulus_len, sig_arr, msg, pk, Sha512) catch return error.InvalidSignature,
             }
         },
-        else => return error.InvalidSignature,
+        else => switch (alg) {
+            .sha256 => try verifyPkcs1Large(Sha256, comps.modulus, comps.exponent, msg, sig),
+            .sha384 => try verifyPkcs1Large(Sha384, comps.modulus, comps.exponent, msg, sig),
+            .sha512 => try verifyPkcs1Large(Sha512, comps.modulus, comps.exponent, msg, sig),
+        },
     }
 }
 
@@ -322,7 +577,7 @@ pub fn certificateHasRsaKey(leafDer: []const u8) bool {
     };
 }
 
-test "RSA private key signs and public key verifies PKCS1 and PSS" {
+test "RSA private key signs with blinded CRT and public key verifies PKCS1 and PSS" {
     const allocator = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const certPem = @embedFile("../testdata/localhostRsaCert.pem");
@@ -330,6 +585,7 @@ test "RSA private key signs and public key verifies PKCS1 and PSS" {
 
     var key = try parsePrivateKey(allocator, keyPem);
     defer key.deinit();
+    try std.testing.expect(key.has_crt);
     try std.testing.expect(key.modulusLen() == 256 or key.modulusLen() == 384 or key.modulusLen() == 512);
 
     var leafChain = try certMod.parseCertificateChainPem(allocator, certPem);
@@ -338,7 +594,7 @@ test "RSA private key signs and public key verifies PKCS1 and PSS" {
 
     var sig: [max_modulus_len]u8 = undefined;
     const msg = "httpx native rsa test message";
-    const pkLen = try signPkcs1(&key, .sha256, msg, &sig);
+    const pkLen = try signPkcs1(&key, .sha256, msg, io, &sig);
     try verifyPkcs1(leafChain.certs[0], msg, sig[0..pkLen], .sha256);
     try std.testing.expectError(error.InvalidSignature, verifyPkcs1(leafChain.certs[0], "wrong", sig[0..pkLen], .sha256));
 
@@ -352,6 +608,6 @@ test "RSA private key signs and public key verifies PKCS1 and PSS" {
     const pss512Len = try signPss(&key, .sha512, msg, io, &sig);
     try verifyPss(leafChain.certs[0], msg, sig[0..pss512Len], .sha512);
 
-    const pk512Len = try signPkcs1(&key, .sha512, msg, &sig);
+    const pk512Len = try signPkcs1(&key, .sha512, msg, io, &sig);
     try verifyPkcs1(leafChain.certs[0], msg, sig[0..pk512Len], .sha512);
 }

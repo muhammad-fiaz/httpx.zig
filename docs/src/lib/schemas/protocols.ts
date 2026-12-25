@@ -191,6 +191,24 @@ export interface TlsClientConfig {
    */
   tls12CipherSuites?: string[];
   /**
+   * Requests OCSP stapling (`status_request`, RFC 6066/8446) in ClientHello.
+   * @defaultValue true
+   * @remarks `bool`
+   */
+  requestOcspStaple?: boolean;
+  /**
+   * Fails the handshake if the server does not staple a valid fresh OCSP response.
+   * @defaultValue false
+   * @remarks `bool`
+   */
+  requireOcspStaple?: boolean;
+  /**
+   * Requests Certificate Transparency SCTs (`signed_certificate_timestamp`, RFC 6962) in ClientHello.
+   * @defaultValue true
+   * @remarks `bool`
+   */
+  requestSct?: boolean;
+  /**
    * Underlying transport mode (`.auto`, etc.). `allowTruncation` and `session`/`captureSession` are accepted on per-connection `ConnectOptions`.
    * @defaultValue .auto
    * @remarks `Transport`
@@ -274,12 +292,24 @@ export interface TlsServerConfig {
    */
   minVersion?: 'tls12' | 'tls13';
   /**
-   * Maximum TLS protocol version accepted. Defaults to TLS 1.3.
+   * Maximum TLS protocol version accepted. Defaults to `.tls13`.
    * @defaultValue .tls13
    * @remarks `Version`
    * @fumadocsType `.tls12 | .tls13`
    */
   maxVersion?: 'tls12' | 'tls13';
+  /**
+   * Optional DER-encoded OCSP response stapled to the leaf certificate when requested by the client.
+   * @defaultValue null
+   * @remarks `?[]const u8`
+   */
+  ocspResponseDer?: string | null;
+  /**
+   * Optional serialized RFC 6962 `SignedCertificateTimestampList` attached to the leaf certificate when requested.
+   * @defaultValue null
+   * @remarks `?[]const u8`
+   */
+  sctListBytes?: string | null;
 }
 
 export interface FtpClientOptions {

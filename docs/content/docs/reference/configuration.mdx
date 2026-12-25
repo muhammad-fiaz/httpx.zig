@@ -39,10 +39,9 @@ Per-request overrides: `method`, `headers`, `query`, `body`, `json`, `form`, `te
 
 ### TLS configuration notes
 
-- Native TLS defaults to `minVersion = .tls13`, `maxVersion = .tls13`, `verify = .caBundle`, and `allowTruncation = false`.
-- RSA keys are supported up to 4096 bits (`std.crypto.ff.Modulus(4096)`), and RSA private-key signing does not use CRT or multiplicative blinding.
-- Handshake verification checks chain signatures, validity window, CA constraints, and hostname/IP SANs against the trust store; OCSP/SCT parsing helpers are available separately, and automatic live CRL/OCSP revocation fetching is not performed during handshakes.
-- Neither the native TLS 1.2 nor TLS 1.3 engine has completed an independent cryptographic audit; see [Native TLS 1.3 and TLS 1.2](/httpx.zig/docs/protocols/tls/).
+- Native TLS defaults to `minVersion = .tls13`, `maxVersion = .tls13`, `verify = .caBundle`, `allowTruncation = false`, `requestOcspStaple = true`, and `requestSct = true`.
+- RSA keys up to 8192 bits are supported with constant-time RSA-CRT signing, CSPRNG multiplicative blinding, and Bellcore fault-attack verification (`src/protocols/tls/common/rsa.zig`).
+- Handshake verification checks chain signatures, validity window, CA constraints, hostname/IP SANs, stapled OCSP responses (enforce strictly with `requireOcspStaple = true`), and SCT lists; see [Native TLS 1.3 and TLS 1.2](/httpx.zig/docs/protocols/tls/).
 
 ## Server and Web defaults
 

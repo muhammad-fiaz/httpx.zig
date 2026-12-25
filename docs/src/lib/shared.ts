@@ -15,7 +15,7 @@ export const docsBaseRoute = `${basePath}${docsRoute}`;
 export const docsImageRoute = '/og/docs';
 
 export const appDescription =
-  'Native Zig HTTP/1.0, HTTP/1.1, HTTP/2, and HTTP/3 client and server library with TLS 1.3, QUIC, connection pooling, REST/OpenAPI, GraphQL, and WebSockets.';
+  'Native Zig HTTP/1.0, HTTP/1.1, HTTP/2, and HTTP/3 client and server library with TLS 1.2, TLS 1.3, QUIC, connection pooling, REST/OpenAPI, GraphQL, and WebSockets.';
 
 export const gitConfig = {
   user: 'muhammad-fiaz',
@@ -32,15 +32,24 @@ export const author = {
   linkedin: 'https://www.linkedin.com/in/muhammad-fiaz-/',
   x: 'https://x.com/muhammadfiaz_',
   handle: '@muhammadfiaz_',
-  sponsor: 'https://github.com/sponsors/muhammad-fiaz/',
+  sponsor: 'https://github.com/sponsors/muhammad-fiaz',
 } as const;
 
-// Verified analytics & advertising IDs preserved from the prior repository configuration.
+// Google Analytics and Google Tag Manager IDs
+export const GA_ID = 'G-6BVYCRK57P';
+export const GTM_ID = 'GTM-P4M9T8ZR';
+
+// Google AdSense Client ID
+export const ADSENSE_CLIENT_ID = 'ca-pub-2040560600290490';
+
+// Microsoft Clarity Project ID
+export const CLARITY_ID = 'z5vdzih779';
+
 export const analytics = {
-  gaId: 'G-6BVYCRK57P',
-  gtmId: 'GTM-P4M9T8ZR',
-  adsenseClientId: 'ca-pub-2040560600290490',
-  clarityId: 'z5vdzih779',
+  gaId: GA_ID,
+  gtmId: GTM_ID,
+  adsenseClientId: ADSENSE_CLIENT_ID,
+  clarityId: CLARITY_ID,
 } as const;
 
 /**
@@ -95,6 +104,7 @@ export const defaultKeywords = [
   'HTTP/2 Zig',
   'HTTP/3 Zig',
   'QUIC Zig',
+  'TLS 1.2 Zig',
   'TLS 1.3 Zig',
   'WebSocket Zig',
   'OpenAPI Zig',
@@ -107,7 +117,7 @@ const sectionKeywords: Record<string, string[]> = {
   fundamentals: ['Zig allocator', 'std.Io', 'error handling', 'request lifecycle', 'architecture'],
   client: ['HTTP client', 'connection pool', 'DNS cache', 'caching', 'RFC 9111', 'redirects', 'retries', 'cookies', 'downloads', 'proxy', 'mTLS', 'mock testing', 'WebSocket', 'SSE'],
   server: ['HTTP server', 'typed router', 'middleware', 'REST API', 'OpenAPI 3.1', 'GraphQL', 'WebSocket', 'SSE', 'static files', 'SPA', 'templates'],
-  protocols: ['HTTP/1.1', 'HTTP/2', 'HTTP/3', 'QUIC', 'QPACK', 'HPACK', 'TLS 1.3', 'FTP', 'FTPS', 'RPC', 'gRPC', 'gRPC-Web', 'ConnectRPC', 'JSON-RPC', 'tRPC', 'XML-RPC', 'WebTransport'],
+  protocols: ['HTTP/1.1', 'HTTP/2', 'HTTP/3', 'QUIC', 'QPACK', 'HPACK', 'TLS 1.2', 'TLS 1.3', 'FTP', 'FTPS', 'RPC', 'gRPC', 'gRPC-Web', 'ConnectRPC', 'JSON-RPC', 'tRPC', 'XML-RPC', 'WebTransport'],
   networking: ['TCP', 'UDP', 'DNS', 'SOCKS4', 'SOCKS5', 'signals', 'concurrency'],
   parsing: ['HTML DOM', 'XML', 'CSS selectors', 'RSS', 'Atom', 'robots.txt', 'sitemap', 'gzip', 'brotli', 'zstd'],
   security: ['CORS', 'CSRF', 'security headers', 'Helmet', 'rate limiting', 'TLS verification', 'webhooks', 'HMAC-SHA256'],

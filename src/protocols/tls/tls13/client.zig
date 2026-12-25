@@ -21,6 +21,8 @@ const recordMod = @import("record.zig");
 const alpnMod = @import("../common/alpn.zig");
 const certMod = @import("../common/certificate.zig");
 const keyMod = @import("../common/key.zig");
+const ocspMod = @import("../common/ocsp.zig");
+const sctMod = @import("../common/sct.zig");
 const verifyMod = @import("../common/verification.zig");
 const trustStoreMod = @import("../common/trust.zig");
 const clockMod = @import("../../../common/root.zig").clock;
@@ -371,6 +373,12 @@ pub const Client = struct {
         .tls13CipherSuites = z.withDefault(z.array(z.enumType(handshakeMod.ClientHello.CipherSuite, .{}), .{}), &engineMod.TLS_CIPHER_SUITES),
         // Ordered AEAD cipher suite list offered for TLS 1.2 connections.
         .tls12CipherSuites = z.withDefault(z.array(z.enumType(tls12Cipher.CipherSuite, .{}), .{}), &tls12Cipher.DEFAULT_SUITES),
+        // Requests OCSP stapling (RFC 6066/8446) in ClientHello. Defaults to `true`.
+        .requestOcspStaple = z.withDefault(z.boolean(.{}), true),
+        // Fails the handshake when the server does not staple a valid fresh OCSP response.
+        .requireOcspStaple = z.withDefault(z.boolean(.{}), false),
+        // Requests Certificate Transparency SCTs (RFC 6962) in ClientHello. Defaults to `true`.
+        .requestSct = z.withDefault(z.boolean(.{}), true),
     }, .{});
     /// Client-side TLS configuration. `.{}` is a safe default: system
     /// trust, `h2`+`http/1.1` ALPN, no client identity. All slices are
@@ -414,6 +422,12 @@ pub const Client = struct {
         .allowTruncation = z.withDefault(z.boolean(.{}), false),
         // Optional per-handshake read/write timeout in milliseconds.
         .handshakeTimeoutMs = z.optional(z.integer(u32, .{})),
+        // Overrides `Config.requestOcspStaple`; `null` inherits it.
+        .requestOcspStaple = z.optional(z.boolean(.{})),
+        // Overrides `Config.requireOcspStaple`; `null` inherits it.
+        .requireOcspStaple = z.optional(z.boolean(.{})),
+        // Overrides `Config.requestSct`; `null` inherits it.
+        .requestSct = z.optional(z.boolean(.{})),
     }, .{});
     /// Per-connection overrides. Every field is optional: null inherits the
     /// corresponding `Config` value (explicit values win per field only).
@@ -692,7 +706,7 @@ pub const Client = struct {
         }
 
         const allowTls12 = minVersion == .tls12 and maxVersion == .tls13;
-        var backend = try self.connectNativeOrTls12(socket, host, verify, caPem, alpnList, opts.session, opts.tls12Session, opts.captureSession, idChain, idKeyDer, allowTls12, opts.tls13CipherSuites orelse self.config.tls13CipherSuites, opts.tls12CipherSuites orelse self.config.tls12CipherSuites, effCertPem, effKeyPem, opts.allowTruncation);
+        var backend = try self.connectNativeOrTls12(socket, host, verify, caPem, alpnList, opts.session, opts.tls12Session, opts.captureSession, idChain, idKeyDer, allowTls12, opts.tls13CipherSuites orelse self.config.tls13CipherSuites, opts.tls12CipherSuites orelse self.config.tls12CipherSuites, effCertPem, effKeyPem, opts.allowTruncation, opts.requestOcspStaple orelse self.config.requestOcspStaple, opts.requireOcspStaple orelse self.config.requireOcspStaple, opts.requestSct orelse self.config.requestSct);
         errdefer switch (backend) {
             .native => |*t| t.deinit(),
             .tls12 => |*t| t.deinit(),
@@ -767,12 +781,17 @@ pub const Client = struct {
         effCertPem: ?[]const u8,
         effKeyPem: ?[]const u8,
         allowTruncation: bool,
+        requestOcspStaple: bool,
+        requireOcspStaple: bool,
+        requestSct: bool,
     ) !Connection.Backend {
         const a = self.allocator;
 
         var engine = engineMod.Engine.init(a, self.io, .{ .role = .client });
         defer engine.deinit();
         engine.allowTls12Fallback = allowTls12;
+        engine.requestOcspStaple = requestOcspStaple;
+        engine.requestSct = requestSct;
         if (tls13Suites.len > 0) engine.tls13CipherSuites = tls13Suites;
         var tls12WireBuf: [16]u16 = undefined;
         if (allowTls12 and tls12Suites.len > 0) {
@@ -931,6 +950,22 @@ pub const Client = struct {
         const resumed = engine.resumptionPsk != null;
         if (!resumed) {
             try self.verifyServerChain(verify, caPem, host, certDers.items);
+            if (verify != .none) {
+                if (engine.stapledOcspDer) |ocspDer| {
+                    var parsedOcsp = ocspMod.parseOcspResponse(a, ocspDer) catch return error.TlsHandshakeFailed;
+                    defer parsedOcsp.deinit();
+                    const nowSec: i64 = @divFloor(clockMod.millisNow(self.io), 1000);
+                    if (!parsedOcsp.isAllGood() or !parsedOcsp.isFresh(nowSec)) {
+                        return error.TlsHandshakeFailed;
+                    }
+                } else if (requireOcspStaple) {
+                    return error.TlsHandshakeFailed;
+                }
+                if (engine.peerSctList) |sctBytes| {
+                    const parsedScts = sctMod.parseSctList(a, sctBytes) catch return error.TlsHandshakeFailed;
+                    a.free(parsedScts);
+                }
+            }
         } else if (certDers.items.len != 0) {
             return error.TlsHandshakeFailed;
         }
@@ -2514,4 +2549,141 @@ test "tls.Client serves concurrent connects from one owner" {
     for (&threads) |*th| th.* = try std.Thread.spawn(.{}, Worker.run, .{ &owner, ctx.io, port, &fails });
     for (&threads) |*th| th.join();
     try std.testing.expectEqual(@as(usize, 0), fails.load(.seq_cst));
+}
+
+test "tls.Client validates stapled OCSP response and SCT list over loopback" {
+    if (builtin.single_threaded) return;
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    // Minimal valid DER OCSPResponse (status=good, thisUpdate=2026-01-01, no nextUpdate)
+    const goodOcsp = [_]u8{
+        0x30, 0x51,
+        0x0A, 0x01,
+        0x00, 0xA0,
+        0x4C, 0x30,
+        0x4A, 0x06,
+        0x08, 0x2B,
+        0x06, 0x01,
+        0x05, 0x05,
+        0x07, 0x30,
+        0x01, 0x04,
+        0x3E, 0x30,
+        0x3C, 0x30,
+        0x3A, 0x82,
+        0x04, 0x01,
+        0x02, 0x03,
+        0x04, 0x18,
+        0x0F, '2',
+        '0',  '2',
+        '6',  '0',
+        '1',  '0',
+        '1',  '0',
+        '0',  '0',
+        '0',  '0',
+        '0',  'Z',
+        0x30, 0x21,
+        0x30, 0x1F,
+        0x30, 0x0A,
+        0x06, 0x01,
+        0x00, 0x04,
+        0x00, 0x04,
+        0x00, 0x02,
+        0x01, 0x42,
+        0x80, 0x00,
+        0x18, 0x0F,
+        '2',  '0',
+        '2',  '6',
+        '0',  '1',
+        '0',  '1',
+        '0',  '0',
+        '0',  '0',
+        '0',  '0',
+        'Z',
+    };
+    var revokedOcsp = goodOcsp;
+    revokedOcsp[64] = 0x81; // [1] IMPLICIT -> revoked
+
+    // Valid RFC 6962 SCT list containing 1 SCT
+    var sctList: [53]u8 = @splat(0);
+    std.mem.writeInt(u16, sctList[0..2], 51, .big); // list len
+    std.mem.writeInt(u16, sctList[2..4], 49, .big); // sct len
+    sctList[4] = 0; // v1
+    @memset(sctList[5..37], 0x42); // logId
+    std.mem.writeInt(u64, sctList[37..45], 1700000000000, .big); // timestampMs
+    std.mem.writeInt(u16, sctList[45..47], 0, .big); // ext len
+    sctList[47] = 4; // sha256
+    sctList[48] = 3; // ecdsa
+    std.mem.writeInt(u16, sctList[49..51], 2, .big); // sig len
+    sctList[51] = 0xDE;
+    sctList[52] = 0xAD;
+
+    const Acceptor = struct {
+        fn run(lst: *tcp.Listener, io2: std.Io, srv: *serverMod.Server) void {
+            var sock = lst.accept(io2) catch return;
+            defer sock.close();
+            var conn = srv.accept(&sock) catch return;
+            defer conn.deinit();
+            var buf: [8]u8 = undefined;
+            _ = conn.read(&buf) catch return;
+            conn.writeAll("ok") catch return;
+        }
+    };
+
+    // 1. Valid OCSP staple + SCT accepted with requireOcspStaple = true
+    {
+        var listener = try tcp.Listener.bind(ctx.io, 0);
+        defer listener.close(ctx.io);
+        var srv = try serverMod.Server.init(a, ctx.io, .{
+            .certificatePem = testCertPem,
+            .privateKeyPem = testKeyPem,
+            .ocspResponseDer = &goodOcsp,
+            .sctListBytes = &sctList,
+        });
+        defer srv.deinit();
+        const th = try std.Thread.spawn(.{}, Acceptor.run, .{ &listener, ctx.io, &srv });
+        defer th.join();
+
+        var cli = try Client.init(a, ctx.io, .{
+            .verify = .caBundle,
+            .caPem = testCertPem,
+            .requestOcspStaple = true,
+            .requireOcspStaple = true,
+            .requestSct = true,
+        });
+        defer cli.deinit();
+        var sock = try tcp.connect(ctx.io, "127.0.0.1", listener.localPort());
+        defer sock.close();
+        var conn = try cli.connect(&sock, "127.0.0.1", .{});
+        defer conn.deinit();
+        try conn.writeAll("hi");
+        var reply: [4]u8 = undefined;
+        const n = try conn.read(&reply);
+        try std.testing.expectEqualStrings("ok", reply[0..n]);
+    }
+
+    // 2. Revoked OCSP staple rejected by client
+    {
+        var listener = try tcp.Listener.bind(ctx.io, 0);
+        defer listener.close(ctx.io);
+        var srv = try serverMod.Server.init(a, ctx.io, .{
+            .certificatePem = testCertPem,
+            .privateKeyPem = testKeyPem,
+            .ocspResponseDer = &revokedOcsp,
+        });
+        defer srv.deinit();
+        const th = try std.Thread.spawn(.{}, Acceptor.run, .{ &listener, ctx.io, &srv });
+        defer th.join();
+
+        var cli = try Client.init(a, ctx.io, .{
+            .verify = .caBundle,
+            .caPem = testCertPem,
+            .requestOcspStaple = true,
+        });
+        defer cli.deinit();
+        var sock = try tcp.connect(ctx.io, "127.0.0.1", listener.localPort());
+        defer sock.close();
+        try std.testing.expectError(error.TlsHandshakeFailed, cli.connect(&sock, "127.0.0.1", .{}));
+    }
 }

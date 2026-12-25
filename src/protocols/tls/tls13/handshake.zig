@@ -178,6 +178,10 @@ pub const ClientHello = struct {
     /// `null` omits the extension; an empty slice advertises support for a
     /// new ticket; non-empty bytes offer a cached ticket.
     tls12SessionTicket: ?[]const u8 = null,
+    /// Requests OCSP stapling via `status_request` (RFC 6066 §8 / RFC 8446 §4.4.2.1).
+    requestOcspStaple: bool = false,
+    /// Requests Certificate Transparency SCTs via `signed_certificate_timestamp` (RFC 6962).
+    requestSct: bool = false,
 
     pub const CipherSuite = tls.CipherSuite;
     /// Key share entry record.
@@ -287,6 +291,18 @@ pub const ClientHello = struct {
             try exts.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, @intCast(alpnBody.items.len + 2))));
             try exts.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, @intCast(alpnBody.items.len))));
             try exts.appendSlice(allocator, alpnBody.items);
+        }
+
+        // status_request (OCSP stapling, RFC 6066 §8): status_type=1, empty responder_id_list, empty request_extensions.
+        if (self.requestOcspStaple) {
+            try exts.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, @backingInt(ExtensionType.status_request))));
+            try exts.appendSlice(allocator, &.{ 0x00, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00 });
+        }
+
+        // signed_certificate_timestamp (RFC 6962): empty extension body in ClientHello.
+        if (self.requestSct) {
+            try exts.appendSlice(allocator, &std.mem.toBytes(std.mem.nativeToBig(u16, @backingInt(ExtensionType.signed_certificate_timestamp))));
+            try exts.appendSlice(allocator, &.{ 0x00, 0x00 });
         }
 
         // QUIC transport parameters (RFC 9001 Section 7.4, ext 57):

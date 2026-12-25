@@ -110,8 +110,8 @@ export function baseOptions(): BaseLayoutProps {
             icon: <Zap />,
           },
           {
-            text: 'TLS 1.3 & mTLS',
-            description: 'X.509 verification, custom CA stores, ALPN, client certs, and PSK tickets.',
+            text: 'TLS 1.2 / 1.3 & mTLS',
+            description: 'Native TLS 1.2/1.3, X.509 verification, custom CA stores, ALPN, mTLS, and tickets.',
             url: withBase('/docs/protocols/tls/'),
             icon: <Lock />,
           },

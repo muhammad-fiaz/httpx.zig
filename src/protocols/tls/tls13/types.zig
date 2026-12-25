@@ -29,9 +29,11 @@ pub const HandshakeType = enum(u8) {
 /// TLS extension types (RFC 8446 Section 4.2, RFC 6066, RFC 7301, RFC 9001).
 pub const ExtensionType = enum(u16) {
     server_name = 0,
+    status_request = 5,
     supported_groups = 10,
     signature_algorithms = 13,
     application_layer_protocol_negotiation = 16,
+    signed_certificate_timestamp = 18,
     pre_shared_key = 41,
     early_data = 42,
     supported_versions = 43,
