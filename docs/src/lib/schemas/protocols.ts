@@ -179,6 +179,18 @@ export interface TlsClientConfig {
    */
   alpn?: string[];
   /**
+   * Ordered AEAD cipher suites offered for TLS 1.3 connections.
+   * @defaultValue &.{ .AES_128_GCM_SHA256, .AES_256_GCM_SHA384, .CHACHA20_POLY1305_SHA256 }
+   * @remarks `[]const CipherSuite`
+   */
+  tls13CipherSuites?: string[];
+  /**
+   * Ordered AEAD cipher suites offered for TLS 1.2 connections (ECDHE-ECDSA and ECDHE-RSA).
+   * @defaultValue &tls12.cipher.DEFAULT_SUITES
+   * @remarks `[]const tls12.cipher.CipherSuite`
+   */
+  tls12CipherSuites?: string[];
+  /**
    * Underlying transport mode (`.auto`, etc.). `allowTruncation` and `session`/`captureSession` are accepted on per-connection `ConnectOptions`.
    * @defaultValue .auto
    * @remarks `Transport`
@@ -255,7 +267,7 @@ export interface TlsServerConfig {
    */
   allowPlainHttp?: boolean;
   /**
-   * Minimum TLS protocol version accepted. Defaults to TLS 1.3. TLS 1.2 supports ECDSA P-256 and RSA (up to 4096-bit) certificates.
+   * Minimum TLS protocol version accepted. Defaults to TLS 1.3. TLS 1.2 supports ECDSA P-256/P-384, Ed25519, and RSA certificates.
    * @defaultValue .tls13
    * @remarks `Version`
    * @fumadocsType `.tls12 | .tls13`

@@ -109,9 +109,14 @@ pub const DEFAULT_CURVES = [_]NamedCurve{ .x25519, .secp256r1 };
 
 /// Signature algorithm identifiers (RFC 5246 §7.4.1.4.1, RFC 8446 §4.2.3).
 pub const sigAlgEcdsaP256Sha256: u16 = 0x0403;
+pub const sigAlgEcdsaP384Sha384: u16 = 0x0503;
 pub const sigAlgRsaPkcs1Sha256: u16 = 0x0401;
+pub const sigAlgRsaPkcs1Sha384: u16 = 0x0501;
+pub const sigAlgRsaPkcs1Sha512: u16 = 0x0601;
 pub const sigAlgRsaPssRsaeSha256: u16 = 0x0804;
 pub const sigAlgRsaPssRsaeSha384: u16 = 0x0805;
+pub const sigAlgRsaPssRsaeSha512: u16 = 0x0806;
+pub const sigAlgEd25519: u16 = 0x0807;
 
 /// Derived bidirectional AEAD keys and implicit IVs for one TLS 1.2 session.
 pub const TrafficKeys = struct {

@@ -10,6 +10,7 @@ const certMod = @import("certificate.zig");
 const Rsa = std.crypto.Certificate.rsa;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Sha384 = std.crypto.hash.sha2.Sha384;
+const Sha512 = std.crypto.hash.sha2.Sha512;
 const Modulus = std.crypto.ff.Modulus(4096);
 
 /// Maximum supported RSA modulus size in bytes.
@@ -17,7 +18,7 @@ pub const max_modulus_len = 512;
 const max_bits = max_modulus_len * 8;
 
 /// Hash algorithm used with RSA signatures.
-pub const HashAlg = enum { sha256, sha384 };
+pub const HashAlg = enum { sha256, sha384, sha512 };
 
 /// Parsed RSA private key. Holds big-endian modulus and private exponent.
 pub const PrivateKey = struct {
@@ -151,6 +152,7 @@ fn pkcs1Prefix(comptime Hash: type) []const u8 {
     return switch (Hash.digest_length) {
         32 => &[_]u8{ 0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20 },
         48 => &[_]u8{ 0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30 },
+        64 => &[_]u8{ 0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40 },
         else => unreachable,
     };
 }
@@ -178,6 +180,7 @@ pub fn signPkcs1(key: *const PrivateKey, alg: HashAlg, msg: []const u8, out: *[m
     return switch (alg) {
         .sha256 => signPkcs1With(Sha256, key, msg, out),
         .sha384 => signPkcs1With(Sha384, key, msg, out),
+        .sha512 => signPkcs1With(Sha512, key, msg, out),
     };
 }
 
@@ -248,15 +251,17 @@ fn signPssWith(comptime Hash: type, key: *const PrivateKey, msg: []const u8, sal
 
 /// Signs `msg` with RSASSA-PSS (salt length equals the hash length).
 pub fn signPss(key: *const PrivateKey, alg: HashAlg, msg: []const u8, io: std.Io, out: *[max_modulus_len]u8) !usize {
-    var salt: [48]u8 = undefined;
+    var salt: [64]u8 = undefined;
     const sLen: usize = switch (alg) {
         .sha256 => 32,
         .sha384 => 48,
+        .sha512 => 64,
     };
     io.randomSecure(salt[0..sLen]) catch return error.SignFailed;
     return switch (alg) {
         .sha256 => signPssWith(Sha256, key, msg, salt[0..32], out),
         .sha384 => signPssWith(Sha384, key, msg, salt[0..48], out),
+        .sha512 => signPssWith(Sha512, key, msg, salt[0..64], out),
     };
 }
 
@@ -283,6 +288,7 @@ pub fn verifyPss(leafDer: []const u8, msg: []const u8, sig: []const u8, alg: Has
             switch (alg) {
                 .sha256 => Rsa.PSSSignature.verify(modulus_len, sig_arr, msg, pk, Sha256) catch return error.InvalidSignature,
                 .sha384 => Rsa.PSSSignature.verify(modulus_len, sig_arr, msg, pk, Sha384) catch return error.InvalidSignature,
+                .sha512 => Rsa.PSSSignature.verify(modulus_len, sig_arr, msg, pk, Sha512) catch return error.InvalidSignature,
             }
         },
         else => return error.InvalidSignature,
@@ -300,6 +306,7 @@ pub fn verifyPkcs1(leafDer: []const u8, msg: []const u8, sig: []const u8, alg: H
             switch (alg) {
                 .sha256 => Rsa.PKCS1v1_5Signature.verify(modulus_len, sig_arr, msg, pk, Sha256) catch return error.InvalidSignature,
                 .sha384 => Rsa.PKCS1v1_5Signature.verify(modulus_len, sig_arr, msg, pk, Sha384) catch return error.InvalidSignature,
+                .sha512 => Rsa.PKCS1v1_5Signature.verify(modulus_len, sig_arr, msg, pk, Sha512) catch return error.InvalidSignature,
             }
         },
         else => return error.InvalidSignature,
@@ -338,4 +345,13 @@ test "RSA private key signs and public key verifies PKCS1 and PSS" {
     const pssLen = try signPss(&key, .sha256, msg, io, &sig);
     try verifyPss(leafChain.certs[0], msg, sig[0..pssLen], .sha256);
     try std.testing.expectError(error.InvalidSignature, verifyPss(leafChain.certs[0], msg, sig[0..pssLen], .sha384));
+
+    const pss384Len = try signPss(&key, .sha384, msg, io, &sig);
+    try verifyPss(leafChain.certs[0], msg, sig[0..pss384Len], .sha384);
+
+    const pss512Len = try signPss(&key, .sha512, msg, io, &sig);
+    try verifyPss(leafChain.certs[0], msg, sig[0..pss512Len], .sha512);
+
+    const pk512Len = try signPkcs1(&key, .sha512, msg, &sig);
+    try verifyPkcs1(leafChain.certs[0], msg, sig[0..pk512Len], .sha512);
 }

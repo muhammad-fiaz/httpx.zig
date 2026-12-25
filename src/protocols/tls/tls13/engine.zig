@@ -27,11 +27,12 @@ const x25519 = std.crypto.dh.X25519;
 const mlKem = std.crypto.kem.ml_kem;
 const MlKem = mlKem.MLKem768;
 const QUIC_CIPHER_SUITES = [_]tls.CipherSuite{.AES_128_GCM_SHA256};
-const TLS_CIPHER_SUITES = [_]tls.CipherSuite{
+pub const TLS_CIPHER_SUITES = [_]tls.CipherSuite{
     .AES_128_GCM_SHA256,
     .AES_256_GCM_SHA384,
     .CHACHA20_POLY1305_SHA256,
 };
+const DEFAULT_TLS12_FALLBACK_SUITES = [_]u16{ 0xc02b, 0xc02c, 0xcca9, 0xc02f, 0xc030, 0xcca8 };
 const RESUMPTION_SUITES_AES128 = [_]tls.CipherSuite{.AES_128_GCM_SHA256};
 const RESUMPTION_SUITES_AES256 = [_]tls.CipherSuite{.AES_256_GCM_SHA384};
 const RESUMPTION_SUITES_CHACHA = [_]tls.CipherSuite{.CHACHA20_POLY1305_SHA256};
@@ -128,6 +129,9 @@ const Transcript = struct {
 };
 const EcdsaP256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 const P256 = std.crypto.ecc.P256;
+const EcdsaP384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
+const P384 = std.crypto.ecc.P384;
+const Ed25519 = std.crypto.sign.Ed25519;
 const certMod = @import("../common/certificate.zig");
 const keyMod = @import("../common/key.zig");
 const rsaMod = @import("../common/rsa.zig");
@@ -416,6 +420,11 @@ pub const Engine = struct {
     /// (0x0304) and includes the native TLS 1.2 AEAD suites, EMS, and
     /// renegotiation_info extensions for single-round-trip fallback.
     allowTls12Fallback: bool = false,
+    /// Optional custom TLS 1.3 cipher suite list offered by the client.
+    tls13CipherSuites: ?[]const tls.CipherSuite = null,
+    /// TLS 1.2 cipher suite wire codes advertised alongside TLS 1.3 suites
+    /// when `allowTls12Fallback` is true.
+    tls12FallbackSuites: []const u16 = &DEFAULT_TLS12_FALLBACK_SUITES,
 
     /// RFC 5077 ticket to include in the combined TLS 1.3/TLS 1.2 ClientHello
     /// when `allowTls12Fallback` is enabled. Null advertises an empty
@@ -491,9 +500,12 @@ pub const Engine = struct {
     /// True when the peer offered ecdsa_secp256r1_sha256 in signatureAlgorithms.
     /// Set by negotiateClientHello; CertificateVerify requires it.
     peerOffersEcdsa: bool = false,
-    /// True when the peer offered RSA-PSS RSAE SHA-256 / SHA-384.
+    peerOffersEcdsa384: bool = false,
+    peerOffersEd25519: bool = false,
+    /// True when the peer offered RSA-PSS RSAE SHA-256 / SHA-384 / SHA-512.
     peerOffersRsaPss256: bool = false,
     peerOffersRsaPss384: bool = false,
+    peerOffersRsaPss512: bool = false,
 
     // ALPN result
     /// Negotiated ALPN protocol identifier, or `null`.
@@ -797,8 +809,13 @@ pub const Engine = struct {
                 try self.io.randomSecure(&r);
                 break :blk r;
             },
-            .cipherSuites = if (quicTransportParams != null) &QUIC_CIPHER_SUITES else &TLS_CIPHER_SUITES,
-            .extraCipherSuites = if (quicTransportParams == null and self.allowTls12Fallback) &.{ 0xc02b, 0xc02c, 0xcca9 } else &.{},
+            .cipherSuites = if (quicTransportParams != null)
+                &QUIC_CIPHER_SUITES
+            else if (self.tls13CipherSuites) |custom|
+                (if (custom.len > 0) custom else &TLS_CIPHER_SUITES)
+            else
+                &TLS_CIPHER_SUITES,
+            .extraCipherSuites = if (quicTransportParams == null and self.allowTls12Fallback) self.tls12FallbackSuites else &.{},
             .supportedVersions = if (quicTransportParams == null and self.allowTls12Fallback) &.{ 0x0304, 0x0303 } else &.{0x0304},
             .tls12FallbackExtensions = quicTransportParams == null and self.allowTls12Fallback,
             .tls12SessionTicket = if (quicTransportParams == null and self.allowTls12Fallback) (self.tls12SessionTicketOffer orelse &[_]u8{}) else null,
@@ -807,8 +824,11 @@ pub const Engine = struct {
             .keyShareEntries = try self.buildKeyShares(quicTransportParams == null),
             .signatureAlgorithms = if (signatureAlgorithms.len > 0) signatureAlgorithms else &.{
                 .ecdsa_secp256r1_sha256,
-                .rsa_pss_rsae_sha256,
+                .ecdsa_secp384r1_sha384,
                 .ed25519,
+                .rsa_pss_rsae_sha256,
+                .rsa_pss_rsae_sha384,
+                .rsa_pss_rsae_sha512,
             },
             .alpnProtocols = alpnProtocols,
             .serverName = serverName,
@@ -868,15 +888,18 @@ pub const Engine = struct {
                 .CHACHA20_POLY1305_SHA256 => &RESUMPTION_SUITES_CHACHA,
                 else => &RESUMPTION_SUITES_AES128,
             },
-            .extraCipherSuites = if (quicTransportParams == null and self.allowTls12Fallback) &.{ 0xc02b, 0xc02c, 0xcca9 } else &.{},
+            .extraCipherSuites = if (quicTransportParams == null and self.allowTls12Fallback) self.tls12FallbackSuites else &.{},
             .supportedVersions = if (quicTransportParams == null and self.allowTls12Fallback) &.{ 0x0304, 0x0303 } else &.{0x0304},
             .tls12FallbackExtensions = quicTransportParams == null and self.allowTls12Fallback,
             .tls12SessionTicket = if (quicTransportParams == null and self.allowTls12Fallback) (self.tls12SessionTicketOffer orelse &[_]u8{}) else null,
             .keyShareEntries = try self.buildKeyShares(quicTransportParams == null),
             .signatureAlgorithms = if (signatureAlgorithms.len > 0) signatureAlgorithms else &.{
                 .ecdsa_secp256r1_sha256,
-                .rsa_pss_rsae_sha256,
+                .ecdsa_secp384r1_sha384,
                 .ed25519,
+                .rsa_pss_rsae_sha256,
+                .rsa_pss_rsae_sha384,
+                .rsa_pss_rsae_sha512,
             },
             .alpnProtocols = alpnProtocols,
             .serverName = serverName,
@@ -1216,8 +1239,11 @@ pub const Engine = struct {
     pub fn negotiateClientHello(self: *Engine, chBody: []const u8) !void {
         // Reset per-handshake negotiation state (Engine may be reused).
         self.peerOffersEcdsa = false;
+        self.peerOffersEcdsa384 = false;
+        self.peerOffersEd25519 = false;
         self.peerOffersRsaPss256 = false;
         self.peerOffersRsaPss384 = false;
+        self.peerOffersRsaPss512 = false;
         self.peerSupportsX25519 = false;
         self.peerSupportsP256 = false;
         self.peerP256Key = null;
@@ -1319,11 +1345,20 @@ pub const Engine = struct {
                         if (scheme == @backingInt(handshakeMod.SignatureScheme.ecdsa_secp256r1_sha256)) {
                             self.peerOffersEcdsa = true;
                         }
+                        if (scheme == @backingInt(handshakeMod.SignatureScheme.ecdsa_secp384r1_sha384)) {
+                            self.peerOffersEcdsa384 = true;
+                        }
+                        if (scheme == @backingInt(handshakeMod.SignatureScheme.ed25519)) {
+                            self.peerOffersEd25519 = true;
+                        }
                         if (scheme == @backingInt(handshakeMod.SignatureScheme.rsa_pss_rsae_sha256)) {
                             self.peerOffersRsaPss256 = true;
                         }
-                        if (scheme == 0x0805) {
+                        if (scheme == @backingInt(handshakeMod.SignatureScheme.rsa_pss_rsae_sha384)) {
                             self.peerOffersRsaPss384 = true;
+                        }
+                        if (scheme == @backingInt(handshakeMod.SignatureScheme.rsa_pss_rsae_sha512)) {
+                            self.peerOffersRsaPss512 = true;
                         }
                     }
                 }
@@ -1456,20 +1491,24 @@ pub const Engine = struct {
         var out = std.ArrayList(u8).empty;
         errdefer out.deinit(self.allocator);
         try out.append(self.allocator, @backingInt(handshakeMod.HandshakeType.certificate_request));
-        // u24 length = 13:
+        // u24 length = 21:
         //   certificate_request_context len (0x00)
-        //   extensions len (0x000a)
+        //   extensions len (0x0012)
         //     ext type signature_algorithms (0x000d)
-        //     ext data len (0x0006)
-        //     supported_signature_algorithms list len (0x0004)
-        //     ecdsa_secp256r1_sha256 (0x0403), rsa_pss_rsae_sha256 (0x0804)
+        //     ext data len (0x000e)
+        //     supported_signature_algorithms list len (0x000c)
+        //     ecdsa_secp256r1_sha256 (0x0403), ecdsa_secp384r1_sha384 (0x0503),
+        //     ed25519 (0x0807), rsa_pss_rsae_sha256 (0x0804),
+        //     rsa_pss_rsae_sha384 (0x0805), rsa_pss_rsae_sha512 (0x0806)
         try out.appendSlice(self.allocator, &.{
-            0x00, 0x00, 0x0d,
-            0x00, 0x00, 0x0a,
+            0x00, 0x00, 0x15,
+            0x00, 0x00, 0x12,
             0x00, 0x0d, 0x00,
-            0x06, 0x00, 0x04,
-            0x04, 0x03, 0x08,
-            0x04,
+            0x0e, 0x00, 0x0c,
+            0x04, 0x03, 0x05,
+            0x03, 0x08, 0x07,
+            0x08, 0x04, 0x08,
+            0x05, 0x08, 0x06,
         });
         self.transcript.feed(out.items);
         return out.toOwnedSlice(self.allocator);
@@ -1627,6 +1666,33 @@ pub const Engine = struct {
                 return error.UnsupportedSignatureScheme;
             return out;
         }
+        if (keyMod.parseEd25519PrivateSeed(self.allocator, privateKeyDer)) |seed| {
+            var s = seed;
+            defer std.crypto.secureZero(u8, &s);
+            const kp = Ed25519.KeyPair.generateDeterministic(s) catch return error.UnsupportedSignatureScheme;
+            const edSig = kp.sign(cvSlice, null) catch return error.UnsupportedSignatureScheme;
+            const edBytes = edSig.toBytes();
+            var out = ClientSignature{ .alg = .ed25519, .len = edBytes.len };
+            @memcpy(out.sig[0..edBytes.len], &edBytes);
+            return out;
+        } else |_| {}
+        if (keyMod.parseEcPrivateScalar384(self.allocator, privateKeyDer)) |ecScalar384| {
+            var s384 = ecScalar384;
+            defer std.crypto.secureZero(u8, &s384);
+            const ecPubPoint = try P384.basePoint.mul(s384, .big);
+            const ecKeypair = EcdsaP384.KeyPair{
+                .secret_key = try EcdsaP384.SecretKey.fromBytes(s384),
+                .public_key = .{ .p = ecPubPoint },
+            };
+            var cvNoise: [EcdsaP384.noise_length]u8 = undefined;
+            try self.io.randomSecure(&cvNoise);
+            const ecSig = try ecKeypair.sign(cvSlice, cvNoise);
+            var sigDer: [EcdsaP384.Signature.der_encoded_length_max]u8 = undefined;
+            const sigSlice = ecSig.toDer(&sigDer);
+            var out = ClientSignature{ .alg = .ecdsa_secp384r1_sha384, .len = sigSlice.len };
+            @memcpy(out.sig[0..sigSlice.len], sigSlice);
+            return out;
+        } else |_| {}
         const ecScalar = keyMod.parseEcPrivateScalar(self.allocator, privateKeyDer) catch
             return error.UnsupportedSignatureScheme;
         const ecPubPoint = try P256.basePoint.mul(ecScalar, .big);
@@ -1706,22 +1772,49 @@ pub const Engine = struct {
         const hsHash = self.transcriptHash();
         @memcpy(cvContent[64 + 33 + 1 ..][0..hlen], hsHash[0..hlen]);
         const cvSlice = cvContent[0 .. 64 + 33 + 1 + hlen];
-        if (cv.algorithm == .rsa_pss_rsae_sha256) {
-            rsaMod.verifyPss(leafDer, cvSlice, cv.signature, .sha256) catch return error.CertificateSignatureInvalid;
-            self.transcript.feed(msg);
-            return;
-        }
-        if (cv.algorithm != .ecdsa_secp256r1_sha256) return error.UnsupportedSignatureScheme;
-        const leaf = certMod.X509Certificate.parseDer(leafDer) catch return error.CertificateSignatureInvalid;
-        const curve = switch (leaf.parsed.pub_key_algo) {
-            .X9_62_id_ecPublicKey => |c| c,
-            else => return error.CertificateSignatureInvalid,
-        };
-        if (curve != .X9_62_prime256v1) return error.CertificateSignatureInvalid;
-        const pubkey = EcdsaP256.PublicKey.fromSec1(leaf.parsed.pubKey()) catch return error.CertificateSignatureInvalid;
-        const sig = EcdsaP256.Signature.fromDer(cv.signature) catch return error.CertificateSignatureInvalid;
-        sig.verify(cvSlice, pubkey) catch return error.CertificateSignatureInvalid;
+        try verifyTls13Signature(cv.algorithm, leafDer, cvSlice, cv.signature);
         self.transcript.feed(msg);
+    }
+
+    fn verifyTls13Signature(alg: handshakeMod.SignatureScheme, leafDer: []const u8, cvSlice: []const u8, sigBytes: []const u8) !void {
+        switch (alg) {
+            .rsa_pss_rsae_sha256 => rsaMod.verifyPss(leafDer, cvSlice, sigBytes, .sha256) catch return error.CertificateSignatureInvalid,
+            .rsa_pss_rsae_sha384 => rsaMod.verifyPss(leafDer, cvSlice, sigBytes, .sha384) catch return error.CertificateSignatureInvalid,
+            .rsa_pss_rsae_sha512 => rsaMod.verifyPss(leafDer, cvSlice, sigBytes, .sha512) catch return error.CertificateSignatureInvalid,
+            .ecdsa_secp256r1_sha256 => {
+                const leaf = certMod.X509Certificate.parseDer(leafDer) catch return error.CertificateSignatureInvalid;
+                const curve = switch (leaf.parsed.pub_key_algo) {
+                    .X9_62_id_ecPublicKey => |c| c,
+                    else => return error.CertificateSignatureInvalid,
+                };
+                if (curve != .X9_62_prime256v1) return error.CertificateSignatureInvalid;
+                const pubkey = EcdsaP256.PublicKey.fromSec1(leaf.parsed.pubKey()) catch return error.CertificateSignatureInvalid;
+                const sig = EcdsaP256.Signature.fromDer(sigBytes) catch return error.CertificateSignatureInvalid;
+                sig.verify(cvSlice, pubkey) catch return error.CertificateSignatureInvalid;
+            },
+            .ecdsa_secp384r1_sha384 => {
+                const leaf = certMod.X509Certificate.parseDer(leafDer) catch return error.CertificateSignatureInvalid;
+                const curve = switch (leaf.parsed.pub_key_algo) {
+                    .X9_62_id_ecPublicKey => |c| c,
+                    else => return error.CertificateSignatureInvalid,
+                };
+                if (curve != .secp384r1) return error.CertificateSignatureInvalid;
+                const pubkey = EcdsaP384.PublicKey.fromSec1(leaf.parsed.pubKey()) catch return error.CertificateSignatureInvalid;
+                const sig = EcdsaP384.Signature.fromDer(sigBytes) catch return error.CertificateSignatureInvalid;
+                sig.verify(cvSlice, pubkey) catch return error.CertificateSignatureInvalid;
+            },
+            .ed25519 => {
+                const leaf = certMod.X509Certificate.parseDer(leafDer) catch return error.CertificateSignatureInvalid;
+                if (leaf.parsed.pub_key_algo != .curveEd25519) return error.CertificateSignatureInvalid;
+                if (sigBytes.len != Ed25519.Signature.encoded_length) return error.CertificateSignatureInvalid;
+                const pubBytes = leaf.parsed.pubKey();
+                if (pubBytes.len != Ed25519.PublicKey.encoded_length) return error.CertificateSignatureInvalid;
+                const pubkey = Ed25519.PublicKey.fromBytes(pubBytes[0..Ed25519.PublicKey.encoded_length].*) catch return error.CertificateSignatureInvalid;
+                const sig = Ed25519.Signature.fromBytes(sigBytes[0..Ed25519.Signature.encoded_length].*);
+                sig.verify(cvSlice, pubkey) catch return error.CertificateSignatureInvalid;
+            },
+            else => return error.UnsupportedSignatureScheme,
+        }
     }
 
     /// Verifies a server CertificateVerify (full message with header)
@@ -1743,22 +1836,7 @@ pub const Engine = struct {
         const hsHash = self.transcriptHash();
         @memcpy(cvContent[64 + 33 + 1 ..][0..hlen], hsHash[0..hlen]);
         const cvSlice = cvContent[0 .. 64 + 33 + 1 + hlen];
-        if (cv.algorithm == .rsa_pss_rsae_sha256) {
-            rsaMod.verifyPss(leafDer, cvSlice, cv.signature, .sha256) catch return error.CertificateSignatureInvalid;
-            self.transcript.feed(msg);
-            self.state = .certificateVerifyReceived;
-            return;
-        }
-        if (cv.algorithm != .ecdsa_secp256r1_sha256) return error.UnsupportedSignatureScheme;
-        const leaf = certMod.X509Certificate.parseDer(leafDer) catch return error.CertificateSignatureInvalid;
-        const curve = switch (leaf.parsed.pub_key_algo) {
-            .X9_62_id_ecPublicKey => |c| c,
-            else => return error.CertificateSignatureInvalid,
-        };
-        if (curve != .X9_62_prime256v1) return error.CertificateSignatureInvalid;
-        const pubkey = EcdsaP256.PublicKey.fromSec1(leaf.parsed.pubKey()) catch return error.CertificateSignatureInvalid;
-        const sig = EcdsaP256.Signature.fromDer(cv.signature) catch return error.CertificateSignatureInvalid;
-        sig.verify(cvSlice, pubkey) catch return error.CertificateSignatureInvalid;
+        try verifyTls13Signature(cv.algorithm, leafDer, cvSlice, cv.signature);
         self.transcript.feed(msg);
         self.state = .certificateVerifyReceived;
     }
@@ -2143,11 +2221,47 @@ pub const Engine = struct {
             if (maybeRsa) |parsedKey| {
                 var rsaKey = parsedKey;
                 defer rsaKey.deinit();
-                if (!self.peerOffersRsaPss256) return error.UnsupportedSignatureScheme;
-                sigLen = rsaMod.signPss(&rsaKey, .sha256, cvSlice, self.io, &sigBuf) catch
-                    return error.UnsupportedSignatureScheme;
-                sigAlg = .rsa_pss_rsae_sha256;
-            } else {
+                if (self.peerOffersRsaPss256) {
+                    sigLen = rsaMod.signPss(&rsaKey, .sha256, cvSlice, self.io, &sigBuf) catch
+                        return error.UnsupportedSignatureScheme;
+                    sigAlg = .rsa_pss_rsae_sha256;
+                } else if (self.peerOffersRsaPss384) {
+                    sigLen = rsaMod.signPss(&rsaKey, .sha384, cvSlice, self.io, &sigBuf) catch
+                        return error.UnsupportedSignatureScheme;
+                    sigAlg = .rsa_pss_rsae_sha384;
+                } else if (self.peerOffersRsaPss512) {
+                    sigLen = rsaMod.signPss(&rsaKey, .sha512, cvSlice, self.io, &sigBuf) catch
+                        return error.UnsupportedSignatureScheme;
+                    sigAlg = .rsa_pss_rsae_sha512;
+                } else return error.UnsupportedSignatureScheme;
+            } else if (keyMod.parseEd25519PrivateSeed(self.allocator, privateKeyDer)) |seed| {
+                var s = seed;
+                defer std.crypto.secureZero(u8, &s);
+                if (!self.peerOffersEd25519) return error.UnsupportedSignatureScheme;
+                const kp = Ed25519.KeyPair.generateDeterministic(s) catch return error.UnsupportedSignatureScheme;
+                const edSig = kp.sign(cvSlice, null) catch return error.UnsupportedSignatureScheme;
+                const edBytes = edSig.toBytes();
+                @memcpy(sigBuf[0..edBytes.len], &edBytes);
+                sigLen = edBytes.len;
+                sigAlg = .ed25519;
+            } else |_| if (keyMod.parseEcPrivateScalar384(self.allocator, privateKeyDer)) |ecScalar384| {
+                var s384 = ecScalar384;
+                defer std.crypto.secureZero(u8, &s384);
+                if (!self.peerOffersEcdsa384) return error.UnsupportedSignatureScheme;
+                const ecPubPoint = try P384.basePoint.mul(s384, .big);
+                const ecKeypair = EcdsaP384.KeyPair{
+                    .secret_key = try EcdsaP384.SecretKey.fromBytes(s384),
+                    .public_key = .{ .p = ecPubPoint },
+                };
+                var cvNoise: [EcdsaP384.noise_length]u8 = undefined;
+                try self.io.randomSecure(&cvNoise);
+                const ecSig = try ecKeypair.sign(cvSlice, cvNoise);
+                var sigDer: [EcdsaP384.Signature.der_encoded_length_max]u8 = undefined;
+                const sigDerSlice = ecSig.toDer(&sigDer);
+                @memcpy(sigBuf[0..sigDerSlice.len], sigDerSlice);
+                sigLen = sigDerSlice.len;
+                sigAlg = .ecdsa_secp384r1_sha384;
+            } else |_| {
                 if (!self.peerOffersEcdsa) return error.UnsupportedSignatureScheme;
                 const ecScalar = keyMod.parseEcPrivateScalar(self.allocator, privateKeyDer) catch
                     return error.UnsupportedSignatureScheme;

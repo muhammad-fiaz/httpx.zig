@@ -146,9 +146,19 @@ pub const ClientHello = struct {
         try appendExt(&exts, allocator, 0x000A, &.{ 0x00, 0x04, 0x00, 0x1D, 0x00, 0x17 });
         // ec_point_formats (11): uncompressed
         try appendExt(&exts, allocator, 0x000B, &.{ 0x01, 0x00 });
-        // signature_algorithms (13): ECDSA P-256 SHA-256, RSA PKCS#1 SHA-256,
-        // RSA-PSS RSAE SHA-256.
-        try appendExt(&exts, allocator, 0x000D, &.{ 0x00, 0x06, 0x04, 0x03, 0x04, 0x01, 0x08, 0x04 });
+        // signature_algorithms (13): ECDSA P-256/P-384, Ed25519, RSA-PSS & RSA-PKCS#1 SHA-256/384/512.
+        try appendExt(&exts, allocator, 0x000D, &.{
+            0x00, 0x12,
+            0x04, 0x03, // ecdsa_secp256r1_sha256
+            0x05, 0x03, // ecdsa_secp384r1_sha384
+            0x08, 0x07, // ed25519
+            0x08, 0x04, // rsa_pss_rsae_sha256
+            0x08, 0x05, // rsa_pss_rsae_sha384
+            0x08, 0x06, // rsa_pss_rsae_sha512
+            0x04, 0x01, // rsa_pkcs1_sha256
+            0x05, 0x01, // rsa_pkcs1_sha384
+            0x06, 0x01, // rsa_pkcs1_sha512
+        });
 
         if (self.alpn.len > 0) {
             const listBytes = try alpnMod.buildList(allocator, self.alpn);
@@ -190,8 +200,14 @@ pub const ParsedClientHello = struct {
     extendedMasterSecret: bool = false,
     renegotiationInfo: bool = false,
     sigEcdsaP256Sha256: bool = true,
+    sigEcdsaP384Sha384: bool = false,
+    sigEd25519: bool = false,
     sigRsaPkcs1Sha256: bool = false,
+    sigRsaPkcs1Sha384: bool = false,
+    sigRsaPkcs1Sha512: bool = false,
     sigRsaPssRsaeSha256: bool = false,
+    sigRsaPssRsaeSha384: bool = false,
+    sigRsaPssRsaeSha512: bool = false,
     ticketSupport: bool = false,
     sessionTicket: ?[]u8 = null,
     serverName: ?[]u8,
@@ -276,8 +292,14 @@ pub fn decodeClientHelloFor(allocator: Allocator, body: []const u8, key_kind: Ce
     var renego = sawScsv;
     var sawSigAlgs = false;
     var sigEcdsa = false;
+    var sigEcdsa384 = false;
+    var sigEd25519 = false;
     var sigRsaPkcs1 = false;
+    var sigRsaPkcs1384 = false;
+    var sigRsaPkcs1512 = false;
     var sigRsaPss = false;
+    var sigRsaPss384 = false;
+    var sigRsaPss512 = false;
 
     if (pos + 2 <= body.len) {
         const extTotal = std.mem.readInt(u16, body[pos..][0..2], .big);
@@ -336,8 +358,14 @@ pub fn decodeClientHelloFor(allocator: Allocator, body: []const u8, key_kind: Ce
                             while (sp + 2 <= 2 + sl) : (sp += 2) {
                                 const alg = std.mem.readInt(u16, ed[sp..][0..2], .big);
                                 if (alg == cipher.sigAlgEcdsaP256Sha256) sigEcdsa = true;
+                                if (alg == cipher.sigAlgEcdsaP384Sha384) sigEcdsa384 = true;
+                                if (alg == cipher.sigAlgEd25519) sigEd25519 = true;
                                 if (alg == cipher.sigAlgRsaPkcs1Sha256) sigRsaPkcs1 = true;
+                                if (alg == cipher.sigAlgRsaPkcs1Sha384) sigRsaPkcs1384 = true;
+                                if (alg == cipher.sigAlgRsaPkcs1Sha512) sigRsaPkcs1512 = true;
                                 if (alg == cipher.sigAlgRsaPssRsaeSha256) sigRsaPss = true;
+                                if (alg == cipher.sigAlgRsaPssRsaeSha384) sigRsaPss384 = true;
+                                if (alg == cipher.sigAlgRsaPssRsaeSha512) sigRsaPss512 = true;
                             }
                         }
                     }
@@ -368,8 +396,14 @@ pub fn decodeClientHelloFor(allocator: Allocator, body: []const u8, key_kind: Ce
         .extendedMasterSecret = ems,
         .renegotiationInfo = renego,
         .sigEcdsaP256Sha256 = if (sawSigAlgs) sigEcdsa else true,
+        .sigEcdsaP384Sha384 = sigEcdsa384,
+        .sigEd25519 = sigEd25519,
         .sigRsaPkcs1Sha256 = sigRsaPkcs1,
+        .sigRsaPkcs1Sha384 = sigRsaPkcs1384,
+        .sigRsaPkcs1Sha512 = sigRsaPkcs1512,
         .sigRsaPssRsaeSha256 = sigRsaPss,
+        .sigRsaPssRsaeSha384 = sigRsaPss384,
+        .sigRsaPssRsaeSha512 = sigRsaPss512,
         .ticketSupport = ticketSupport,
         .sessionTicket = sessionTicket,
         .serverName = serverName,

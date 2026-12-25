@@ -319,7 +319,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'tls-https',
     scope: 'client',
     libraries: {
-      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/tls13/client.zig'), 'RFC 8446 + X25519MLKEM768'),
+      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/tls13/client.zig'), 'RFC 8446 + X25519MLKEM768, X25519, P-256; ECDSA P-256/P-384, Ed25519, and RSA-PSS SHA-256/384/512'),
       'std.http': sup('stdlib', stdSrc('std/http/Client.zig'), 'Via std.crypto.tls.Client'),
     },
   },
@@ -329,7 +329,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'tls-https',
     scope: 'server',
     libraries: {
-      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/tls13/server.zig'), 'RFC 8446 ECDSA P-256 and RSA-PSS-SHA256 identity'),
+      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/tls13/server.zig'), 'RFC 8446 ECDSA P-256/P-384, Ed25519, and RSA-PSS SHA-256/384/512 identity'),
       'std.http': no(),
     },
   },
@@ -379,7 +379,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'tls-https',
     scope: 'both',
     libraries: {
-      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/common/alpn.zig'), 'Native TLS 1.3 path only'),
+      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/common/alpn.zig'), 'Native TLS 1.3 and TLS 1.2 client & server (RFC 7301)'),
       'std.http': no('No ALPN hook in std.crypto.tls.Client'),
     },
   },
@@ -459,7 +459,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'tls-https',
     scope: 'both',
     libraries: {
-      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/tls13/engine.zig'), 'TLS 1.3 offers AES-128-GCM/SHA-256, AES-256-GCM/SHA-384, and ChaCha20-Poly1305. TLS 1.2 offers ECDHE-ECDSA and ECDHE-RSA AES-128/256-GCM and ChaCha20-Poly1305'),
+      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/tls13/client.zig'), 'Configurable tls13CipherSuites and tls12CipherSuites across native TLS 1.3 and TLS 1.2'),
       'std.http': no(),
     },
   },
@@ -469,7 +469,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'tls-https',
     scope: 'both',
     libraries: {
-      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/tls13/server.zig'), 'PEM buffer/path + PKCS#12 parser'),
+      'httpx.zig': sup('native', httpxSrc('src/protocols/tls/tls13/server.zig'), 'PEM/DER/PKCS#12 for ECDSA P-256/P-384, Ed25519, and RSA (PSS/PKCS#1 SHA-256/384/512)'),
       'std.http': no('Client-only trust bundle'),
     },
   },

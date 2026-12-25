@@ -1449,8 +1449,16 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                                 }
                             };
                             const fastPath: []const u8 = if (fu.path.len == 0) "/" else fu.path;
+                            const fastPathOk = blkFp: {
+                                if (fastPath.len == 0 or fastPath[0] != '/') break :blkFp false;
+                                for (fastPath) |ch| {
+                                    if (ch <= 0x20 or ch >= 0x7f) break :blkFp false;
+                                }
+                                break :blkFp true;
+                            };
                             var pos: usize = 0;
-                            var ok = h.str(&reqBuf, &pos, req.method.toString()) and
+                            var ok = fastPathOk and
+                                h.str(&reqBuf, &pos, req.method.toString()) and
                                 h.str(&reqBuf, &pos, " ") and
                                 h.str(&reqBuf, &pos, fastPath) and
                                 h.str(&reqBuf, &pos, " HTTP/1.1\r\nHost: ") and
@@ -3589,6 +3597,14 @@ test "client rejects oversized hostname and CRLF header injection cleanly" {
     const longUrl = try std.fmt.allocPrint(a, "http://{s}/", .{longHost});
     defer a.free(longUrl);
     try std.testing.expectError(Error.InvalidUrl, request(a, ctx.io, .{ .url = longUrl }));
+
+    // GHSA-vq57-64xw-rwg5 regression: raw CR/LF in URL path/query must be rejected before dialing.
+    try std.testing.expectError(
+        Error.InvalidUrl,
+        request(a, ctx.io, .{
+            .url = "http://127.0.0.1:18080/ok\r\nX-Injected: yes\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: 127.0.0.1:18080",
+        }),
+    );
 
     const badHeaders = [_]Header{.{ .name = "X-Test", .value = "ok\r\nInjected: 1" }};
     try std.testing.expectError(Error.ProtocolViolation, request(a, ctx.io, .{

@@ -87,6 +87,9 @@ pub fn proxiesDns(strategy: DialStrategy) bool {
 /// Returns null when the text is not a recognized proxy URL.
 pub fn parseProxyUrl(url: []const u8) ?ProxyUrl {
     if (url.len == 0) return null;
+    for (url) |c| {
+        if (c <= 0x20 or c == 0x7F) return null;
+    }
 
     var kind: ProxyKind = undefined;
     var remote: bool = false;
@@ -318,6 +321,10 @@ fn formatConnectRequest(
     username: ?[]const u8,
     password: ?[]const u8,
 ) TunnelError![]u8 {
+    if (targetHost.len == 0) return TunnelError.ConnectFailed;
+    for (targetHost) |c| {
+        if (c <= 0x20 or c >= 0x7F) return TunnelError.ConnectFailed;
+    }
     var authHeader: ?[]u8 = null;
     defer if (authHeader) |h| allocator.free(h);
     if (username) |user| {
@@ -733,6 +740,8 @@ pub fn dialChain(
 // Tests
 
 test "parseProxyUrl supports https:// proxies and ProxyChain parses multi-hop chains" {
+    try std.testing.expect(parseProxyUrl("http://proxy.local\r\nX-Injected: 1:8080") == null);
+    try std.testing.expect(parseProxyUrl("http://user\r\n:pass@proxy.local:8080") == null);
     const p = parseProxyUrl("https://alice:secret@proxy.example.com").?;
     try std.testing.expectEqual(ProxyKind.httpsConnect, p.kind);
     try std.testing.expectEqualStrings("proxy.example.com", p.host);

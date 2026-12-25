@@ -13,7 +13,7 @@ keywords:
   - "body"
 ---
 
-All options are anonymous struct literals passed at initialization or call time. Omitted fields use the defaults below. Unknown fields fail at compile time.
+All options are anonymous struct literals passed at initialization or call time. Internally, `httpx.zig` defines configuration schemas with `zigantic` so omitted fields receive type-safe defaults, unknown fields fail at compile time, and out-of-range values are rejected at runtime with typed errors (`error.InvalidConfig` / `error.InvalidRequestOptions`).
 
 ## Client and TLS defaults
 

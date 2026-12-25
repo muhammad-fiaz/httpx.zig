@@ -103,7 +103,7 @@ See [Feature Coverage](https://muhammad-fiaz.github.io/httpx.zig/docs/reference/
 | Feature | Documentation | Description |
 |---------|---------------|-------------|
 | **HTTP/1.0 – HTTP/3** | [Protocols](https://muhammad-fiaz.github.io/httpx.zig/docs/protocols/) | Native HTTP/1.0, HTTP/1.1, HTTP/2 (HPACK, multiplexing), and HTTP/3 (QUIC, QPACK, 0-RTT) client and server runtimes. |
-| **TLS 1.2 & TLS 1.3** | [TLS](https://muhammad-fiaz.github.io/httpx.zig/docs/protocols/tls/) | Native Zig TLS 1.3 and TLS 1.2 client/server, mTLS, ALPN, session tickets, and PSK resumption (pending independent cryptographic review). |
+| **TLS 1.2 & TLS 1.3** | [TLS](https://muhammad-fiaz.github.io/httpx.zig/docs/protocols/tls/) | Native Zig TLS 1.3 and TLS 1.2 client/server, mTLS, ALPN, configurable cipher suites, session tickets, and PSK resumption. |
 | **HTTP Client & Pooling** | [Client](https://muhammad-fiaz.github.io/httpx.zig/docs/client/) | Connection pooling, retries, redirects, cookies, streaming uploads/downloads, and `Client.batch` multiplexing. |
 | **HTTP Caching** | [Caching](https://muhammad-fiaz.github.io/httpx.zig/docs/client/caching/) | RFC 9111 private/shared cache with `ETag`/`304` revalidation, `Vary`, `stale-if-error`, JSON/file persistence, and pluggable `StorageBackend`. |
 | **Server & Routing** | [Server](https://muhammad-fiaz.github.io/httpx.zig/docs/server/) | Pattern routing, typed parameters, groups, static files, SPA fallback, templates, and `ReverseProxy` middleware. |

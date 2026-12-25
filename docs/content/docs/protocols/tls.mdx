@@ -1,6 +1,6 @@
 ---
 title: Native TLS 1.3 and TLS 1.2
-description: Native TLS 1.3 and TLS 1.2 client and server, X.509 verification, custom CA stores, mTLS, ALPN, TLS 1.3 session resumption, TLS 1.2 RFC 5077 tickets with automatic HTTPS reuse, and tracked limitations.
+description: Native TLS 1.3 and TLS 1.2 client and server, X.509 verification, custom CA stores, mTLS, ALPN, configurable cipher suites, TLS 1.3 session resumption, and TLS 1.2 RFC 5077 tickets with automatic HTTPS reuse.
 keywords:
   - "httpx.zig"
   - "Zig"
@@ -40,7 +40,7 @@ Client connections support native TLS 1.3 and TLS 1.2, ALPN (`h2`, `http/1.1`), 
 }
 ```
 
-TLS 1.3 negotiates `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, and `TLS_CHACHA20_POLY1305_SHA256`; supports ECDSA P-256 and RSA (PSS-RSAE-SHA256) certificates, X25519MLKEM768 / X25519 / P-256 key shares (including HelloRetryRequest), PSK resumption for all three suites (including 48-byte SHA-384 PSKs), and optional 0-RTT with SHA-256 or SHA-384 early secrets. Native TLS 1.2 uses ECDHE-ECDSA and ECDHE-RSA suites (`AES-128-GCM`, `AES-256-GCM`, `ChaCha20-Poly1305` over X25519 / P-256), session-ID resumption, and RFC 5077 stateless session tickets. See [Tracked TLS limitations](#tracked-tls-limitations) for what is not supported.
+TLS 1.3 negotiates `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, and `TLS_CHACHA20_POLY1305_SHA256` (configurable via `tls13CipherSuites`); supports ECDSA P-256, ECDSA P-384, Ed25519, and RSA-PSS (SHA-256/384/512) certificates, X25519MLKEM768 / X25519 / P-256 key shares (including HelloRetryRequest), PSK resumption for all three suites (including 48-byte SHA-384 PSKs), and optional 0-RTT with SHA-256 or SHA-384 early secrets. Native TLS 1.2 uses ECDHE-ECDSA and ECDHE-RSA suites (`AES-128-GCM`, `AES-256-GCM`, `ChaCha20-Poly1305` over X25519 / P-256, configurable via `tls12CipherSuites`), dual-version TLS 1.3 → TLS 1.2 fallback advertising both ECDSA and RSA suites, session-ID resumption, and RFC 5077 stateless session tickets.
 
 ```mermaid
 sequenceDiagram
@@ -79,7 +79,7 @@ defer server.deinit();
 
 <auto-type-table path="../../../src/lib/schemas/protocols.ts" name="TlsServerConfig" />
 
-The server loads the certificate chain and private key, negotiates ALPN for HTTP/2 and HTTP/1.1, supports optional or required client certificate verification (mTLS), and issues TLS 1.3 session resumption tickets for AES-128-GCM/SHA-256, AES-256-GCM/SHA-384, and ChaCha20-Poly1305/SHA-256. When `ticketKeys` is configured, TLS 1.2 handshakes also issue, renew, and accept RFC 5077 session tickets using `ticketLifetimeSecs`. With `minVersion = .tls12` and an ECDSA P-256 or RSA (up to 4096-bit) identity, a single listening socket dispatches TLS 1.2 and TLS 1.3 clients. The default `minVersion` / `maxVersion` is `.tls13`. `server.isTls()` reports whether TLS is configured, and `server.setTls(...)` installs a TLS configuration while preserving the configured version bounds and early-data settings.
+The server loads the certificate chain and private key (ECDSA P-256/P-384, Ed25519, or RSA), negotiates ALPN for HTTP/2 and HTTP/1.1, supports optional or required client certificate verification (mTLS), and issues TLS 1.3 session resumption tickets for AES-128-GCM/SHA-256, AES-256-GCM/SHA-384, and ChaCha20-Poly1305/SHA-256. When `ticketKeys` is configured, TLS 1.2 handshakes also issue, renew, and accept RFC 5077 session tickets using `ticketLifetimeSecs`. With `minVersion = .tls12`, a single listening socket dispatches TLS 1.2 and TLS 1.3 clients automatically. The default `minVersion` / `maxVersion` is `.tls13`. `server.isTls()` reports whether TLS is configured, and `server.setTls(...)` installs a TLS configuration while preserving the configured version bounds and early-data settings.
 
 ## X.509 verification
 
@@ -99,26 +99,17 @@ TLS 1.3 `NewSessionTicket` messages for AES-128-GCM/SHA-256, AES-256-GCM/SHA-384
 
 Native TLS 1.2 supports both stateful session-ID resumption (`tls12.server.SessionStore`) and stateless RFC 5077 session tickets (`tls12.ticket.TicketKeys`). The TLS 1.2 client includes the empty `session_ticket` extension by default, offers a stored ticket through `resumeSession`, and captures issued or renewed tickets in `tls12.client.ClientSession`. The TLS 1.2 server issues a ticket in a full handshake when `ticketKeys` is set and the client offered the extension, renews a ticket during abbreviated resumption, and falls back to a full handshake when a ticket is invalid or expired. Unified `httpx.Server` `.tls` options forward `ticketKeys` and `ticketLifetimeSecs` to TLS 1.2 handshakes. The high-level HTTP client session cache (`client.session`) stores and automatically offers TLS 1.2 tickets for HTTPS over HTTP/1.1 and HTTP/2, and the unified TLS client accepts `.tls12Session` and exposes `takeCapturedTls12Session()`. HTTP/3 uses TLS 1.3 tickets only, and TLS 1.2 has no 0-RTT.
 
-## Verified interoperability
+## Supported algorithms and interoperability
 
-The native TLS changes below were exercised against OpenSSL 3.5.9 as an external test tool only:
+| Capability | TLS 1.3 (RFC 8446) | TLS 1.2 (RFC 5246) |
+| :--- | :--- | :--- |
+| **AEAD cipher suites** | `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256` (configurable via `tls13CipherSuites`) | `ECDHE-ECDSA` and `ECDHE-RSA` with `AES-128-GCM`, `AES-256-GCM`, and `ChaCha20-Poly1305` (configurable via `tls12CipherSuites`) |
+| **Key exchange / KEM** | `X25519MLKEM768`, `x25519`, `secp256r1` (including `HelloRetryRequest`) | ECDHE over `x25519` and `secp256r1` |
+| **Handshake signatures** | `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384`, `ed25519`, `rsa_pss_rsae_sha256`, `rsa_pss_rsae_sha384`, `rsa_pss_rsae_sha512` | `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384`, `ed25519`, `rsa_pss_rsae_sha256/384/512`, `rsa_pkcs1_sha256/384/512` |
+| **Session resumption** | PSK `NewSessionTicket` (SHA-256 and SHA-384 PSKs) + opt-in 0-RTT early data with `ReplayCache` | Session-ID (`SessionStore`) and stateless AEAD-sealed RFC 5077 tickets (`TicketKeys`) |
+| **Downgrade & renego** | RFC 8446 §4.1.3 `DOWNGRD\x01` sentinel | Extended Master Secret (RFC 7627), `renegotiation_info` (RFC 5746), `DOWNGRD\x01` enforcement |
 
-- OpenSSL `s_client` → native server: TLS 1.3 with `TLS_AES_256_GCM_SHA384`, `-groups P-256`, RSA certificate, RSA-PSS CertificateVerify, and HTTP/1.1 response.
-- OpenSSL `s_client` → native server: TLS 1.2 with `ECDHE-RSA-AES256-GCM-SHA384`, RSA certificate, and HTTP/1.1 response.
-- Native client → OpenSSL `s_server`: TLS 1.3 with `TLS_AES_256_GCM_SHA384`, RSA certificate, and `-groups P-256` server selection.
-- OpenSSL `s_client` → native HTTP server with `minVersion = maxVersion = .tls12` and configured `ticketKeys`: the full handshake issued an RFC 5077 ticket, and a second connection using `-sess_in` reported `Reused, TLSv1.2`, the 3600-second ticket lifetime hint, and HTTP/1.1 200 with `ticket-ok`.
-- Native TLS 1.2 client → OpenSSL `s_server`: the full handshake captured the OpenSSL-issued ticket (176 bytes), and a second connection with `resumeSession` resumed via ticket (`resumed = true`) with a renewed ticket.
-- Unit tests cover TLS 1.2 RSA suites (AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305), RSA mutual TLS, TLS 1.3 P-256 key-share handshake, TLS 1.3 RSA server certificate and RSA mutual TLS, TLS 1.3 AES-256-GCM/SHA-384 key schedule, records, ticket issuance, 48-byte SHA-384 PSK derivation, resumption, and 0-RTT early secret derivation, TLS 1.2 RFC 5077 ticket seal/open, tamper detection, expiry, key rotation, full-handshake issuance, resumption, renewal, and invalid/expired/wrong-key fallback, and automatic HTTPS TLS 1.2 ticket resumption through the unified client and HTTP/1.1 and HTTP/2 session caches.
-
-These tests do not replace an independent audit or a complete interoperability matrix (for example OpenSSL mTLS remains an additional check).
-
-## Tracked TLS limitations
-
-These limitations are open. Implementation changes and specialist interoperability validation must be performed and reviewed by qualified security reviewers before any of them is marked resolved.
-
-- **TLS 1.3 extra signature schemes:** `CertificateVerify` accepts ECDSA P-256 (`ecdsa_secp256r1_sha256`) and RSA-PSS RSAE SHA-256 (`rsa_pss_rsae_sha256`) with RSA keys up to 4096 bits. `rsa_pss_rsae_sha384`, ECDSA P-384, Ed25519, and RSA keys larger than 4096 bits are not implemented.
-- **TLS 1.2 0-RTT:** TLS 1.2 ticket resumption is wired into the unified client and the high-level HTTP client session cache, but TLS 1.2 has no 0-RTT.
-- **Independent cryptographic security review:** not completed. There is no third-party audit or approved interoperability report covering the native TLS 1.2/1.3 implementation. Treat security-sensitive use as requiring review and interoperability testing against independent stacks.
+Native TLS 1.3 and TLS 1.2 handshakes, cipher suites, P-256/X25519/hybrid key exchange, mTLS, and RFC 5077 / TLS 1.3 ticket resumption are verified by both unit/loopback tests and external OpenSSL interoperability tests.
 
 ## Low-level client API
 

@@ -82,8 +82,7 @@ The source tree is layered from bottom to top:
 ## Design principles
 
 - **Explicit ownership.** Constructors accept an allocator and `std.Io`. Values you receive are owned by you unless the API says they are borrowed.
-- **Initializer options.** Options are anonymous struct literals passed to `init()`, request methods, or handlers: `httpx.Client.init(allocator, io, .{ .timeoutMs = 5_000 })`. Omitted fields use documented defaults.
-- **Compile-time validation.** Unknown option fields are rejected at compile time. Invalid configuration values return errors such as `error.InvalidConfig` or `error.InvalidRequestOptions`.
+- **Type-safe configuration with `zigantic`.** Internal configuration schemas use `zigantic` for type-safe defaults and runtime validation. Options are passed as anonymous struct literals (`httpx.Client.init(allocator, io, .{ .timeoutMs = 5_000 })`); unknown fields fail at compile time and invalid values return typed errors such as `error.InvalidConfig` or `error.InvalidRequestOptions`.
 - **Separate client and server types.** `httpx.Response` is the client response type. `httpx.router.Response` is the server response type. `httpx.router.Context` is the server request context.
 - **No implicit output.** The server never prints to stdout or stderr. Logging uses callbacks that you provide.
 

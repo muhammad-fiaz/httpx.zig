@@ -152,7 +152,7 @@ By default `trustForwardedHeaders = false` and `trustedProxies = &.{}`. Do not t
 
 ## TLS and HTTPS
 
-Configure `.tls` to serve HTTPS. The native TLS server defaults to TLS 1.3 and supports X.509 validation, ALPN, and optional client certificates. TLS 1.2 is available when `minVersion = .tls12` and the identity uses an ECDSA P-256 or RSA (up to 4096-bit) certificate. Configure `.tls.ticketKeys` (and optionally `.tls.ticketLifetimeSecs`) to issue and accept RFC 5077 TLS 1.2 session tickets as well as TLS 1.3 tickets. For production, use valid certificates, keep private keys out of source control, and redirect HTTP to HTTPS at your edge or with a handler. See [TLS protocol](/httpx.zig/docs/protocols/tls/) and [tracked TLS limitations](/httpx.zig/docs/protocols/tls/#tracked-tls-limitations).
+Configure `.tls` to serve HTTPS. The native TLS server defaults to TLS 1.3 and supports X.509 validation, ALPN, and optional or required client certificates (mTLS). TLS 1.2 is available when `minVersion = .tls12` with ECDSA P-256/P-384, Ed25519, or RSA certificates. Configure `.tls.ticketKeys` (and optionally `.tls.ticketLifetimeSecs`) to issue and accept RFC 5077 TLS 1.2 session tickets as well as TLS 1.3 tickets. For production, use valid certificates, keep private keys out of source control, and redirect HTTP to HTTPS at your edge or with a handler. See [Native TLS 1.3 and TLS 1.2](/httpx.zig/docs/protocols/tls/).
 
 ## Operational hygiene
 

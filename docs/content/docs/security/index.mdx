@@ -61,7 +61,7 @@ try server.use(httpx.middleware.recoveryMiddleware);
 
 ## Built-in protections
 
-- **Transport**: native TLS 1.3 (default) and TLS 1.2 with `.caBundle` verification by default, truncation rejection (`allowTruncation = false`), mTLS, and conservative 0-RTT defaults (`enabled = false`, `allowUnsafeMethods = false`). Open TLS limits and pending independent review are listed under [tracked TLS limitations](/httpx.zig/docs/protocols/tls/#tracked-tls-limitations).
+- **Transport**: native TLS 1.3 (default) and TLS 1.2 with `.caBundle` verification by default, truncation rejection (`allowTruncation = false`), mTLS, and conservative 0-RTT defaults (`enabled = false`, `allowUnsafeMethods = false`). See [Native TLS 1.3 and TLS 1.2](/httpx.zig/docs/protocols/tls/).
 - **HTTP parsing**: CR/LF header injection rejection, conflicting `Content-Length`/`Transfer-Encoding` rejection, bounded `.maxBody` (8 MiB) and `maxResponseSize`, and timeouts for slow-header/slow-body protection.
 - **File and path safety**: Canonicalized `safeJoin` checks prevent traversal outside `.root` for static files, templates, watcher, and site host; downloads write atomically with optional checksum verification.
 - **Client safety**: `Authorization` headers are stripped on cross-origin redirects; proxy tunnels preserve end-to-end TLS.
@@ -70,7 +70,7 @@ try server.use(httpx.middleware.recoveryMiddleware);
 
 `httpx.zig` is an HTTP and web toolkit, not an identity provider. Applications own session storage, token issuance, password hashing, per-route authorization, secret/certificate rotation, and protecting operational endpoints (`/docs`, `/metrics`, GraphQL introspection) in production.
 
-Report vulnerabilities privately via the repository's security advisory channel with reproduction steps and affected version (`0.2.7`).
+Report vulnerabilities privately via [GitHub Private Vulnerability Reporting](https://github.com/muhammad-fiaz/httpx.zig/security/advisories/new) or by email at `contact@muhammadfiaz.com` with reproduction steps and the affected version (`0.2.7`).
 
 ## Next steps
 

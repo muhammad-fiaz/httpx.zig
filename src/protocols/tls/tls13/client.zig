@@ -367,6 +367,8 @@ pub const Client = struct {
         .minVersion = z.withDefault(z.enumType(errorsMod.Version, .{}), .tls13),
         // Maximum TLS protocol version offered. Defaults to `.tls13`.
         .maxVersion = z.withDefault(z.enumType(errorsMod.Version, .{}), .tls13),
+        // Ordered AEAD cipher suite list offered for TLS 1.3 connections.
+        .tls13CipherSuites = z.withDefault(z.array(z.enumType(handshakeMod.ClientHello.CipherSuite, .{}), .{}), &engineMod.TLS_CIPHER_SUITES),
         // Ordered AEAD cipher suite list offered for TLS 1.2 connections.
         .tls12CipherSuites = z.withDefault(z.array(z.enumType(tls12Cipher.CipherSuite, .{}), .{}), &tls12Cipher.DEFAULT_SUITES),
     }, .{});
@@ -395,6 +397,8 @@ pub const Client = struct {
         .minVersion = z.optional(z.enumType(errorsMod.Version, .{})),
         // Overrides `Config.maxVersion`; `null` inherits it.
         .maxVersion = z.optional(z.enumType(errorsMod.Version, .{})),
+        // Overrides `Config.tls13CipherSuites`; `null` inherits it.
+        .tls13CipherSuites = z.optional(z.array(z.enumType(handshakeMod.ClientHello.CipherSuite, .{}), .{})),
         // Overrides `Config.tls12CipherSuites`; `null` inherits it.
         .tls12CipherSuites = z.optional(z.array(z.enumType(tls12Cipher.CipherSuite, .{}), .{})),
         // Optional TLS 1.3 client session for PSK resumption.
@@ -688,7 +692,7 @@ pub const Client = struct {
         }
 
         const allowTls12 = minVersion == .tls12 and maxVersion == .tls13;
-        var backend = try self.connectNativeOrTls12(socket, host, verify, caPem, alpnList, opts.session, opts.tls12Session, opts.captureSession, idChain, idKeyDer, allowTls12, opts.tls12CipherSuites orelse self.config.tls12CipherSuites, effCertPem, effKeyPem, opts.allowTruncation);
+        var backend = try self.connectNativeOrTls12(socket, host, verify, caPem, alpnList, opts.session, opts.tls12Session, opts.captureSession, idChain, idKeyDer, allowTls12, opts.tls13CipherSuites orelse self.config.tls13CipherSuites, opts.tls12CipherSuites orelse self.config.tls12CipherSuites, effCertPem, effKeyPem, opts.allowTruncation);
         errdefer switch (backend) {
             .native => |*t| t.deinit(),
             .tls12 => |*t| t.deinit(),
@@ -758,6 +762,7 @@ pub const Client = struct {
         idChain: ?*const certMod.CertificateChain,
         idKeyDer: ?[]const u8,
         allowTls12: bool,
+        tls13Suites: []const handshakeMod.ClientHello.CipherSuite,
         tls12Suites: []const tls12Cipher.CipherSuite,
         effCertPem: ?[]const u8,
         effKeyPem: ?[]const u8,
@@ -768,6 +773,15 @@ pub const Client = struct {
         var engine = engineMod.Engine.init(a, self.io, .{ .role = .client });
         defer engine.deinit();
         engine.allowTls12Fallback = allowTls12;
+        if (tls13Suites.len > 0) engine.tls13CipherSuites = tls13Suites;
+        var tls12WireBuf: [16]u16 = undefined;
+        if (allowTls12 and tls12Suites.len > 0) {
+            const count = @min(tls12Suites.len, tls12WireBuf.len);
+            for (tls12Suites[0..count], 0..) |s, idx| {
+                tls12WireBuf[idx] = @backingInt(s);
+            }
+            engine.tls12FallbackSuites = tls12WireBuf[0..count];
+        }
 
         // SNI only for DNS names; IP literals carry none.
         const sni: ?[]const u8 = if (addressMod.Address.parseIp(host)) |_| null else |_| host;

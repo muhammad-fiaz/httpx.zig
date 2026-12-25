@@ -11,6 +11,9 @@ const Allocator = std.mem.Allocator;
 const X25519 = std.crypto.dh.X25519;
 const P256 = std.crypto.ecc.P256;
 const EcdsaP256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+const P384 = std.crypto.ecc.P384;
+const EcdsaP384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
+const Ed25519 = std.crypto.sign.Ed25519;
 
 const alpnMod = @import("../common/alpn.zig");
 const certMod = @import("../common/certificate.zig");
@@ -304,13 +307,34 @@ pub fn acceptWithClientHello(
         .rsaEncryption, .rsassa_pss => true,
         else => false,
     };
+    const certIsEd25519 = leafCert.parsed.pub_key_algo == .curveEd25519;
+    const certIsP384 = switch (leafCert.parsed.pub_key_algo) {
+        .X9_62_id_ecPublicKey => |c| c == .secp384r1,
+        else => false,
+    };
     var rsaKey = rsaMod.parsePrivateKey(allocator, opts.privateKeyPem) catch null;
     defer if (rsaKey) |*k| k.deinit();
     var ecScalarStorage: [32]u8 = @splat(0);
     defer std.crypto.secureZero(u8, &ecScalarStorage);
+    var ecScalar384Storage: [48]u8 = @splat(0);
+    defer std.crypto.secureZero(u8, &ecScalar384Storage);
+    var edSeedStorage: [32]u8 = @splat(0);
+    defer std.crypto.secureZero(u8, &edSeedStorage);
     var ecKpOpt: ?EcdsaP256.KeyPair = null;
+    var ec384KpOpt: ?EcdsaP384.KeyPair = null;
+    var edKpOpt: ?Ed25519.KeyPair = null;
     if (certIsRsa) {
         if (rsaKey == null) return error.PrivateKeyInvalid;
+    } else if (certIsEd25519) {
+        edSeedStorage = keyMod.parseEd25519PrivateSeed(allocator, opts.privateKeyPem) catch return error.PrivateKeyInvalid;
+        edKpOpt = Ed25519.KeyPair.generateDeterministic(edSeedStorage) catch return error.PrivateKeyInvalid;
+    } else if (certIsP384) {
+        ecScalar384Storage = keyMod.parseEcPrivateScalar384(allocator, opts.privateKeyPem) catch return error.PrivateKeyInvalid;
+        const ecPubPt = P384.basePoint.mul(ecScalar384Storage, .big) catch return error.PrivateKeyInvalid;
+        ec384KpOpt = .{
+            .secret_key = EcdsaP384.SecretKey.fromBytes(ecScalar384Storage) catch return error.PrivateKeyInvalid,
+            .public_key = .{ .p = ecPubPt },
+        };
     } else {
         ecScalarStorage = keyMod.parseEcPrivateScalar(allocator, opts.privateKeyPem) catch return error.PrivateKeyInvalid;
         const ecPubPt = P256.basePoint.mul(ecScalarStorage, .big) catch return error.PrivateKeyInvalid;
@@ -583,7 +607,7 @@ pub fn acceptWithClientHello(
     const params = paramsBuf[0 .. 4 + serverPubLen];
 
     var sigBuf: [rsaMod.max_modulus_len]u8 = undefined;
-    var sigDerBuf: [EcdsaP256.Signature.der_encoded_length_max]u8 = undefined;
+    var sigDerBuf: [EcdsaP384.Signature.der_encoded_length_max]u8 = undefined;
     var skeSigAlg: u16 = cipher.sigAlgEcdsaP256Sha256;
     var skeSig: []const u8 = undefined;
     if (rsaKey) |*rk| {
@@ -596,11 +620,47 @@ pub fn acceptWithClientHello(
             skeSigAlg = cipher.sigAlgRsaPssRsaeSha256;
             const n = rsaMod.signPss(rk, .sha256, content, io, &sigBuf) catch return error.TlsHandshakeFailed;
             skeSig = sigBuf[0..n];
+        } else if (ch.sigRsaPssRsaeSha384) {
+            skeSigAlg = cipher.sigAlgRsaPssRsaeSha384;
+            const n = rsaMod.signPss(rk, .sha384, content, io, &sigBuf) catch return error.TlsHandshakeFailed;
+            skeSig = sigBuf[0..n];
+        } else if (ch.sigRsaPssRsaeSha512) {
+            skeSigAlg = cipher.sigAlgRsaPssRsaeSha512;
+            const n = rsaMod.signPss(rk, .sha512, content, io, &sigBuf) catch return error.TlsHandshakeFailed;
+            skeSig = sigBuf[0..n];
         } else if (ch.sigRsaPkcs1Sha256) {
             skeSigAlg = cipher.sigAlgRsaPkcs1Sha256;
             const n = rsaMod.signPkcs1(rk, .sha256, content, &sigBuf) catch return error.TlsHandshakeFailed;
             skeSig = sigBuf[0..n];
+        } else if (ch.sigRsaPkcs1Sha384) {
+            skeSigAlg = cipher.sigAlgRsaPkcs1Sha384;
+            const n = rsaMod.signPkcs1(rk, .sha384, content, &sigBuf) catch return error.TlsHandshakeFailed;
+            skeSig = sigBuf[0..n];
+        } else if (ch.sigRsaPkcs1Sha512) {
+            skeSigAlg = cipher.sigAlgRsaPkcs1Sha512;
+            const n = rsaMod.signPkcs1(rk, .sha512, content, &sigBuf) catch return error.TlsHandshakeFailed;
+            skeSig = sigBuf[0..n];
         } else return error.TlsHandshakeFailed;
+    } else if (edKpOpt) |edKp| {
+        var signed: [32 + 32 + 4 + 65]u8 = undefined;
+        @memcpy(signed[0..32], &ch.random);
+        @memcpy(signed[32..64], &serverRandom);
+        @memcpy(signed[64..][0..params.len], params);
+        const sig = edKp.sign(signed[0 .. 64 + params.len], null) catch return error.TlsHandshakeFailed;
+        const edBytes = sig.toBytes();
+        @memcpy(sigBuf[0..edBytes.len], &edBytes);
+        skeSigAlg = cipher.sigAlgEd25519;
+        skeSig = sigBuf[0..edBytes.len];
+    } else if (ec384KpOpt) |ec384Kp| {
+        var signerNoise: [EcdsaP384.noise_length]u8 = undefined;
+        io.randomSecure(&signerNoise) catch return error.TlsHandshakeFailed;
+        var signer = ec384Kp.signer(signerNoise) catch return error.TlsHandshakeFailed;
+        signer.update(&ch.random);
+        signer.update(&serverRandom);
+        signer.update(params);
+        const sig = signer.finalize() catch return error.TlsHandshakeFailed;
+        skeSigAlg = cipher.sigAlgEcdsaP384Sha384;
+        skeSig = sig.toDer(&sigDerBuf);
     } else {
         const ecKp = ecKpOpt orelse return error.PrivateKeyInvalid;
         var signerNoise: [EcdsaP256.noise_length]u8 = undefined;
@@ -610,7 +670,10 @@ pub fn acceptWithClientHello(
         signer.update(&serverRandom);
         signer.update(params);
         const sig = signer.finalize() catch return error.TlsHandshakeFailed;
-        skeSig = sig.toDer(&sigDerBuf);
+        var sig256DerBuf: [EcdsaP256.Signature.der_encoded_length_max]u8 = undefined;
+        const s = sig.toDer(&sig256DerBuf);
+        @memcpy(sigDerBuf[0..s.len], s);
+        skeSig = sigDerBuf[0..s.len];
     }
 
     const skeMsg = hs.encodeServerKeyExchange(allocator, curve, serverPubBuf[0..serverPubLen], skeSigAlg, skeSig) catch return error.OutOfMemory;
@@ -714,14 +777,36 @@ pub fn acceptWithClientHello(
             const pubKey = EcdsaP256.PublicKey.fromSec1(leaf.parsed.pubKey()) catch return error.ClientCertificateInvalid;
             const cvSig = EcdsaP256.Signature.fromDer(cv.signature) catch return error.ClientCertificateInvalid;
             var verifier = cvSig.verifier(pubKey) catch return error.ClientCertificateInvalid;
-            // RFC 5246 §7.4.8: CertificateVerify signs the raw handshake messages
-            // (EcdsaP256Sha256 hashes internally — do not pre-hash!).
             verifier.update(rawTranscript.items);
             verifier.verify() catch return error.ClientCertificateInvalid;
+        } else if (cv.sigAlg == cipher.sigAlgEcdsaP384Sha384) {
+            var leaf = certMod.X509Certificate.parseDer(leafBytes) catch return error.ClientCertificateInvalid;
+            const pubKey = EcdsaP384.PublicKey.fromSec1(leaf.parsed.pubKey()) catch return error.ClientCertificateInvalid;
+            const cvSig = EcdsaP384.Signature.fromDer(cv.signature) catch return error.ClientCertificateInvalid;
+            var verifier = cvSig.verifier(pubKey) catch return error.ClientCertificateInvalid;
+            verifier.update(rawTranscript.items);
+            verifier.verify() catch return error.ClientCertificateInvalid;
+        } else if (cv.sigAlg == cipher.sigAlgEd25519) {
+            var leaf = certMod.X509Certificate.parseDer(leafBytes) catch return error.ClientCertificateInvalid;
+            if (leaf.parsed.pub_key_algo != .curveEd25519) return error.ClientCertificateInvalid;
+            if (cv.signature.len != Ed25519.Signature.encoded_length) return error.ClientCertificateInvalid;
+            const pubBytes = leaf.parsed.pubKey();
+            if (pubBytes.len != Ed25519.PublicKey.encoded_length) return error.ClientCertificateInvalid;
+            const pubKey = Ed25519.PublicKey.fromBytes(pubBytes[0..Ed25519.PublicKey.encoded_length].*) catch return error.ClientCertificateInvalid;
+            const cvSig = Ed25519.Signature.fromBytes(cv.signature[0..Ed25519.Signature.encoded_length].*);
+            cvSig.verify(rawTranscript.items, pubKey) catch return error.ClientCertificateInvalid;
         } else if (cv.sigAlg == cipher.sigAlgRsaPssRsaeSha256) {
             rsaMod.verifyPss(leafBytes, rawTranscript.items, cv.signature, .sha256) catch return error.ClientCertificateInvalid;
+        } else if (cv.sigAlg == cipher.sigAlgRsaPssRsaeSha384) {
+            rsaMod.verifyPss(leafBytes, rawTranscript.items, cv.signature, .sha384) catch return error.ClientCertificateInvalid;
+        } else if (cv.sigAlg == cipher.sigAlgRsaPssRsaeSha512) {
+            rsaMod.verifyPss(leafBytes, rawTranscript.items, cv.signature, .sha512) catch return error.ClientCertificateInvalid;
         } else if (cv.sigAlg == cipher.sigAlgRsaPkcs1Sha256) {
             rsaMod.verifyPkcs1(leafBytes, rawTranscript.items, cv.signature, .sha256) catch return error.ClientCertificateInvalid;
+        } else if (cv.sigAlg == cipher.sigAlgRsaPkcs1Sha384) {
+            rsaMod.verifyPkcs1(leafBytes, rawTranscript.items, cv.signature, .sha384) catch return error.ClientCertificateInvalid;
+        } else if (cv.sigAlg == cipher.sigAlgRsaPkcs1Sha512) {
+            rsaMod.verifyPkcs1(leafBytes, rawTranscript.items, cv.signature, .sha512) catch return error.ClientCertificateInvalid;
         } else return error.ClientCertificateInvalid;
         transcript.update(cvMsg.raw);
         clientAuthenticated = true;

@@ -56,7 +56,7 @@ Select or bound the native TLS version per client or request. Both default to TL
 }
 ```
 
-TLS 1.2 supports ECDSA P-256 and RSA (up to 4096-bit) server certificates, session-ID resumption, and RFC 5077 session tickets. The unified TLS client and the high-level HTTP client cache automatically offer and capture TLS 1.2 tickets for HTTPS over HTTP/1.1 and HTTP/2. TLS 1.3 ticket resumption and 0-RTT early data support all three TLS 1.3 cipher suites, including AES-256-GCM/SHA-384 with SHA-384 early secret derivation. See [tracked TLS limitations](/httpx.zig/docs/protocols/tls/#tracked-tls-limitations) for the full list, including extra signature schemes and the pending independent security review.
+TLS 1.2 supports ECDSA P-256/P-384, Ed25519, and RSA certificates, session-ID resumption, and RFC 5077 session tickets. The unified TLS client and the high-level HTTP client cache automatically offer and capture TLS 1.2 tickets for HTTPS over HTTP/1.1 and HTTP/2. TLS 1.3 ticket resumption and 0-RTT early data support all three TLS 1.3 cipher suites, including AES-256-GCM/SHA-384 with SHA-384 early secret derivation. See [Native TLS 1.3 and TLS 1.2](/httpx.zig/docs/protocols/tls/) for the full algorithm and protocol reference.
 
 ## Mutual TLS (mTLS)
 
