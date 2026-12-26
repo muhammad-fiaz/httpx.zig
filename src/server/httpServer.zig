@@ -2424,6 +2424,7 @@ pub const Server = struct {
                     dec.maxChunkSize = self.cfg.maxBody;
                     var acc: std.ArrayList(u8) = .empty;
                     var raw: std.ArrayList(u8) = .empty;
+                    var chunkReadBuf: [maxHeadBytes]u8 = undefined;
                     raw.appendSlice(arena, headBuf[blk.end..filled]) catch return false;
                     conn.setReadTimeoutMs(self.cfg.timeouts.requestBody);
                     while (true) {
@@ -2449,9 +2450,9 @@ pub const Server = struct {
                             upgradeInitial = raw.items[0..pending];
                             break;
                         }
-                        const n = conn.read(headBuf[0..]) catch return false;
+                        const n = conn.read(&chunkReadBuf) catch return false;
                         if (n == 0) return false;
-                        raw.appendSlice(arena, headBuf[0..n]) catch return false;
+                        raw.appendSlice(arena, chunkReadBuf[0..n]) catch return false;
                     }
                     body = acc.items;
                 },
@@ -3663,6 +3664,69 @@ test "raw socket 200KB content-length body roundtrip" {
     }
     try std.testing.expect(std.mem.indexOf(u8, rb[0..gotn], "204800") != null);
 }
+
+test "chunked request body read after 100-continue preserves request head" {
+    const a = std.testing.allocator;
+    var ctx0 = try tcp.IoContext.init(a);
+    defer ctx0.deinit();
+    var srv = Server.init(a, ctx0.io, .{ .port = 0, .limits = .{ .maxConnections = 1 } }) catch |err| return err;
+    defer srv.deinit();
+    const EchoH = struct {
+        fn h(ctx: *Context) anyerror!Response {
+            const tag = ctx.header("X-Test") orelse "";
+            const out = try std.fmt.allocPrint(ctx.allocator, "{s}:{s}:{s}", .{ ctx.path, tag, ctx.body });
+            return .{ .body = out };
+        }
+    };
+    try srv.router.post("/echo", EchoH.h, .{});
+    const R = struct {
+        fn run(s: *Server) void {
+            s.run();
+        }
+    };
+    const th = std.Thread.spawn(.{}, R.run, .{&srv}) catch |err| return err;
+    defer {
+        srv.requestShutdown();
+        th.join();
+    }
+
+    var c = tcp.connect(ctx0.io, "127.0.0.1", srv.localPort()) catch |err| return err;
+    defer c.close();
+    try c.writeAll(
+        "POST /echo HTTP/1.1\r\n" ++
+            "Host: x\r\n" ++
+            "X-Test: preserved\r\n" ++
+            "Expect: 100-continue\r\n" ++
+            "Transfer-Encoding: chunked\r\n" ++
+            "Connection: close\r\n" ++
+            "\r\n",
+    );
+
+    // Wait for 100 Continue so the chunks arrive in a separate server read.
+    var interim: [128]u8 = undefined;
+    var interimLen: usize = 0;
+    while (interimLen < interim.len) {
+        const n = try c.read(interim[interimLen..]);
+        if (n == 0) return error.UnexpectedEof;
+        interimLen += n;
+        if (std.mem.indexOf(u8, interim[0..interimLen], "\r\n\r\n") != null) break;
+    }
+    try std.testing.expect(std.mem.startsWith(u8, interim[0..interimLen], "HTTP/1.1 100 "));
+
+    try c.writeAll("5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n");
+
+    var resp = std.ArrayList(u8).empty;
+    defer resp.deinit(a);
+    var rb: [256]u8 = undefined;
+    while (true) {
+        const n = c.read(&rb) catch break;
+        if (n == 0) break;
+        try resp.appendSlice(a, rb[0..n]);
+    }
+    try std.testing.expect(std.mem.startsWith(u8, resp.items, "HTTP/1.1 200 "));
+    try std.testing.expect(std.mem.endsWith(u8, resp.items, "\r\n\r\n/echo:preserved:hello world"));
+}
+
 test "reason phrases cover common statuses" {
     try std.testing.expectEqualStrings("OK", statusMod.reasonPhrase(200));
     try std.testing.expectEqualStrings("Not Found", statusMod.reasonPhrase(404));
