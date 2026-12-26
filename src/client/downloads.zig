@@ -44,6 +44,7 @@ const loaders = if (builtin.os.tag != .wasi) @import("loaders") else struct {
     };
 };
 const tint = @import("tint");
+const env = @import("../utils/env.zig");
 const clock = @import("../common/root.zig").clock;
 const Method = @import("../common/http/root.zig").method.Method;
 const Status = @import("../common/http/root.zig").status.Status;
@@ -737,6 +738,10 @@ pub fn sanitizeFilename(name: []const u8) []const u8 {
     // extension ("CON", "nul.txt", "COM1"). Creating one fails or writes to
     // hardware, so an untrusted Content-Disposition must not select them.
     if (isWindowsReservedName(s)) return "downloaded_file";
+    // Reject control characters and ':' (Windows drive letters / ADS streams).
+    for (s) |ch| {
+        if (ch < 0x20 or ch == 0x7F or ch == ':') return "downloaded_file";
+    }
 
     return s;
 }
@@ -945,7 +950,17 @@ pub const Downloader = struct {
                 break;
             } else |err| {
                 // Deterministic outcomes are never retried.
-                if (err == DownloadError.Cancelled or err == DownloadError.DestinationExists or err == DownloadError.ChecksumMismatch or err == DownloadError.RangeUnsatisfiable) {
+                if (err == DownloadError.Cancelled or
+                    err == DownloadError.DestinationExists or
+                    err == DownloadError.ChecksumMismatch or
+                    err == DownloadError.RangeUnsatisfiable or
+                    err == DownloadError.BadRequest or
+                    err == DownloadError.AuthenticationFailed or
+                    err == DownloadError.FileNotFound or
+                    err == DownloadError.ResponseTooLarge or
+                    err == DownloadError.ResponseTooSmall or
+                    err == DownloadError.InvalidConfig)
+                {
                     if (isTemp and !options.existing.isResume()) {
                         _ = FileOps.deleteFile(self.client.io, tempPath);
                     }
@@ -957,7 +972,7 @@ pub const Downloader = struct {
                     }
                     return err;
                 }
-                clock.sleepMillis(self.client.io, options.retryMs * (@as(u64, 1) << @intCast(@min(attempt, 4))));
+                clock.sleepMillis(self.client.io, options.retryMs *| (@as(u64, 1) << @intCast(@min(attempt, 4))));
             }
         }
 
@@ -991,6 +1006,7 @@ pub const Downloader = struct {
 
         // Authentication
         var authBuf: [256]u8 = undefined;
+        defer std.crypto.secureZero(u8, &authBuf);
         if (options.bearerAuth) |token| {
             const val = std.fmt.bufPrint(&authBuf, "Bearer {s}", .{token}) catch return DownloadError.AuthenticationFailed;
             customHeaders.append(self.allocator, .{ .name = "Authorization", .value = val }) catch return DownloadError.OutOfMemory;
@@ -1051,14 +1067,9 @@ pub const Downloader = struct {
 
         // Check 304 Not Modified
         if (resp.status == 304) {
-            return .{
-                .destination = destPath,
-                .downloadedBytes = 0,
-                .totalBytes = null,
-                .elapsedMs = 0,
-                .statusCode = 304,
-                .skipped = true,
-            };
+            var r = makeDownloadResult(destPath, 0, null, 0, 304);
+            r.skipped = true;
+            return r;
         }
 
         // Validate Status Code
@@ -1108,7 +1119,7 @@ pub const Downloader = struct {
         var totalSize: ?u64 = null;
         if (resp.header("content-length")) |cl| {
             if (std.fmt.parseInt(u64, std.mem.trim(u8, cl, " "), 10)) |val| {
-                totalSize = val + actualOffset;
+                totalSize = std.math.add(u64, val, actualOffset) catch return DownloadError.ResponseTooLarge;
             } else |_| {}
         }
         // Content-Range carries the complete length even when the 206
@@ -1143,8 +1154,9 @@ pub const Downloader = struct {
         // Streaming to file with incremental hashing
         var hasher = Hasher.init(options.verify);
 
-        // If resuming, hash existing bytes
-        if (actualOffset > 0 and (options.verify.sha256 != null or options.verify.sha512 != null)) {
+        // If resuming, hash existing bytes so every enabled digest and
+        // returned sha256Hex cover the full file.
+        if (actualOffset > 0) {
             const rf = FileOps.openRead(self.client.io, tempPath) orelse return DownloadError.FileReadFailed;
             defer FileOps.close(self.client.io, rf);
             var rBuf: [32 * 1024]u8 = undefined;
@@ -1175,13 +1187,33 @@ pub const Downloader = struct {
             const end = @min(chunkPos + chunkSize, bodyData.len);
             const chunk = bodyData[chunkPos..end];
 
+            if (options.verify.maxSize) |max| {
+                if (chunk.len > max -| writtenBytes) {
+                    tracker.fail();
+                    return DownloadError.ResponseTooLarge;
+                }
+            }
+
             if (!FileOps.writeAllAt(self.client.io, fileHandle, chunk, writtenBytes)) return DownloadError.FileWriteFailed;
             hasher.update(chunk);
 
-            writtenBytes += chunk.len;
+            writtenBytes +|= chunk.len;
             chunkPos = end;
 
             tracker.update(writtenBytes);
+        }
+
+        if (options.verify.minSize) |min| {
+            if (writtenBytes < min) {
+                tracker.fail();
+                return DownloadError.ResponseTooSmall;
+            }
+        }
+        if (options.verify.expectedSize) |exp| {
+            if (writtenBytes != exp) {
+                tracker.fail();
+                return DownloadError.ChecksumMismatch;
+            }
         }
 
         // Verify checksums
@@ -1264,6 +1296,8 @@ pub const ProgressTracker = struct {
 
         const shouldRenderBar = (self.options.progress == .auto and self.isTty) or (self.options.progress == .enabled);
         if (shouldRenderBar) {
+            const noColor = if (env.get("NO_COLOR")) |v| v.len > 0 else false;
+            const useColor = self.isTty and !noColor;
             const tot = totalSize orelse 100;
             const pb = loaders.ProgressBar.init(self.allocator, self.io, .{
                 .total = tot,
@@ -1275,7 +1309,7 @@ pub const ProgressTracker = struct {
                     .leftBracket = "[",
                     .rightBracket = "]",
                 },
-                .color = tint.color.ansi4.cyan.fg(),
+                .color = if (useColor) tint.color.ansi4.cyan.fg() else null,
                 .template = if (totalSize != null)
                     "{prefix} {bar} {percent}% | {elapsed} | {speed} | ETA: {eta}"
                 else
@@ -1809,4 +1843,10 @@ test "verification options reject malformed checksums and conflicting bounds" {
     try std.testing.expectError(DownloadError.InvalidConfig, verifyFile("missing.bin", .{ .expectedSize = 5, .minSize = 10 }));
     var hasher = Hasher.init(.{});
     try std.testing.expectError(DownloadError.InvalidConfig, hasher.verify(.{ .md5 = "zz" }));
+}
+
+test "filename sanitization rejects control chars and colons" {
+    try std.testing.expectEqualStrings("downloaded_file", sanitizeFilename("file.txt:ads"));
+    try std.testing.expectEqualStrings("downloaded_file", sanitizeFilename("bad\r\nname.txt"));
+    try std.testing.expectEqualStrings("downloaded_file", sanitizeFilename("bad\x00name.txt"));
 }

@@ -125,7 +125,7 @@ pub const PathValidator = struct {
         const timeout = self.probeMs();
         var expired = false;
         for (self.queue[0..self.sentLen]) |q| {
-            if (nowMs >= q.tsMs + timeout) {
+            if (nowMs >= q.tsMs +| timeout) {
                 expired = true;
                 break;
             }
@@ -154,7 +154,7 @@ pub const PathValidator = struct {
         const timeout = self.probeMs();
         var expired = false;
         for (self.queue[0..self.sentLen]) |challenge| {
-            if (nowMs >= challenge.tsMs + timeout) {
+            if (nowMs >= challenge.tsMs +| timeout) {
                 expired = true;
                 break;
             }
@@ -179,12 +179,12 @@ pub const PathValidator = struct {
     }
 
     fn probeMs(self: *const PathValidator) u64 {
-        return 3 * self.ptoBaseMs;
+        return 3 *| self.ptoBaseMs;
     }
 
     /// Converts to tal milliseconds.
     pub fn totalMs(self: *const PathValidator) u64 {
-        return 3 * self.probeMs();
+        return 3 *| self.probeMs();
     }
 
     /// Reports whether validated.

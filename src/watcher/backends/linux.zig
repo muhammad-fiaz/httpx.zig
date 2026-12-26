@@ -181,11 +181,14 @@ pub const Backend = struct {
             while (off + @sizeOf(linux.inotify_event) <= n) {
                 const ev: *const linux.inotify_event = @ptrCast(@alignCast(&buf[off]));
                 const nameLen: usize = ev.len;
-                const name = if (nameLen > 0 and off + @sizeOf(linux.inotify_event) + nameLen <= n)
-                    std.mem.span(@as([*:0]const u8, @ptrCast(&buf[off + @sizeOf(linux.inotify_event)])))
+                const hdrSize = @sizeOf(linux.inotify_event);
+                const avail = n - off - hdrSize;
+                const name = if (nameLen > 0 and nameLen <= avail)
+                    std.mem.sliceTo(buf[off + hdrSize ..][0..nameLen], 0)
                 else
                     "";
-                off += @sizeOf(linux.inotify_event) + nameLen;
+                if (nameLen > avail) break;
+                off += hdrSize + nameLen;
                 try self.translate(allocator, &out, ev, name);
                 if (self.dirty) break;
             }

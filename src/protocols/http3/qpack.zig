@@ -249,8 +249,8 @@ pub fn decodeInt(data: []const u8, offset: *usize, prefixBits: u4) Error!u64 {
             terminated = true;
             break;
         }
+        if (shift >= 63) return Error.InvalidInstruction;
         shift += 7;
-        if (shift > 63) return Error.InvalidInstruction;
     }
     if (!terminated) return Error.Truncated;
     return value;
@@ -316,7 +316,7 @@ pub const DynTable = struct {
         errdefer allocator.free(ownedValue);
 
         // Evict oldest entries until the new one fits.
-        while (self.currentSize + total > self.maxSize and self.entries.items.len > 0) {
+        while (self.currentSize > self.maxSize - total and self.entries.items.len > 0) {
             const old = self.entries.orderedRemove(0);
             self.currentSize -%= old.totalSize;
             self.baseIndex = std.math.add(u64, self.baseIndex, 1) catch return Error.OutOfMemory;
@@ -671,7 +671,7 @@ pub const Encoder = struct {
         try self.emitString(&ins, value, 7);
         try self.pending.ensureUnusedCapacity(self.allocator, ins.items.len);
 
-        while (dt.currentSize + total > dt.maxSize and dt.entries.items.len > 0) {
+        while (dt.currentSize > dt.maxSize - total and dt.entries.items.len > 0) {
             const oldestAbs = dt.baseIndex;
             if (oldestAbs >= self.evictBarrier) return null;
             const old = dt.entries.orderedRemove(0);
@@ -680,7 +680,7 @@ pub const Encoder = struct {
             self.allocator.free(old.name);
             self.allocator.free(old.value);
         }
-        if (dt.currentSize + total > dt.maxSize) return null;
+        if (dt.currentSize > dt.maxSize - total) return null;
         const abs = try dt.insert(self.allocator, name, value);
         self.pending.appendSliceAssumeCapacity(ins.items);
         self.sectionUsedDynamic = true;
@@ -767,7 +767,8 @@ pub const Encoder = struct {
     /// then corruption (InvalidInstruction), otherwise it is buffered
     /// until more bytes arrive.
     pub fn readDecoderStream(self: *Encoder, data: []const u8, fin: bool) !void {
-        if (self.decBuf.items.len - self.decOff + data.len > MAX_DECODER_BUF) {
+        const pendingDec = self.decBuf.items.len - self.decOff;
+        if (data.len > MAX_DECODER_BUF -| pendingDec) {
             return Error.InvalidInstruction;
         }
         try self.decBuf.appendSlice(self.allocator, data);
@@ -916,7 +917,8 @@ pub const Decoder = struct {
     /// malformed is InvalidInstruction (connection error
     /// QPACK_ENCODER_STREAM_ERROR).
     pub fn readEncoderStream(self: *Decoder, data: []const u8, fin: bool) !void {
-        if (self.encBuf.items.len - self.encOff + data.len > MAX_ENCODER_BUF) {
+        const pendingEnc = self.encBuf.items.len - self.encOff;
+        if (data.len > MAX_ENCODER_BUF -| pendingEnc) {
             return Error.InvalidInstruction;
         }
         try self.encBuf.appendSlice(self.allocator, data);
@@ -1927,4 +1929,12 @@ test "qpack decodeSectionInner frees partial allocated fields on error" {
     // followed by an invalid continuation byte that causes Truncated error.
     const malformed = "\x20\x04test\x05value\x20\x04abc";
     try std.testing.expectError(Error.InvalidInstruction, dec.decodeSection(malformed));
+}
+
+test "decodeInt rejects 10th continuation byte without shift overflow panic" {
+    var bad: [12]u8 = @splat(0x80);
+    bad[0] = 0xFF;
+    bad[11] = 0x00;
+    var off: usize = 0;
+    try std.testing.expectError(Error.InvalidInstruction, decodeInt(&bad, &off, 8));
 }

@@ -84,7 +84,7 @@ pub const jsonrpc = struct {
             switch (parsed.value) {
                 .object => |obj| return try self.dispatchOne(ctx, obj),
                 .array => |arr| {
-                    if (arr.items.len == 0) {
+                    if (arr.items.len == 0 or arr.items.len > 256) {
                         return try formatError(ctx.allocator, .null, .invalidRequest, "Invalid Request");
                     }
                     var out: std.Io.Writer.Allocating = .init(ctx.allocator);
@@ -323,7 +323,17 @@ pub const grpc = struct {
         defer txt.deinit();
         try txt.writer.print("grpc-status:{d}\r\n", .{@backingInt(status)});
         if (message) |msg| {
-            if (msg.len > 0) try txt.writer.print("grpc-message:{s}\r\n", .{msg});
+            if (msg.len > 0) {
+                try txt.writer.writeAll("grpc-message:");
+                for (msg) |ch| {
+                    if (ch == '\r' or ch == '\n' or ch == 0) {
+                        try txt.writer.writeByte(' ');
+                    } else {
+                        try txt.writer.writeByte(ch);
+                    }
+                }
+                try txt.writer.writeAll("\r\n");
+            }
         }
         const payload = txt.written();
         if (payload.len > std.math.maxInt(u32)) return FrameError.FrameTooLarge;
@@ -808,6 +818,14 @@ pub const trpc = struct {
                 var count: usize = 0;
                 var parts = std.mem.splitScalar(u8, procName, ',');
                 while (parts.next()) |name| {
+                    if (count >= 64) {
+                        out.deinit();
+                        return .{
+                            .status = 400,
+                            .body = try formatError(ctx.allocator, 400, "BAD_REQUEST", "tRPC batch exceeds limit"),
+                            .contentType = "application/json",
+                        };
+                    }
                     if (count > 0) try out.writer.writeByte(',');
                     const handler = table.get(name) orelse {
                         const errJson = try formatError(ctx.allocator, 404, "NOT_FOUND", "procedure not found");
@@ -870,10 +888,19 @@ pub const trpc = struct {
         }
 
         pub fn query(self: *Client, allocator: Allocator, procName: []const u8, inputJson: ?[]const u8) !clientMod.Response {
-            const url = if (inputJson) |inp|
-                try std.fmt.allocPrint(allocator, "{s}/{s}?input={s}", .{ self.baseUrl, procName, inp })
-            else
-                try std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.baseUrl, procName });
+            const url = if (inputJson) |inp| blk: {
+                var enc = std.Io.Writer.Allocating.init(allocator);
+                defer enc.deinit();
+                const hex = "0123456789ABCDEF";
+                for (inp) |ch| {
+                    if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.' or ch == '~') {
+                        try enc.writer.writeByte(ch);
+                    } else {
+                        try enc.writer.writeAll(&.{ '%', hex[ch >> 4], hex[ch & 0x0F] });
+                    }
+                }
+                break :blk try std.fmt.allocPrint(allocator, "{s}/{s}?input={s}", .{ self.baseUrl, procName, enc.written() });
+            } else try std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.baseUrl, procName });
             defer allocator.free(url);
             return self.http.get(url, .{});
         }
@@ -981,9 +1008,16 @@ pub const xmlrpc = struct {
         try writer.writeAll("</value>");
     }
 
+    const maxParseDepth: usize = 32;
+
     /// Parses one `<value>...</value>` element recursively (supports `int`/`i4`,
     /// `boolean`, `string`, `double`, `array`, and `struct`). Caller frees with `freeValue`.
     pub fn parseValue(allocator: Allocator, xml: []const u8) !Value {
+        return parseValueDepth(allocator, xml, 0);
+    }
+
+    fn parseValueDepth(allocator: Allocator, xml: []const u8, depth: usize) !Value {
+        if (depth >= maxParseDepth) return error.InvalidXmlRpc;
         const start = (std.mem.indexOf(u8, xml, "<value>") orelse return error.InvalidXmlRpc) + "<value>".len;
         const inner = std.mem.trim(u8, xml[start..], " \t\r\n");
 
@@ -1020,7 +1054,8 @@ pub const xmlrpc = struct {
                 const vStart = std.mem.indexOfPos(u8, inner, pos, "<value>") orelse break;
                 if (vStart >= dataEnd) break;
                 const vEnd = try findMatchingValueClose(inner, vStart);
-                const val = try parseValue(allocator, inner[vStart..vEnd]);
+                if (vEnd > dataEnd) return error.InvalidXmlRpc;
+                const val = try parseValueDepth(allocator, inner[vStart..vEnd], depth + 1);
                 errdefer freeValue(allocator, val);
                 try items.append(allocator, val);
                 pos = vEnd;
@@ -1043,15 +1078,20 @@ pub const xmlrpc = struct {
                 const mStart = std.mem.indexOfPos(u8, inner, pos, "<member>") orelse break;
                 if (mStart >= sEnd) break;
                 const nStart = (std.mem.indexOfPos(u8, inner, mStart, "<name>") orelse return error.InvalidXmlRpc) + "<name>".len;
+                if (nStart > sEnd) return error.InvalidXmlRpc;
                 const nEnd = std.mem.indexOfPos(u8, inner, nStart, "</name>") orelse return error.InvalidXmlRpc;
+                if (nEnd > sEnd) return error.InvalidXmlRpc;
                 const vStart = std.mem.indexOfPos(u8, inner, nEnd, "<value>") orelse return error.InvalidXmlRpc;
+                if (vStart >= sEnd) return error.InvalidXmlRpc;
                 const vEnd = try findMatchingValueClose(inner, vStart);
+                if (vEnd > sEnd) return error.InvalidXmlRpc;
                 const name = try unescapeAlloc(allocator, inner[nStart..nEnd]);
                 errdefer allocator.free(name);
-                const val = try parseValue(allocator, inner[vStart..vEnd]);
+                const val = try parseValueDepth(allocator, inner[vStart..vEnd], depth + 1);
                 errdefer freeValue(allocator, val);
                 try members.append(allocator, .{ .name = name, .value = val });
                 const mEnd = std.mem.indexOfPos(u8, inner, vEnd, "</member>") orelse return error.InvalidXmlRpc;
+                if (mEnd > sEnd) return error.InvalidXmlRpc;
                 pos = mEnd + "</member>".len;
             }
             return .{ .@"struct" = try members.toOwnedSlice(allocator) };
@@ -1097,6 +1137,9 @@ pub const xmlrpc = struct {
                 i += 5;
             } else if (std.mem.startsWith(u8, s[i..], "&quot;")) {
                 try out.append(allocator, '"');
+                i += 6;
+            } else if (std.mem.startsWith(u8, s[i..], "&apos;")) {
+                try out.append(allocator, '\'');
                 i += 6;
             } else {
                 try out.append(allocator, s[i]);
@@ -1414,4 +1457,18 @@ test "grpc reflection listServices, trpc batching, and xmlrpc nested struct/arra
     try std.testing.expect(parsed.@"struct"[0].value.array[1].boolean);
     try std.testing.expectEqualStrings("x&y", parsed.@"struct"[0].value.array[2].string);
     try std.testing.expectEqual(@as(f64, 3.5), parsed.@"struct"[1].value.double);
+}
+
+test "xmlrpc enforces nesting depth and grpc trailers strip CRLF" {
+    const a = std.testing.allocator;
+    var deep = std.ArrayList(u8).empty;
+    defer deep.deinit(a);
+    for (0..40) |_| try deep.appendSlice(a, "<value><array><data>");
+    try deep.appendSlice(a, "<value><int>1</int></value>");
+    for (0..40) |_| try deep.appendSlice(a, "</data></array></value>");
+    try std.testing.expectError(error.InvalidXmlRpc, xmlrpc.parseValue(a, deep.items));
+
+    const trl = try grpc.encodeTrailerFrame(a, .internal, "bad\r\ngrpc-status:0");
+    defer a.free(trl);
+    try std.testing.expect(std.mem.indexOf(u8, trl[5..], "\r\ngrpc-status:0") == null);
 }

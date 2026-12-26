@@ -16,7 +16,8 @@ pub const BodySource = struct {
     readFn: *const fn (ctx: *anyopaque, buf: []u8) anyerror!usize,
     /// Known body length in bytes, or null when unknown.
     contentLength: ?u64 = null,
-    /// Optional callback returning trailers after the body completes.
+    /// Optional callback returning an allocator-owned slice of trailers after the body completes.
+    /// Callers free the returned slice with `a`; header names/values may be borrowed from the source.
     trailersFn: ?*const fn (ctx: *anyopaque, a: Allocator) anyerror!?[]const Header = null,
     /// Optional callback resetting the source.
     resetFn: ?*const fn (ctx: *anyopaque) anyerror!void = null,

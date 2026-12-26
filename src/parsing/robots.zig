@@ -132,7 +132,12 @@ fn buildRobotsRegex(allocator: Allocator, pattern: []const u8, isEndAnchored: bo
 /// Parses a `robots.txt` document.
 pub fn parse(allocator: Allocator, src: []const u8) !RobotsFile {
     var groups: std.ArrayList(UserAgentGroup) = .empty;
+    errdefer {
+        for (groups.items) |g| allocator.free(g.rules);
+        groups.deinit(allocator);
+    }
     var sitemaps: std.ArrayList([]const u8) = .empty;
+    errdefer sitemaps.deinit(allocator);
 
     var currentAgents: std.ArrayList([]const u8) = .empty;
     defer currentAgents.deinit(allocator);
@@ -155,13 +160,16 @@ pub fn parse(allocator: Allocator, src: []const u8) !RobotsFile {
         if (std.ascii.eqlIgnoreCase(key, "user-agent")) {
             if (currentRules.items.len > 0 and currentAgents.items.len > 0) {
                 for (currentAgents.items) |ua| {
+                    const rulesCopy = try allocator.dupe(Rule, currentRules.items);
+                    errdefer allocator.free(rulesCopy);
                     try groups.append(allocator, .{
                         .userAgent = ua,
-                        .rules = try currentRules.toOwnedSlice(allocator),
+                        .rules = rulesCopy,
                         .crawlDelay = currentDelay,
                     });
                 }
                 currentAgents.clearRetainingCapacity();
+                currentRules.clearRetainingCapacity();
                 currentDelay = null;
             }
             try currentAgents.append(allocator, val);
@@ -182,9 +190,11 @@ pub fn parse(allocator: Allocator, src: []const u8) !RobotsFile {
 
     if (currentAgents.items.len > 0) {
         for (currentAgents.items) |ua| {
+            const rulesCopy = try allocator.dupe(Rule, currentRules.items);
+            errdefer allocator.free(rulesCopy);
             try groups.append(allocator, .{
                 .userAgent = ua,
-                .rules = try currentRules.toOwnedSlice(allocator),
+                .rules = rulesCopy,
                 .crawlDelay = currentDelay,
             });
         }
@@ -242,4 +252,21 @@ test "robots wildcard and anchor matching" {
     try std.testing.expect(matchPath(a, "/*.php$", "/index.php"));
     try std.testing.expect(!matchPath(a, "/*.php$", "/index.php?query=1"));
     try std.testing.expect(!matchPath(a, "/*.php$", "/index.phps"));
+}
+
+test "robots applies shared rules to every consecutive User-agent line" {
+    const a = std.testing.allocator;
+    const src =
+        \\User-agent: BotA
+        \\User-agent: BotB
+        \\Disallow: /secret/
+        \\
+        \\User-agent: *
+        \\Allow: /
+    ;
+    var rf = try parse(a, src);
+    defer rf.deinit();
+    try std.testing.expect(!rf.isAllowed("BotA/1.0", "/secret/x"));
+    try std.testing.expect(!rf.isAllowed("BotB/1.0", "/secret/x"));
+    try std.testing.expect(rf.isAllowed("OtherBot", "/secret/x"));
 }

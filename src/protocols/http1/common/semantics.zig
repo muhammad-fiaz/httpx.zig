@@ -166,6 +166,16 @@ pub fn validRequestTargetAndHost(
         const hostPort = hostAuth.port orelse uriMod.defaultPort(uri.scheme);
         if (uriPort != hostPort) return false;
     }
+    if (form == .authority and hostCount == 1) {
+        const targetAuth = parseMod.parseAuthority(target) orelse return false;
+        const hostAuth = parseMod.parseAuthority(hostValue) orelse return false;
+        if (!std.ascii.eqlIgnoreCase(hostAuth.host, targetAuth.host)) return false;
+        if (hostAuth.port) |hp| {
+            if (targetAuth.port) |tp| {
+                if (hp != tp) return false;
+            }
+        }
+    }
     return true;
 }
 

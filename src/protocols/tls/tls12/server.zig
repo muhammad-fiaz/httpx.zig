@@ -60,6 +60,10 @@ pub const CachedSession = struct {
     masterSecret: [48]u8,
     suite: cipher.CipherSuite,
     extendedMasterSecret: bool,
+    createdMs: u64 = 0,
+    lifetimeSecs: u32 = 7200,
+    alpnBuf: [16]u8 = @splat(0),
+    alpnLen: u8 = 0,
 };
 
 /// Bounded thread-safe server-side TLS 1.2 session-ID resumption store.
@@ -214,6 +218,7 @@ pub const Connection = struct {
 
     pub fn deinit(self: *Connection) void {
         if (self.serverName) |s| self.allocator.free(s);
+        std.crypto.secureZero(u8, &self.leftoverBuf);
         self.keys.zero();
     }
 
@@ -260,6 +265,7 @@ pub const Connection = struct {
             defer self.allocator.free(r.fragment);
 
             var plainBuf: [rec.maxPlaintext]u8 = undefined;
+            defer std.crypto.secureZero(u8, &plainBuf);
             const plain = rec.open(r.ct, r.fragment, self.rxSeq, self.keys.clientKeySlice(), self.keys.clientIvSlice(), self.keys.suite, &plainBuf) catch |e| return mapRecErr(e);
             if (self.rxSeq == std.math.maxInt(u64)) return error.SequenceOverflow;
             self.rxSeq += 1;
@@ -402,7 +408,7 @@ pub fn acceptWithClientHello(
                 }
                 const r = (try readRecord(a, sock, allowLegacyClientHello)) orelse return error.TlsHandshakeFailed;
                 defer a.free(r.fragment);
-                if (r.ct != .handshake) return error.TlsHandshakeFailed;
+                if (r.ct != .handshake or r.fragment.len == 0) return error.TlsHandshakeFailed;
                 buf.appendSlice(a, r.fragment) catch return error.OutOfMemory;
             }
         }
@@ -478,7 +484,10 @@ pub fn acceptWithClientHello(
         }
     } else if (opts.sessionStore) |store| {
         if (store.get(ch.sessionId())) |cached| {
-            if (cached.suite == suite and cached.extendedMasterSecret == usedEms) {
+            const lifeMs = @as(u64, cached.lifetimeSecs) *| 1000;
+            const fresh = cached.lifetimeSecs > 0 and (cached.createdMs == 0 or (nowMs >= cached.createdMs and nowMs - cached.createdMs <= lifeMs));
+            const alpnOk = std.mem.eql(u8, selectedAlpnWire, cached.alpnBuf[0..cached.alpnLen]);
+            if (fresh and alpnOk and cached.suite == suite and cached.extendedMasterSecret == usedEms) {
                 resumeMasterOpt = cached.masterSecret;
                 resumeSidBuf = cached.sessionId;
                 resumeSidLen = 32;
@@ -586,7 +595,7 @@ pub fn acceptWithClientHello(
     // On a full handshake with ticket support, issue a stateless ticket when
     // key material is configured. RFC 5077 §3.4: the ServerHello session ID
     // is empty when issuing a ticket.
-    const issueTicket = opts.ticketKeys != null and ch.ticketSupport;
+    const issueTicket = opts.ticketKeys != null and opts.ticketLifetimeSecs > 0 and ch.ticketSupport;
 
     // Issue a fresh 32-byte session ID when stateful resumption is enabled
     // and no ticket is being issued.
@@ -725,6 +734,7 @@ pub fn acceptWithClientHello(
             skeSig = sigBuf[0..n];
         } else return error.TlsHandshakeFailed;
     } else if (edKpOpt) |edKp| {
+        if (!ch.sigEd25519) return error.TlsHandshakeFailed;
         var signed: [32 + 32 + 4 + 97]u8 = undefined;
         @memcpy(signed[0..32], &ch.random);
         @memcpy(signed[32..64], &serverRandom);
@@ -735,6 +745,7 @@ pub fn acceptWithClientHello(
         skeSigAlg = cipher.sigAlgEd25519;
         skeSig = sigBuf[0..edBytes.len];
     } else if (ec384KpOpt) |ec384Kp| {
+        if (!ch.sigEcdsaP384Sha384) return error.TlsHandshakeFailed;
         var signerNoise: [EcdsaP384.noise_length]u8 = undefined;
         io.randomSecure(&signerNoise) catch return error.TlsHandshakeFailed;
         var signer = ec384Kp.signer(signerNoise) catch return error.TlsHandshakeFailed;
@@ -745,6 +756,7 @@ pub fn acceptWithClientHello(
         skeSigAlg = cipher.sigAlgEcdsaP384Sha384;
         skeSig = sig.toDer(&sigDerBuf);
     } else {
+        if (!ch.sigEcdsaP256Sha256) return error.TlsHandshakeFailed;
         const ecKp = ecKpOpt orelse return error.PrivateKeyInvalid;
         var signerNoise: [EcdsaP256.noise_length]u8 = undefined;
         io.randomSecure(&signerNoise) catch return error.TlsHandshakeFailed;
@@ -1000,12 +1012,18 @@ pub fn acceptWithClientHello(
     socket.writeAll(sFinWire) catch return error.IoError;
 
     if (opts.sessionStore) |store| {
-        if (issuedSid.len == 32) {
+        if (issuedSid.len == 32 and selectedAlpnWire.len <= 16) {
+            var alpnStoreBuf: [16]u8 = @splat(0);
+            if (selectedAlpnWire.len > 0) @memcpy(alpnStoreBuf[0..selectedAlpnWire.len], selectedAlpnWire);
             store.put(.{
                 .sessionId = newSid,
                 .masterSecret = master,
                 .suite = suite,
                 .extendedMasterSecret = usedEms,
+                .createdMs = nowMs,
+                .lifetimeSecs = opts.ticketLifetimeSecs,
+                .alpnBuf = alpnStoreBuf,
+                .alpnLen = @intCast(selectedAlpnWire.len),
             });
         }
     }

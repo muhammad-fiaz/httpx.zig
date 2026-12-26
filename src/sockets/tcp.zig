@@ -945,7 +945,7 @@ pub const Listener = struct {
     address: net.IpAddress,
     boundPort: u16,
     family: addressMod.Family = .ip4,
-    closed: bool = false,
+    closed: std.atomic.Value(bool) = .init(false),
 
     /// Creates a listener from an explicit allocator, `std.Io`, and one
     /// inline `.{}`. `.{}` binds an ephemeral port on all interfaces;
@@ -1090,8 +1090,7 @@ pub const Listener = struct {
 
     /// Closes the listening socket. Idempotent; wakes a concurrent accept().
     pub fn close(self: *Listener, io: std.Io) void {
-        if (self.closed) return;
-        self.closed = true;
+        if (self.closed.swap(true, .acq_rel)) return;
         switch (self.inner) {
             .winsock => |s| if (isWindows) {
                 _ = ws.closesocket(s);

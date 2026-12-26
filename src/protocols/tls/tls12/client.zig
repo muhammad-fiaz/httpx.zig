@@ -76,8 +76,7 @@ pub const ClientSession = struct {
 
     /// True when a non-empty ticket is present and has not expired at `nowMs`.
     pub fn ticketUsable(self: *const ClientSession, nowMs: i64) bool {
-        if (self.ticketLen == 0) return false;
-        if (self.ticketLifetimeSecs == 0) return true;
+        if (self.ticketLen == 0 or self.ticketLifetimeSecs == 0) return false;
         if (nowMs < 0) return false;
         const lifetimeMs: u64 = @as(u64, self.ticketLifetimeSecs) * 1000;
         if (self.ticketIssuedMs > std.math.maxInt(u64) - lifetimeMs) return false;
@@ -94,6 +93,8 @@ pub const ClientSession = struct {
 pub const ConnectOptions = struct {
     verify: transportMod.VerifyMode = .caBundle,
     caPem: ?[]const u8 = null,
+    caBundle: ?*std.crypto.Certificate.Bundle = null,
+    caBundleLock: ?*std.Io.RwLock = null,
     clientCertPem: ?[]const u8 = null,
     clientKeyPem: ?[]const u8 = null,
     alpn: []const alpnMod.Protocol = &.{.@"http/1.1"},
@@ -209,6 +210,7 @@ pub const Connection = struct {
 
     pub fn deinit(self: *Connection) void {
         if (self.sessionState) |*s| s.zero();
+        std.crypto.secureZero(u8, &self.leftoverBuf);
         self.keys.zero();
     }
 
@@ -271,6 +273,7 @@ pub const Connection = struct {
             defer self.allocator.free(r.fragment);
 
             var plainBuf: [rec.maxPlaintext]u8 = undefined;
+            defer std.crypto.secureZero(u8, &plainBuf);
             const plain = rec.open(
                 r.ct,
                 r.fragment,
@@ -398,8 +401,7 @@ pub fn connect(
                 }
                 const r = (try readRecord(a, sock)) orelse return error.TlsHandshakeFailed;
                 defer a.free(r.fragment);
-                if (r.ct == .alert) return error.TlsHandshakeFailed;
-                if (r.ct != .handshake) return error.TlsHandshakeFailed;
+                if (r.ct == .alert or r.ct != .handshake or r.fragment.len == 0) return error.TlsHandshakeFailed;
                 buf.appendSlice(a, r.fragment) catch return error.OutOfMemory;
             }
         }
@@ -465,8 +467,7 @@ pub fn continueFromServerHello(
                 }
                 const r = (try readRecord(a, sock)) orelse return error.TlsHandshakeFailed;
                 defer a.free(r.fragment);
-                if (r.ct == .alert) return error.TlsHandshakeFailed;
-                if (r.ct != .handshake) return error.TlsHandshakeFailed;
+                if (r.ct == .alert or r.ct != .handshake or r.fragment.len == 0) return error.TlsHandshakeFailed;
                 buf.appendSlice(a, r.fragment) catch return error.OutOfMemory;
             }
         }
@@ -482,6 +483,37 @@ pub fn continueFromServerHello(
         // RFC 8446 §4.1.3: abort with illegal_parameter (47) on unexpected downgrade sentinel.
         sendFatalAlert(socket, 47);
         return error.DowngradeDetected;
+    }
+    if (opts.cipherSuites.len > 0) {
+        var suiteOffered = false;
+        for (opts.cipherSuites) |cs| {
+            if (cs == sh.suite) {
+                suiteOffered = true;
+                break;
+            }
+        }
+        if (!suiteOffered) {
+            sendFatalAlert(socket, 47);
+            return error.UnsupportedCipher;
+        }
+    }
+    if (sh.alpnRaw()) |selectedWire| {
+        if (opts.customAlpn.len > 0) {
+            var matched = false;
+            for (opts.customAlpn) |offered| {
+                if (std.mem.eql(u8, offered, selectedWire)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                sendFatalAlert(socket, 120);
+                return error.TlsHandshakeFailed;
+            }
+        } else if (alpnMod.validateClientSelection(opts.alpn, selectedWire) == null) {
+            sendFatalAlert(socket, 120);
+            return error.TlsHandshakeFailed;
+        }
     }
     transcript.update(shRaw);
     if (keepRaw) rawTranscript.appendSlice(allocator, shRaw) catch return error.OutOfMemory;
@@ -626,12 +658,21 @@ pub fn continueFromServerHello(
     transcript.update(certMsg.raw);
     if (keepRaw) rawTranscript.appendSlice(allocator, certMsg.raw) catch return error.OutOfMemory;
 
-    verifyMod.verifyServerChain(allocator, io, opts.verify, opts.caPem, host, ders) catch |e| switch (e) {
-        error.CertificateExpired => return error.CertificateExpired,
-        error.CertificateHostMismatch => return error.CertificateHostMismatch,
-        error.CertificateUntrusted => return error.CertificateUntrusted,
-        else => return error.TlsHandshakeFailed,
-    };
+    if (opts.verify == .caBundle and opts.caPem == null and opts.caBundle != null) {
+        verifyMod.verifyServerChainWithBundle(allocator, io, opts.caBundle.?, opts.caBundleLock, host, ders) catch |e| switch (e) {
+            error.CertificateExpired => return error.CertificateExpired,
+            error.CertificateHostMismatch => return error.CertificateHostMismatch,
+            error.CertificateUntrusted => return error.CertificateUntrusted,
+            else => return error.TlsHandshakeFailed,
+        };
+    } else {
+        verifyMod.verifyServerChain(allocator, io, opts.verify, opts.caPem, host, ders) catch |e| switch (e) {
+            error.CertificateExpired => return error.CertificateExpired,
+            error.CertificateHostMismatch => return error.CertificateHostMismatch,
+            error.CertificateUntrusted => return error.CertificateUntrusted,
+            else => return error.TlsHandshakeFailed,
+        };
+    }
     if (opts.pinnedSpkiSha256.len > 0) {
         verifyMod.verifySpkiPin(ders, opts.pinnedSpkiSha256) catch return error.CertificateUntrusted;
     }
@@ -645,10 +686,8 @@ pub fn continueFromServerHello(
         if (keepRaw) rawTranscript.appendSlice(allocator, csMsg.raw) catch return error.OutOfMemory;
         const ocspDer = hs.decodeCertificateStatus(csMsg.raw[4..]) catch return error.TlsHandshakeFailed;
         if (opts.verify != .none) {
-            var parsedOcsp = ocspMod.parseOcspResponse(allocator, ocspDer) catch return error.TlsHandshakeFailed;
-            defer parsedOcsp.deinit();
             const nowSec: i64 = @divFloor(clockMod.millisNow(io), 1000);
-            if (!parsedOcsp.isAllGood() or !parsedOcsp.isFresh(nowSec)) return error.TlsHandshakeFailed;
+            ocspMod.verifyStapledOcsp(allocator, ocspDer, ders, nowSec) catch return error.TlsHandshakeFailed;
         }
     } else if (opts.requireOcspStaple and opts.verify != .none) {
         sendFatalAlert(socket, 113); // bad_certificate_status_response
@@ -666,6 +705,19 @@ pub fn continueFromServerHello(
     defer allocator.free(skeMsg.raw);
     if (skeMsg.msgType != .server_key_exchange) return error.TlsHandshakeFailed;
     const ske = hs.decodeServerKeyExchange(skeMsg.raw[4..]) catch return error.TlsHandshakeFailed;
+    if (opts.curves.len > 0) {
+        var curveOffered = false;
+        for (opts.curves) |c| {
+            if (c == ske.curve) {
+                curveOffered = true;
+                break;
+            }
+        }
+        if (!curveOffered) {
+            sendFatalAlert(socket, 47);
+            return error.TlsHandshakeFailed;
+        }
+    }
     if (ske.sigAlg == cipher.sigAlgEcdsaP256Sha256 or ske.sigAlg == cipher.sigAlgEcdsaP384Sha384) {
         var leaf = certMod.X509Certificate.parseDer(ders[0]) catch return error.TlsHandshakeFailed;
         const curve = switch (leaf.parsed.pub_key_algo) {

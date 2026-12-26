@@ -84,6 +84,7 @@ pub const Cache = struct {
     pub fn endRender(self: *Cache) void {
         self.lock.lock();
         defer self.lock.unlock();
+        if (self.activeRenders == 0) return;
         self.activeRenders -= 1;
         if (self.activeRenders == 0) self.drainGarbageLocked();
     }
@@ -251,8 +252,11 @@ pub const Cache = struct {
     fn addDependencyInternal(self: *Cache, target: []const u8, dependent: []const u8) !void {
         const gop = try self.dependents.getOrPut(target);
         if (!gop.found_existing) {
-            gop.key_ptr.* = try self.allocator.dupe(u8, target);
             gop.value_ptr.* = std.ArrayList([]const u8).empty;
+            gop.key_ptr.* = self.allocator.dupe(u8, target) catch |err| {
+                self.dependents.removeByPtr(gop.key_ptr);
+                return err;
+            };
         }
 
         // Avoid duplicates
@@ -261,6 +265,7 @@ pub const Cache = struct {
         }
 
         const ownedDep = try self.allocator.dupe(u8, dependent);
+        errdefer self.allocator.free(ownedDep);
         try gop.value_ptr.append(self.allocator, ownedDep);
     }
 

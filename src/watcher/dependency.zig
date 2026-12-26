@@ -48,14 +48,18 @@ pub const DependencyGraph = struct {
         defer self.mu.unlock();
         const gop = try self.dependents.getOrPut(dependency);
         if (!gop.found_existing) {
-            gop.key_ptr.* = try self.allocator.dupe(u8, dependency);
             gop.value_ptr.* = std.StringHashMap(void).init(self.allocator);
+            const depKey = self.allocator.dupe(u8, dependency) catch |err| {
+                self.dependents.removeByPtr(gop.key_ptr);
+                return err;
+            };
+            gop.key_ptr.* = depKey;
         }
         errdefer {
             if (!gop.found_existing) {
                 self.allocator.free(gop.key_ptr.*);
                 gop.value_ptr.deinit();
-                _ = self.dependents.remove(dependency);
+                self.dependents.removeByPtr(gop.key_ptr);
             }
         }
         if (gop.value_ptr.contains(dependent)) return;
@@ -80,14 +84,18 @@ pub const DependencyGraph = struct {
         for (deps) |dep| {
             const gop = try self.dependents.getOrPut(dep);
             if (!gop.found_existing) {
-                gop.key_ptr.* = try self.allocator.dupe(u8, dep);
                 gop.value_ptr.* = std.StringHashMap(void).init(self.allocator);
+                const depKey = self.allocator.dupe(u8, dep) catch |err| {
+                    self.dependents.removeByPtr(gop.key_ptr);
+                    return err;
+                };
+                gop.key_ptr.* = depKey;
             }
             errdefer {
                 if (!gop.found_existing) {
                     self.allocator.free(gop.key_ptr.*);
                     gop.value_ptr.deinit();
-                    _ = self.dependents.remove(dep);
+                    self.dependents.removeByPtr(gop.key_ptr);
                 }
             }
             if (gop.value_ptr.contains(path)) continue;
@@ -172,4 +180,16 @@ test "dependency graph tracks transitive dependents" {
         a.free(affected2);
     }
     try std.testing.expectEqual(@as(usize, 2), affected2.len);
+}
+
+test "dependency graph handles allocation failures without corrupting map" {
+    const Case = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var g = DependencyGraph.init(allocator);
+            defer g.deinit();
+            try g.addEdge("a.html", "base.html");
+            try g.setDependencies("b.html", &.{ "base.html", "part.html" });
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }

@@ -582,7 +582,7 @@ pub const Client = struct {
                         try self.pumpQpack(now0);
                         try self.sendStreamCheckedWithPump(sid, &streamOff, thead, true, pump, dest, deadlineMs);
                     } else {
-                        try self.sendStreamCheckedWithPump(sid, &streamOff, head, true, pump, dest, deadlineMs);
+                        try self.sendStreamCheckedWithPump(sid, &streamOff, "", true, pump, dest, deadlineMs);
                     }
                 } else {
                     try self.sendStreamCheckedWithPump(sid, &streamOff, head, true, pump, dest, deadlineMs);

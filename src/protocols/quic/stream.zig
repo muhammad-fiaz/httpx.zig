@@ -244,7 +244,7 @@ pub const Stream = struct {
     /// Advertises more receive capacity by `delta` (MAX_STREAM_DATA value
     /// becomes recvMaxOffset + delta).
     pub fn extendRecvWindow(self: *Stream, delta: u64) void {
-        self.recvMaxOffset += delta;
+        self.recvMaxOffset +|= delta;
     }
 
     /// Reports whether the stream can accept more incoming data.
@@ -269,7 +269,7 @@ pub const Stream = struct {
 
     /// Records `n` sent bytes and the final-frame flag on the stream.
     pub fn recordSent(self: *Stream, n: u64, fin: bool) void {
-        self.sentOffset += n;
+        self.sentOffset +|= n;
         if (fin) self.finQueued = true;
     }
 };

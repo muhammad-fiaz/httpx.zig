@@ -170,7 +170,7 @@ pub const Stream = struct {
         if (self.endStreamSent) return error.InvalidState;
         switch (self.state) {
             .idle => self.state = if (endStream) State.halfClosedLocal else State.open,
-            .reservedLocal => self.state = .halfClosedRemote,
+            .reservedLocal => self.state = if (endStream) .closed else .halfClosedRemote,
             .open => {
                 if (endStream) self.state = .halfClosedLocal;
             },

@@ -239,9 +239,9 @@ pub const ReplayCache = struct {
             }
         }
 
-        // 2. Check duplicate
+        // 2. Check duplicate (constant-time)
         for (self.entries.items) |e| {
-            if (std.mem.eql(u8, &e.idHash, &digest)) {
+            if (std.crypto.timing_safe.eql([32]u8, e.idHash, digest)) {
                 return false; // Replay detected!
             }
         }
@@ -252,7 +252,7 @@ pub const ReplayCache = struct {
         }
 
         // 4. Record entry
-        const expiryMs = explicitExpiryMs orelse self.ticketExpiryMs orelse (nowMs + self.windowMs);
+        const expiryMs = explicitExpiryMs orelse self.ticketExpiryMs orelse (nowMs +| self.windowMs);
         self.entries.append(self.allocator, .{
             .idHash = digest,
             .seenAtMs = nowMs,
@@ -325,8 +325,9 @@ pub fn clientSessionFromTicketWithAlpn(
     var alpnBuf: [16]u8 = (@as([16]u8, @splat(0)));
     var alpnLen: u8 = 0;
     if (alpn) |a| {
-        alpnLen = @intCast(@min(a.len, 16));
-        @memcpy(alpnBuf[0..alpnLen], a[0..alpnLen]);
+        if (a.len > alpnBuf.len) return error.InvalidAlpn;
+        alpnLen = @intCast(a.len);
+        @memcpy(alpnBuf[0..alpnLen], a);
     }
     var result = ClientSession{
         .ticket = undefined,
@@ -436,13 +437,14 @@ pub const ClientSession = struct {
     /// True when the ticket matches host, freshness, and optional ALPN protocol.
     pub fn isUsableWithAlpn(self: *const ClientSession, host: []const u8, nowMs: u64, targetAlpn: ?[]const u8) bool {
         if (!std.mem.eql(u8, self.host, host)) return false;
-        if (self.ticket.len == 0) return false;
+        if (self.ticket.len == 0 or self.lifetimeSecs == 0) return false;
         if (targetAlpn) |a| {
-            if (self.alpnLen > 0 and !std.mem.eql(u8, self.alpn[0..self.alpnLen], a)) return false;
+            if (a.len > 0 and (self.alpnLen == 0 or !std.mem.eql(u8, self.alpn[0..self.alpnLen], a))) return false;
         }
-        const ageMs = @as(i64, @intCast(nowMs)) - @as(i64, @intCast(self.createdMs));
-        if (ageMs < 0) return false;
-        return ageMs < @as(i64, @intCast(self.lifetimeSecs)) * 1000 + ticketSkewMs;
+        if (nowMs < self.createdMs) return false;
+        const ageMs = nowMs - self.createdMs;
+        const maxAgeMs = (@as(u64, self.lifetimeSecs) *| 1000) +| @as(u64, @intCast(ticketSkewMs));
+        return ageMs < maxAgeMs;
     }
 
     /// Obfuscated ticket age for the ClientHello offer (RFC 8446 4.2.11.2).
@@ -472,6 +474,7 @@ pub const TicketKeys = struct {
 
     /// Rotates ticket keys, retaining the previous key for decryption.
     pub fn rotate(self: *TicketKeys, next: [32]u8) void {
+        if (self.previous) |*prev| std.crypto.secureZero(u8, prev);
         self.previous = self.current;
         self.current = next;
     }
@@ -563,6 +566,13 @@ pub const TicketKeys = struct {
             ok = true;
             break;
         }
+        if (!ok) {
+            for (self.additionalKeys) |k| {
+                ChaCha20Poly1305.decrypt(plain[0..plainLen], ct, tag, &.{}, nonce, k) catch continue;
+                ok = true;
+                break;
+            }
+        }
         if (!ok) return error.InvalidTicket;
         defer std.crypto.secureZero(u8, &plain);
 
@@ -577,8 +587,10 @@ pub const TicketKeys = struct {
         const lifetime = std.mem.readInt(u32, plain[14..18], .big);
         const ageAdd = std.mem.readInt(u32, plain[18..22], .big);
         if (lifetime == 0) return error.InvalidTicket;
-        const ageMs = @as(i64, @intCast(nowMs)) - @as(i64, @intCast(created));
-        if (ageMs < 0 or ageMs > @as(i64, @intCast(lifetime)) * 1000 + ticketSkewMs) {
+        if (nowMs < created) return error.TicketExpired;
+        const ageMs = nowMs - created;
+        const maxAgeMs = (@as(u64, lifetime) *| 1000) +| @as(u64, @intCast(ticketSkewMs));
+        if (ageMs > maxAgeMs) {
             return error.TicketExpired;
         }
 
@@ -743,4 +755,31 @@ test "client session duplication frees ticket when host allocation fails" {
     try std.testing.expectError(error.OutOfMemory, session.dupe(failing.allocator()));
     try std.testing.expect(failing.has_induced_failure);
     try std.testing.expectEqual(failing.allocations, failing.deallocations);
+}
+
+test "TicketKeys.open checks additionalKeys and ClientSession rejects empty ALPN mismatch" {
+    const a = std.testing.allocator;
+    var keys = TicketKeys{ .current = @splat(0x11) };
+    const psk: [32]u8 = @splat(0x42);
+    const blob = try keys.seal(testIo.get(), &psk, .AES_128_GCM_SHA256, 1_000, 60, 1, 0, "h2");
+    keys.rotate(@splat(0x22));
+    keys.rotate(@splat(0x33));
+    const extra = [_][32]u8{@splat(0x11)};
+    keys.additionalKeys = &extra;
+    const opened = try keys.open(&blob, 2_000);
+    try std.testing.expectEqualSlices(u8, &psk, opened.psk[0..32]);
+
+    var s = ClientSession{
+        .ticket = try a.dupe(u8, "tok"),
+        .psk = @splat(0),
+        .ageAdd = 0,
+        .createdMs = 1_000,
+        .lifetimeSecs = 60,
+        .suite = .AES_128_GCM_SHA256,
+        .host = try a.dupe(u8, "example.com"),
+    };
+    defer s.deinit(a);
+    try std.testing.expect(!s.isUsableWithAlpn("example.com", 2_000, "h2"));
+    s.lifetimeSecs = 0;
+    try std.testing.expect(!s.isUsableWithAlpn("example.com", 2_000, null));
 }

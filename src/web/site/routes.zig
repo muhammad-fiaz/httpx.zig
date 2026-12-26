@@ -524,13 +524,14 @@ fn placeCandidate(
 
     if (foeCount == 0) {
         const idx = routes.items.len;
+        var appended = false;
         errdefer {
             // Roll back a half-registered entry on OOM.
             _ = byKey.remove(pend.clean);
             if (pend.ext) |e| _ = byKey.remove(e);
             for (pend.aliases) |a| _ = byKey.remove(a);
             freePending(allocator, pend);
-            _ = routes.pop();
+            if (appended) _ = routes.pop();
         }
         try routes.append(allocator, .{
             .file = pend.file,
@@ -541,6 +542,7 @@ fn placeCandidate(
             .isIndex = pend.isIndex,
             .rank = pend.rank,
         });
+        appended = true;
         try byKey.put(pend.clean, idx);
         if (pend.ext) |e| try byKey.put(e, idx);
         for (pend.aliases) |a| try byKey.put(a, idx);
@@ -584,12 +586,13 @@ fn placeCandidate(
         evictAt(allocator, routes, byKey, shapes, idx);
     }
     const idx = routes.items.len;
+    var appended = false;
     errdefer {
         _ = byKey.remove(pend.clean);
         if (pend.ext) |e| _ = byKey.remove(e);
         for (pend.aliases) |a| _ = byKey.remove(a);
         freePending(allocator, pend);
-        _ = routes.pop();
+        if (appended) _ = routes.pop();
     }
     try routes.append(allocator, .{
         .file = pend.file,
@@ -600,6 +603,7 @@ fn placeCandidate(
         .isIndex = pend.isIndex,
         .rank = pend.rank,
     });
+    appended = true;
     try byKey.put(pend.clean, idx);
     if (pend.ext) |e| try byKey.put(e, idx);
     for (pend.aliases) |a| try byKey.put(a, idx);

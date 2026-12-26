@@ -103,7 +103,7 @@ const maxReplyBytes: usize = 1024 * 1024;
 const maxCommandBytes: usize = 510;
 
 fn validCommandLine(line: []const u8) bool {
-    return line.len <= maxCommandBytes and std.mem.indexOfAny(u8, line, "\r\n") == null;
+    return line.len <= maxCommandBytes and std.mem.indexOfAny(u8, line, "\r\n\x00") == null;
 }
 
 /// Parses one full reply starting at `buf[pos]`; multiline-aware.
@@ -341,6 +341,8 @@ pub const Connection = struct {
         const ipLen = @min(opts.activeIp.len, c.activeIp.len);
         @memcpy(c.activeIp[0..ipLen], opts.activeIp[0..ipLen]);
         c.activeIpLen = ipLen;
+        @memcpy(c.hostCopy[0..c.hostLen], opts.host[0..c.hostLen]);
+        errdefer c.deinit();
 
         const useTls = opts.secure or opts.implicitTls;
         if (useTls) {
@@ -354,8 +356,6 @@ pub const Connection = struct {
                 else => return FtpError.TlsHandshakeFailed,
             };
         }
-        @memcpy(c.hostCopy[0..c.hostLen], opts.host[0..c.hostLen]);
-        errdefer c.deinit();
 
         if (opts.implicitTls) {
             c.tlsVerify = opts.tlsVerify;
@@ -393,8 +393,13 @@ pub const Connection = struct {
         _ = opts;
         const box = self.allocator.create(CtrlTls) catch return FtpError.OutOfMemory;
         box.socket = self.ctrl;
+        self.ctrl.closeFlag.store(true, .release);
 
-        const owner = &(self.tlsClient orelse return FtpError.ProtocolError);
+        const owner = &(self.tlsClient orelse {
+            box.socket.close();
+            self.allocator.destroy(box);
+            return FtpError.ProtocolError;
+        });
         box.conn = owner.connect(&box.socket, self.hostCopy[0..self.hostLen], .{}) catch |err| {
             box.socket.close();
             self.allocator.destroy(box);
@@ -414,11 +419,15 @@ pub const Connection = struct {
 
         const box = self.allocator.create(CtrlTls) catch return FtpError.OutOfMemory;
         box.socket = self.ctrl;
+        self.ctrl.closeFlag.store(true, .release);
 
-        const owner = &(self.tlsClient orelse return FtpError.ProtocolError);
+        const owner = &(self.tlsClient orelse {
+            box.socket.close();
+            self.allocator.destroy(box);
+            return FtpError.ProtocolError;
+        });
         box.conn = owner.connect(&box.socket, self.hostCopy[0..self.hostLen], .{}) catch |err| {
-            // The handle was moved into the box: close it here so the
-            // outer errdefer's idempotent `ctrl.close()` is a no-op.
+            // Ownership moved into the box; outer errdefer's `ctrl.close()` is a no-op.
             box.socket.close();
             self.allocator.destroy(box);
             return mapTlsHandshakeErr(err);
@@ -551,6 +560,7 @@ pub const Connection = struct {
             230 => {},
             331 => {
                 var pbuf: [512]u8 = undefined;
+                defer std.crypto.secureZero(u8, &pbuf);
                 const passCmd = std.fmt.bufPrint(&pbuf, "PASS {s}", .{password}) catch return FtpError.WriteFailed;
                 const r2 = try self.expectCode(passCmd, 200, 299);
                 self.allocator.free(r2.text);
@@ -692,22 +702,33 @@ pub const Connection = struct {
         const pasv = try self.expectCode("PASV", 227, 227);
         defer self.allocator.free(pasv.text);
         const p = parsePasv(pasv.text) orelse return FtpError.MalformedPasv;
-        return self.dataToPasv(p.ip, p.port);
+        // Connect to the control host rather than the untrusted PASV IP to
+        // prevent FTP bounce / SSRF redirection to arbitrary addresses.
+        return self.dataTo(p.port);
     }
 
     /// TLS-wraps a connected data socket when `PROT P` was negotiated.
     /// FTP data protection reuses the control channel's trust policy and
     /// host identity (RFC 4217 Section 10): same SNI/hostname.
-    fn wrapData(self: *Connection, plain: tcp.Socket) FtpError!DataConn {
-        if (self.ctrlTls == null or !self.protPrivate) return .{ .plain = plain };
+    /// Always takes ownership of `plain` (marking the caller's copy closed).
+    fn wrapData(self: *Connection, plain: *tcp.Socket) FtpError!DataConn {
+        if (self.ctrlTls == null or !self.protPrivate) {
+            const out = plain.*;
+            plain.closeFlag.store(true, .release);
+            return .{ .plain = out };
+        }
 
+        const owner = &(self.tlsClient orelse {
+            plain.close();
+            return FtpError.ProtocolError;
+        });
         const box = self.allocator.create(DataTls) catch {
             plain.close();
             return FtpError.OutOfMemory;
         };
         errdefer self.allocator.destroy(box);
-        box.socket = plain;
-        const owner = &(self.tlsClient orelse return FtpError.ProtocolError);
+        box.socket = plain.*;
+        plain.closeFlag.store(true, .release);
         box.conn = owner.connect(&box.socket, self.hostCopy[0..self.hostLen], .{}) catch |err| {
             box.socket.close();
             return mapTlsHandshakeErr(err);
@@ -776,7 +797,7 @@ pub const Connection = struct {
         defer self.allocator.free(r.text);
         if (r.code != 150 and r.code != 125) return FtpError.ProtocolError;
         // The server has now accepted: safe to TLS-wrap the data leg.
-        var data = try self.wrapData(dataSock);
+        var data = try self.wrapData(&dataSock);
         errdefer self.dataClose(data);
 
         var chunk: [16384]u8 = undefined;
@@ -808,7 +829,7 @@ pub const Connection = struct {
         const r = try self.command(pre);
         defer self.allocator.free(r.text);
         if (r.code != 150 and r.code != 125) return FtpError.ProtocolError;
-        var data = try self.wrapData(dataSock);
+        var data = try self.wrapData(&dataSock);
         errdefer self.dataClose(data);
 
         while (try fill(ctx)) |slice| {
@@ -842,7 +863,7 @@ pub const Connection = struct {
         const r = try self.command(pre);
         defer self.allocator.free(r.text);
         if (r.code != 150 and r.code != 125) return FtpError.ProtocolError;
-        var data = try self.wrapData(dataSock);
+        var data = try self.wrapData(&dataSock);
         errdefer self.dataClose(data);
 
         var chunk: [8192]u8 = undefined;
@@ -1083,6 +1104,7 @@ test "reply parser rejects an out-of-range cursor" {
 test "ftp command line validation rejects injection and oversized input" {
     try std.testing.expect(validCommandLine("USER anonymous"));
     try std.testing.expect(!validCommandLine("USER guest\r\nQUIT"));
+    try std.testing.expect(!validCommandLine("USER guest\x00QUIT"));
     const oversized = (@as([(maxCommandBytes + 1)]u8, @splat('x')));
     try std.testing.expect(!validCommandLine(&oversized));
 }

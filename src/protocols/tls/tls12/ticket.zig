@@ -35,6 +35,7 @@ pub const TicketKeys = struct {
 
     /// Rotates the sealing key, retaining the previous key for decryption.
     pub fn rotate(self: *TicketKeys, next: [32]u8) void {
+        if (self.previous) |*prev| std.crypto.secureZero(u8, prev);
         self.previous = self.current;
         self.current = next;
     }
@@ -143,11 +144,10 @@ pub const TicketKeys = struct {
         const alpnLen = plain[19];
         if (alpnLen > alpnMax) return error.InvalidTicket;
 
-        if (lifetimeSecs > 0) {
-            const lifetimeMs: u64 = @as(u64, lifetimeSecs) * 1000;
-            if (createdMs > std.math.maxInt(u64) - lifetimeMs or nowMs > createdMs + lifetimeMs) {
-                return error.TicketExpired;
-            }
+        if (lifetimeSecs == 0) return error.InvalidTicket;
+        const lifetimeMs: u64 = @as(u64, lifetimeSecs) * 1000;
+        if (createdMs > std.math.maxInt(u64) - lifetimeMs or nowMs > createdMs + lifetimeMs) {
+            return error.TicketExpired;
         }
 
         var opened: Opened = .{

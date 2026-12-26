@@ -253,7 +253,7 @@ pub const Cache = struct {
                 if (self.entries.count() >= self.cfg.maxEntries) self.evictOneLocked();
                 self.entries.put(nameCopy, .{
                     .addrs = cl,
-                    .expiresAt = clock.monotonicMillis(self.io) + self.cfg.ttlMs,
+                    .expiresAt = clock.monotonicMillis(self.io) +| self.cfg.ttlMs,
                     .failed = false,
                 }) catch {
                     self.freeAddrs(cl);
@@ -298,7 +298,7 @@ pub const Cache = struct {
         if (self.entries.count() >= self.cfg.maxEntries) self.evictOneLocked();
         self.entries.put(nameOwned, .{
             .addrs = &.{},
-            .expiresAt = clock.monotonicMillis(self.io) + self.cfg.negativeTtlMs,
+            .expiresAt = clock.monotonicMillis(self.io) +| self.cfg.negativeTtlMs,
             .failed = true,
         }) catch {
             self.allocator.free(nameOwned);

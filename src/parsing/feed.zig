@@ -104,6 +104,7 @@ fn parseRss(allocator: Allocator, tree: *const dom.Tree) !Feed {
     }
 
     var entries: std.ArrayList(FeedEntry) = .empty;
+    errdefer entries.deinit(allocator);
     for (items.items) |itemIdx| {
         var entry = FeedEntry{};
         var iw = try tree.walk(allocator, itemIdx);
@@ -148,6 +149,7 @@ fn parseAtom(allocator: Allocator, tree: *const dom.Tree) !Feed {
     }
 
     var entries: std.ArrayList(FeedEntry) = .empty;
+    errdefer entries.deinit(allocator);
     for (items.items) |entryIdx| {
         var entry = FeedEntry{};
         var iw = try tree.walk(allocator, entryIdx);

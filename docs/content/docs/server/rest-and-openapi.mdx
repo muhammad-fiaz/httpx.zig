@@ -7,7 +7,7 @@ keywords:
   - "REST and OpenAPI 3.1"
   - "server"
   - "status"
-  - "std.http.Status"
+  - "httpx.Status"
   - "body"
   - "headers"
   - "mediaType"
@@ -46,7 +46,7 @@ fn getUser(ctx: *httpx.router.Context) !httpx.router.Result(UserResponse) {
 
 Handlers may take `(ctx)` or `(ctx, body)` and must return `!httpx.router.Result(T)`. `Result(T)` fields:
 
-- `status` (defaults to `.ok`): HTTP status as `std.http.Status` or numeric code.
+- `status` (defaults to `.ok`): HTTP status as `httpx.Status` or numeric code.
 - `body`: value of `T` (omit for `Result(void)`).
 - `headers` (defaults to `&.{}`): extra response headers.
 - `mediaType` (defaults to JSON): response content type override.

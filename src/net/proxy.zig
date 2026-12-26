@@ -328,12 +328,19 @@ fn formatConnectRequest(
     var authHeader: ?[]u8 = null;
     defer if (authHeader) |h| allocator.free(h);
     if (username) |user| {
+        if (std.mem.indexOfScalar(u8, user, ':') != null) return TunnelError.ProtocolViolation;
         const pass = password orelse "";
         const creds = std.fmt.allocPrint(allocator, "{s}:{s}", .{ user, pass }) catch return TunnelError.OutOfMemory;
-        defer allocator.free(creds);
+        defer {
+            std.crypto.secureZero(u8, creds);
+            allocator.free(creds);
+        }
         const encLen = std.base64.standard.Encoder.calcSize(creds.len);
         const enc = allocator.alloc(u8, encLen) catch return TunnelError.OutOfMemory;
-        defer allocator.free(enc);
+        defer {
+            std.crypto.secureZero(u8, enc);
+            allocator.free(enc);
+        }
         _ = std.base64.standard.Encoder.encode(enc, creds);
         authHeader = std.fmt.allocPrint(allocator, "Proxy-Authorization: Basic {s}\r\n", .{enc}) catch return TunnelError.OutOfMemory;
     }
@@ -363,15 +370,21 @@ pub fn tunnelHttpConnectOnSocket(
     defer allocator.free(reqBytes);
     sock.writeAll(reqBytes) catch return TunnelError.WriteFailed;
 
-    var resp: [512]u8 = undefined;
+    var resp: [4096]u8 = undefined;
     var readLen: usize = 0;
+    var headEnd: usize = 0;
     while (readLen < resp.len) {
         const n = sock.read(resp[readLen..]) catch return TunnelError.ReadFailed;
         if (n == 0) return TunnelError.ConnectFailed;
         readLen += n;
-        if (std.mem.indexOf(u8, resp[0..readLen], "\r\n\r\n") != null) break;
+        if (std.mem.indexOf(u8, resp[0..readLen], "\r\n\r\n")) |idx| {
+            headEnd = idx + 4;
+            break;
+        }
     }
-    if (readLen < 12 or !std.mem.startsWith(u8, resp[0..readLen], "HTTP/1.")) return TunnelError.ConnectFailed;
+    if (headEnd < 16 or !std.mem.startsWith(u8, resp[0..headEnd], "HTTP/1.")) return TunnelError.ConnectFailed;
+    const afterStatus = resp[12];
+    if (afterStatus != ' ' and afterStatus != '\r') return TunnelError.ConnectFailed;
     if (std.mem.eql(u8, resp[9..12], "407")) return TunnelError.ProxyAuthRequired;
     if (!std.mem.eql(u8, resp[9..12], "200")) return TunnelError.ConnectFailed;
 }
@@ -399,6 +412,7 @@ pub fn tunnelSocks5OnSocket(
         const p = password orelse return TunnelError.ProxyAuthRequired;
         if (u.len > 255 or p.len > 255) return TunnelError.ProtocolViolation;
         var authBuf: [515]u8 = undefined;
+        defer std.crypto.secureZero(u8, &authBuf);
         var pos: usize = 0;
         authBuf[pos] = 0x01;
         pos += 1;
@@ -491,6 +505,9 @@ pub fn tunnelSocks4OnSocket(
     remoteDns: bool,
 ) TunnelError!void {
     const user = username orelse "";
+    if (std.mem.indexOfScalar(u8, user, 0) != null or std.mem.indexOfScalar(u8, targetHost, 0) != null) {
+        return TunnelError.ProtocolViolation;
+    }
     var out = std.ArrayList(u8).empty;
     defer out.deinit(allocator);
     out.appendSlice(allocator, &.{ 0x04, 0x01 }) catch return TunnelError.OutOfMemory;
@@ -523,7 +540,7 @@ pub fn tunnelSocks4OnSocket(
     sock.writeAll(out.items) catch return TunnelError.WriteFailed;
     var reply: [8]u8 = undefined;
     try readExactSock(sock, &reply);
-    if (reply[1] != 0x5A) return TunnelError.ConnectFailed;
+    if (reply[0] != 0x00 or reply[1] != 0x5A) return TunnelError.ConnectFailed;
 }
 
 /// Wraps `outerSock` in a native TLS handshake to `proxyHost`, performs an encrypted
@@ -592,8 +609,9 @@ pub fn openTlsProxyTunnel(
         return TunnelError.WriteFailed;
     };
 
-    var resp: [512]u8 = undefined;
+    var resp: [4096]u8 = undefined;
     var readLen: usize = 0;
+    var headEnd: usize = 0;
     while (readLen < resp.len) {
         const n = box.tlsConn.read(resp[readLen..]) catch {
             box.tlsConn.deinit();
@@ -608,10 +626,20 @@ pub fn openTlsProxyTunnel(
             return TunnelError.ConnectFailed;
         }
         readLen += n;
-        if (std.mem.indexOf(u8, resp[0..readLen], "\r\n\r\n") != null) break;
+        if (std.mem.indexOf(u8, resp[0..readLen], "\r\n\r\n")) |idx| {
+            headEnd = idx + 4;
+            break;
+        }
     }
-    if (readLen < 12 or !std.mem.startsWith(u8, resp[0..readLen], "HTTP/1.") or !std.mem.eql(u8, resp[9..12], "200")) {
-        const is407 = readLen >= 12 and std.mem.startsWith(u8, resp[0..readLen], "HTTP/1.") and std.mem.eql(u8, resp[9..12], "407");
+    const statusOk = headEnd >= 16 and
+        std.mem.startsWith(u8, resp[0..headEnd], "HTTP/1.") and
+        (resp[12] == ' ' or resp[12] == '\r') and
+        std.mem.eql(u8, resp[9..12], "200");
+    if (!statusOk) {
+        const is407 = headEnd >= 16 and
+            std.mem.startsWith(u8, resp[0..headEnd], "HTTP/1.") and
+            (resp[12] == ' ' or resp[12] == '\r') and
+            std.mem.eql(u8, resp[9..12], "407");
         box.tlsConn.deinit();
         box.outerSock.close();
         allocator.destroy(box);

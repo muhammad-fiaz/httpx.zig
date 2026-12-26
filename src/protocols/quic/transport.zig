@@ -94,14 +94,14 @@ pub const Pump = struct {
     /// field is never shared across threads. Polls at ~1ms granularity;
     /// never blocks past the deadline.
     pub fn next(self: *Pump, deadlineMs: u64) !?Deliverable {
-        const t0: u64 = @intCast(clockMod.monotonicMillis(self.ep.io));
+        const t0: u64 = @intCast(@max(clockMod.monotonicMillis(self.ep.io), 0));
         while (true) {
             if (self.dead.load(.acquire)) return error.PumpStopped;
             self.mu.lock();
             const item = if (self.queue.items.len > 0) self.queue.orderedRemove(0) else null;
             self.mu.unlock();
             if (item) |q| return .{ .data = q.data, .from = q.from };
-            const now: u64 = @intCast(clockMod.monotonicMillis(self.ep.io));
+            const now: u64 = @intCast(@max(clockMod.monotonicMillis(self.ep.io), 0));
             if (now -| t0 >= deadlineMs) return null;
             clockMod.sleepMillis(self.ep.io, 1);
         }
@@ -315,7 +315,7 @@ fn datagramBytes(lengths: []const u32, chainable: []const bool, limit: usize) us
     var total: usize = 0;
     var count: usize = 0;
     for (lengths, 0..) |len, i| {
-        if (total + len > limit) break;
+        if (len > limit - total) break;
         total += len;
         count += 1;
         if (i >= chainable.len or !chainable[i]) break;

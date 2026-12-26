@@ -339,7 +339,7 @@ pub fn parse(arena: Allocator, htmlSrc: []const u8, limits: Limits) ParseError!T
     const issue = z.checkFirst(LimitsSchema, limits, &scratch, .{}) catch
         return error.InvalidLimits;
     if (issue != null) return error.InvalidLimits;
-    if (htmlSrc.len > limits.maxInputSize) return error.InputTooLarge;
+    if (htmlSrc.len > limits.maxInputSize or htmlSrc.len > std.math.maxInt(u32)) return error.InputTooLarge;
     var tree = try Tree.initCapacity(arena, @min(htmlSrc.len / 16 + 4, limits.maxNodes));
     errdefer tree.deinit(arena);
     const scan = try scanHtmlTokens(arena, htmlSrc);
@@ -464,6 +464,7 @@ const Builder = struct {
                         const contentEndPoint = if (closeIdx) |cj| tokens[cj].start_point else source_end;
                         if (contentEnd > tok.end) {
                             const rawContent = src[tok.end..contentEnd];
+                            if (rawContent.len > self.limits.maxTextBlock) return error.InputTooLarge;
                             const txtIdx = try self.tree.append(self.arena, .{
                                 .kind = .text,
                                 .data = rawContent,
@@ -610,6 +611,7 @@ fn parseAttrs(
         while (i < src.len and std.ascii.isWhitespace(src[i])) : (i += 1) {}
 
         if (i >= src.len or src[i] != '=') {
+            if (attrs.items.len >= limits.maxAttrs) return error.TooManyAttributes;
             try attrs.append(arena, .{ .name = attrName, .value = "" });
             continue;
         }
@@ -630,6 +632,7 @@ fn parseAttrs(
             attrValue = src[valStart..i];
         }
         if (attrValue.len > limits.maxAttrValue) return error.InputTooLarge;
+        if (attrs.items.len >= limits.maxAttrs) return error.TooManyAttributes;
         try attrs.append(arena, .{ .name = attrName, .value = attrValue });
     }
     return i;
@@ -788,4 +791,11 @@ test "html source points count bytes, not characters" {
     }
     try std.testing.expectEqual(@as(u32, 0), last.startPoint.row);
     try std.testing.expectEqual(@as(u32, 9), last.startPoint.column);
+}
+
+test "html enforces maxAttrs during parsing and maxTextBlock on raw text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.TooManyAttributes, parse(arena.allocator(), "<div a=1 b=2 c=3></div>", .{ .maxAttrs = 2 }));
+    try std.testing.expectError(error.InputTooLarge, parse(arena.allocator(), "<script>0123456789</script>", .{ .maxTextBlock = 5 }));
 }

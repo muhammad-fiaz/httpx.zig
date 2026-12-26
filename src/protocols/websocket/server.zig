@@ -135,6 +135,12 @@ pub fn accept(ctx: *Context, config: Config) !void {
         return;
     }
 
+    if (headerCount(ctx, "Sec-WebSocket-Version") != 1) {
+        state.errorStatus = 426;
+        state.errorText = "unsupported WebSocket version";
+        ctx.takeOver(.{ .handler = run, .userData = state });
+        return;
+    }
     const version = std.mem.trim(u8, headerValue(ctx, "Sec-WebSocket-Version") orelse "", " \t");
     if (!std.mem.eql(u8, version, "13")) {
         state.errorStatus = 426;
@@ -143,6 +149,12 @@ pub fn accept(ctx: *Context, config: Config) !void {
         return;
     }
 
+    if (headerCount(ctx, "Sec-WebSocket-Key") != 1) {
+        state.errorStatus = 400;
+        state.errorText = "invalid Sec-WebSocket-Key";
+        ctx.takeOver(.{ .handler = run, .userData = state });
+        return;
+    }
     const rawKey = std.mem.trim(u8, headerValue(ctx, "Sec-WebSocket-Key") orelse "", " \t");
     var decodedKey: [16]u8 = undefined;
     const validKey = blk: {
@@ -203,6 +215,14 @@ pub fn headerValue(ctx: *const Context, name: []const u8) ?[]const u8 {
         if (std.ascii.eqlIgnoreCase(header.name, name)) return header.value;
     }
     return null;
+}
+
+fn headerCount(ctx: *const Context, name: []const u8) usize {
+    var count: usize = 0;
+    for (ctx.headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, name)) count += 1;
+    }
+    return count;
 }
 
 fn run(ctx: *Context, transport: UpgradeTransport, buffered: []const u8) anyerror!void {

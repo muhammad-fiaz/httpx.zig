@@ -105,19 +105,34 @@ pub const ReconnectingEventSource = struct {
                 var parser = parserMod.EventParser.init(self.allocator);
                 defer parser.deinit();
 
+                const FeedCtx = struct {
+                    es: *ReconnectingEventSource,
+                    cbCtx: ?*anyopaque,
+                    cb: EventCallback,
+                    stop: bool = false,
+                    err: ?anyerror = null,
+
+                    fn handle(selfCtx: *@This(), ev: parserMod.Event) void {
+                        if (selfCtx.stop or selfCtx.err != null) return;
+                        selfCtx.es.recordEventMetadata(ev) catch |e| {
+                            selfCtx.err = e;
+                            return;
+                        };
+                        const keepGoing = selfCtx.cb(selfCtx.cbCtx, ev) catch |e| {
+                            selfCtx.err = e;
+                            return;
+                        };
+                        if (!keepGoing) selfCtx.stop = true;
+                    }
+                };
+                var feedCtx = FeedCtx{ .es = self, .cbCtx = ctx, .cb = onEvent };
+
                 while (true) {
                     const n = stream.read(&chunkBuf) catch break;
                     if (n == 0) break;
-                    var events = try parser.feed(self.allocator, chunkBuf[0..n]);
-                    defer {
-                        for (events.items) |*ev| ev.deinit(self.allocator);
-                        events.deinit(self.allocator);
-                    }
-                    for (events.items) |ev| {
-                        try self.recordEventMetadata(ev);
-                        const keepGoing = try onEvent(ctx, ev);
-                        if (!keepGoing) return;
-                    }
+                    try parser.feed(chunkBuf[0..n], &feedCtx, FeedCtx.handle);
+                    if (feedCtx.err) |e| return e;
+                    if (feedCtx.stop) return;
                 }
             } else |_| {}
 
@@ -205,6 +220,15 @@ test "ReconnectingEventSource tracks Last-Event-ID and retryMs, and LongPoller e
             return .{ .status = 200, .body = "event-ready", .contentType = "text/plain" };
         }
     }.handle);
+    try srv.get("/events", struct {
+        fn handle(_: *routerMod.Context) anyerror!routerMod.Response {
+            return .{
+                .status = 200,
+                .body = "id: 7\nretry: 100\ndata: hello\n\n",
+                .contentType = "text/event-stream",
+            };
+        }
+    }.handle);
     const th = try std.Thread.spawn(.{}, serverMod.Server.serve, .{&srv});
     defer {
         srv.stop();
@@ -214,13 +238,22 @@ test "ReconnectingEventSource tracks Last-Event-ID and retryMs, and LongPoller e
     var client = clientMod.Client.init(a, ioCtx.io, .{});
     defer client.deinit();
 
-    var es = try ReconnectingEventSource.init(a, ioCtx.io, &client, "http://127.0.0.1/events", .{});
-    defer es.deinit();
-    try es.recordEventMetadata(.{ .id = "42", .retryMs = 1500, .data = "hi" });
-    try std.testing.expectEqualStrings("42", es.lastEventId.?);
-    try std.testing.expectEqual(@as(u64, 1500), es.retryMs);
-
     var urlBuf: [64]u8 = undefined;
+    const eventsUrl = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/events", .{srv.localPort()});
+    var es = try ReconnectingEventSource.init(a, ioCtx.io, &client, eventsUrl, .{ .maxReconnects = 0, .timeoutMs = 2_000 });
+    defer es.deinit();
+    var seenEvents: usize = 0;
+    try es.run(&seenEvents, struct {
+        fn cb(ptr: ?*anyopaque, ev: parserMod.Event) anyerror!bool {
+            const c: *usize = @ptrCast(@alignCast(ptr.?));
+            if (std.mem.eql(u8, ev.data, "hello") and ev.id != null and std.mem.eql(u8, ev.id.?, "7")) c.* += 1;
+            return false;
+        }
+    }.cb);
+    try std.testing.expectEqual(@as(usize, 1), seenEvents);
+    try std.testing.expectEqualStrings("7", es.lastEventId.?);
+    try std.testing.expectEqual(@as(u64, 100), es.retryMs);
+
     const pollUrl = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/poll", .{srv.localPort()});
     const poller = try LongPoller.init(&client, ioCtx.io, .{ .maxPolls = 2, .timeoutMs = 2_000 });
     var count: usize = 0;

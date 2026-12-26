@@ -156,8 +156,9 @@ pub fn hkdfExpandLabel(prk: []const u8, comptime label: []const u8, out: []u8) v
 /// Derives output key material using HKDF-Expand-Label with `context`.
 /// Uses HKDF-SHA384 when `prk` is 48 bytes, HKDF-SHA256 when 32 bytes.
 pub fn hkdfExpandLabelWithContext(prk: []const u8, comptime label: []const u8, context: []const u8, out: []u8) void {
+    std.debug.assert(context.len <= 255);
     const fullLabel = "tls13 " ++ label;
-    var infoBuf: [2 + 1 + 64 + 1 + 32]u8 = undefined;
+    var infoBuf: [2 + 1 + 64 + 1 + 255]u8 = undefined;
     const total: u16 = @intCast(out.len);
     var w: usize = 0;
     infoBuf[w] = @intCast(total >> 8);
@@ -341,8 +342,9 @@ pub const DerivedKeys = struct {
     fn deriveNextClientSecret(self: *DerivedKeys) void {
         const len: usize = self.secretLen;
         var next: [MaxHashLen]u8 = @splat(0);
+        defer std.crypto.secureZero(u8, &next);
         hkdfExpandLabel(self.clientTrafficSecret[0..len], "traffic upd", next[0..len]);
-        @memset(&self.clientTrafficSecret, 0);
+        std.crypto.secureZero(u8, &self.clientTrafficSecret);
         self.clientTrafficSecret = next;
         hkdfExpandLabel(next[0..len], "key", self.clientKey[0..self.clientKeyLen]);
         hkdfExpandLabel(next[0..len], "iv", &self.clientIv);
@@ -352,8 +354,9 @@ pub const DerivedKeys = struct {
     fn deriveNextServerSecret(self: *DerivedKeys) void {
         const len: usize = self.secretLen;
         var next: [MaxHashLen]u8 = @splat(0);
+        defer std.crypto.secureZero(u8, &next);
         hkdfExpandLabel(self.serverTrafficSecret[0..len], "traffic upd", next[0..len]);
-        @memset(&self.serverTrafficSecret, 0);
+        std.crypto.secureZero(u8, &self.serverTrafficSecret);
         self.serverTrafficSecret = next;
         hkdfExpandLabel(next[0..len], "key", self.serverKey[0..self.serverKeyLen]);
         hkdfExpandLabel(next[0..len], "iv", &self.serverIv);
@@ -502,6 +505,9 @@ pub const Engine = struct {
     /// Set by `processServerHello` when it consumed a HelloRetryRequest:
     /// the selected group the retry ClientHello must share.
     hrrPendingGroup: ?handshakeMod.NamedGroup = null,
+    /// Handshake transcript snapshot right after sending HelloRetryRequest
+    /// (`message_hash || HRR`), used by `selectPsk` to verify CH2 binders.
+    hrrTranscriptPrefix: ?Transcript = null,
     /// HelloRetryRequest already sent (server) — never send twice.
     hrrSent: bool = false,
 
@@ -615,6 +621,55 @@ pub const Engine = struct {
             self.allocator.free(tp);
             self.peerQuicTransportParams = null;
         }
+        std.crypto.secureZero(u8, &self.localKeypair.secret_key);
+        if (self.hybridMlKem) |*kp| {
+            std.crypto.secureZero(u8, std.mem.asBytes(kp));
+            self.hybridMlKem = null;
+        }
+        if (self.p256Secret) |*s| {
+            std.crypto.secureZero(u8, s);
+            self.p256Secret = null;
+        }
+        if (self.sharedSecret) |*ss| {
+            std.crypto.secureZero(u8, &ss.bytes);
+            self.sharedSecret = null;
+        }
+        if (self.handshakeSecret) |*s| {
+            std.crypto.secureZero(u8, s);
+            self.handshakeSecret = null;
+        }
+        if (self.masterSecret) |*s| {
+            std.crypto.secureZero(u8, s);
+            self.masterSecret = null;
+        }
+        if (self.clientHsTrafficSecret) |*s| {
+            std.crypto.secureZero(u8, s);
+            self.clientHsTrafficSecret = null;
+        }
+        if (self.serverHsTrafficSecret) |*s| {
+            std.crypto.secureZero(u8, s);
+            self.serverHsTrafficSecret = null;
+        }
+        if (self.resumptionPsk) |*s| {
+            std.crypto.secureZero(u8, s);
+            self.resumptionPsk = null;
+        }
+        if (self.offeredPsk) |*s| {
+            std.crypto.secureZero(u8, s);
+            self.offeredPsk = null;
+        }
+        if (self.clientEarlyTrafficSecret) |*s| {
+            std.crypto.secureZero(u8, s);
+            self.clientEarlyTrafficSecret = null;
+        }
+        if (self.hsKeys) |*k| {
+            k.zero();
+            self.hsKeys = null;
+        }
+        if (self.apKeys) |*k| {
+            k.zero();
+            self.apKeys = null;
+        }
     }
 
     /// True for cipher suites our SHA-256-only schedule can resume with.
@@ -655,7 +710,7 @@ pub const Engine = struct {
     }
 
     /// Digest length of the negotiated cipher suite (32 or 48).
-    fn hashLen(self: *const Engine) usize {
+    pub fn hashLen(self: *const Engine) usize {
         return handshakeMod.hashLenForSuite(self.selectedSuite);
     }
 
@@ -946,6 +1001,7 @@ pub const Engine = struct {
         var offeredPskBuf: [MaxHashLen]u8 = @splat(0);
         @memcpy(offeredPskBuf[0..hlen], session.psk[0..hlen]);
         self.offeredPsk = offeredPskBuf;
+        self.pskSuite = session.suite;
         self.earlyDataOffered = offerEarly;
         self.transcript.feed(encoded);
         if (offerEarly) {
@@ -1018,14 +1074,14 @@ pub const Engine = struct {
     /// A selected PSK identity keeps `resumptionPsk`; its absence clears
     /// the offer (silent full-handshake fallback).
     pub fn processServerHello(self: *Engine, msg: []const u8) !void {
+        if (self.state != .clientHelloSent) return error.ProtocolViolation;
         if (msg.len < 4) return error.ProtocolViolation;
         if (handshakeMod.isHelloRetryRequest(msg[4..])) {
             if (self.hrrSeen) return error.HandshakeFailed;
             self.hrrSeen = true;
             const sh = try handshakeMod.ServerHello.decode(msg[4..]);
             const group = sh.hrrGroup orelse return error.ProtocolViolation;
-            // Only groups we actually offered may be requested. We offer
-            // the hybrid and x25519, so both are legal here.
+            // Only groups we actually offered may be requested.
             if (group != .x25519 and group != .x25519_ml_kem768 and group != .secp256r1) return error.UnsupportedCipherSuite;
             self.spliceHelloRetryRequest(msg);
             self.hrrPendingGroup = group;
@@ -1033,10 +1089,22 @@ pub const Engine = struct {
             return;
         }
         const sh = try handshakeMod.ServerHello.decode(msg[4..]);
+        const allowedSuites = self.tls13CipherSuites orelse &TLS_CIPHER_SUITES;
+        var suiteOffered = false;
+        for (allowedSuites) |s| {
+            if (s == sh.cipherSuite) {
+                suiteOffered = true;
+                break;
+            }
+        }
+        if (!suiteOffered) return error.UnsupportedCipherSuite;
         if (sh.selectedPskIdentity) |idx| {
             if (idx != 0) return error.HandshakeFailed;
-            if (self.offeredPsk == null) return error.HandshakeFailed;
+            if (self.offeredPsk == null or self.pskSuite == null) return error.HandshakeFailed;
             if (!suiteSupportsResumption(sh.cipherSuite)) return error.HandshakeFailed;
+            if (handshakeMod.hashLenForSuite(sh.cipherSuite) != handshakeMod.hashLenForSuite(self.pskSuite.?)) {
+                return error.HandshakeFailed;
+            }
             self.resumptionPsk = self.offeredPsk;
             self.pskSuite = sh.cipherSuite;
         } else {
@@ -1058,6 +1126,7 @@ pub const Engine = struct {
 
     /// Processes EncryptedExtensions (full message with header).
     pub fn processEncryptedExtensions(self: *Engine, msg: []const u8) !void {
+        if (self.state != .handshakeKeysDerived) return error.ProtocolViolation;
         if (msg.len < 4) return error.ProtocolViolation;
         self.transcript.feed(msg);
         const ee = try handshakeMod.EncryptedExtensions.decode(msg[4..]);
@@ -1069,6 +1138,7 @@ pub const Engine = struct {
         self.peerQuicTransportParams = if (ee.quicTransportParams) |tp| try self.allocator.dupe(u8, tp) else null;
         self.earlyDataAccepted = ee.earlyDataAccepted;
         if (!ee.earlyDataAccepted) {
+            if (self.clientEarlyTrafficSecret) |*s| std.crypto.secureZero(u8, s);
             self.clientEarlyTrafficSecret = null;
         }
         self.state = .encryptedExtensionsReceived;
@@ -1076,12 +1146,14 @@ pub const Engine = struct {
 
     /// Processes Certificate (full message with header).
     pub fn processCertificate(self: *Engine, msg: []const u8) !void {
+        if (self.state != .encryptedExtensionsReceived) return error.ProtocolViolation;
         self.transcript.feed(msg);
         self.state = .certificateReceived;
     }
 
     /// Processes CertificateVerify (full message with header).
     pub fn processCertificateVerify(self: *Engine, msg: []const u8) !void {
+        if (self.state != .certificateReceived) return error.ProtocolViolation;
         self.transcript.feed(msg);
         if (msg.len < 4) return error.ProtocolViolation;
         _ = try handshakeMod.CertificateVerify.decode(msg[4..]);
@@ -1092,6 +1164,8 @@ pub const Engine = struct {
     /// header). Verification uses the server handshake traffic secret over
     /// the transcript *before* this message, then feeds on success.
     pub fn processFinished(self: *Engine, msg: []const u8) !void {
+        const expectedState: State = if (self.resumptionPsk != null) .encryptedExtensionsReceived else .certificateVerifyReceived;
+        if (self.state != expectedState) return error.ProtocolViolation;
         const hlen = self.hashLen();
         if (msg.len != 4 + hlen) return error.ProtocolViolation;
         if (msg[0] != @backingInt(handshakeMod.HandshakeType.finished)) return error.ProtocolViolation;
@@ -1171,21 +1245,20 @@ pub const Engine = struct {
         const keys = self.ticketKeys orelse return false;
         const offer = handshakeMod.parsePskFirst(fullCh) catch return false;
         const o = offer orelse return false;
-        const opened = keys.open(o.ticket, nowMs) catch return false;
+        var opened = keys.open(o.ticket, nowMs) catch return false;
+        defer std.crypto.secureZero(u8, &opened.psk);
         const hlen = handshakeMod.hashLenForSuite(opened.suite);
         if (!suiteSupportsResumption(opened.suite) or (hlen != 32 and hlen != 48)) return false;
         if (o.binders.len < hlen) return false;
 
-        // RFC 8446 Section 4.2.11.2: Compute binder over truncated ClientHello
+        // RFC 8446 Section 4.4.1 / 4.2.11.2: Compute binder over truncated ClientHello
+        // (including pre-HRR `message_hash || HRR` prefix when an HRR occurred).
         const truncLen = handshakeMod.pskTruncatedLen(fullCh) catch return false;
-        const fresh = Transcript.init();
-        const binder = computeResumptionBinder(&fresh, opened.suite, fullCh[0..truncLen], opened.psk[0..hlen]);
+        const prefix = self.hrrTranscriptPrefix orelse Transcript.init();
+        const binder = computeResumptionBinder(&prefix, opened.suite, fullCh[0..truncLen], opened.psk[0..hlen]);
         var diff: u8 = 0;
         for (binder[0..hlen], o.binders[0..hlen]) |a, b| diff |= a ^ b;
-        if (diff != 0) {
-            std.crypto.secureZero(u8, @constCast(&opened.psk));
-            return false;
-        }
+        if (diff != 0) return false;
         var openedPskBuf: [MaxHashLen]u8 = @splat(0);
         @memcpy(openedPskBuf[0..hlen], opened.psk[0..hlen]);
         self.resumptionPsk = openedPskBuf;
@@ -1194,13 +1267,16 @@ pub const Engine = struct {
         // Evaluate 0-RTT early data offer for both SHA-256 and SHA-384 suites.
         const clientWantsEarly = handshakeMod.hasEarlyDataExtension(fullCh);
         if (clientWantsEarly and self.maxEarlyData > 0 and opened.maxEarlyData > 0) {
+            const ticketAgeValid = nowMs >= opened.createdMs and
+                (nowMs - opened.createdMs) <= (@as(u64, opened.lifetimeSecs) *| 1000) +| @as(u64, @intCast(sessionMod.ticketSkewMs));
             // Anti-replay protection check (fail closed if replay cache absent or rejects).
-            // Retention follows the ticket's own validity, not the fixed window.
-            if (self.replayCache) |rc| {
-                rc.setTicketRetention(opened.createdMs, opened.lifetimeSecs);
-                if (rc.checkAndRecord(o.ticket, nowMs)) {
-                    self.earlyDataAccepted = true;
-                    self.clientEarlyTrafficSecret = self.deriveClientEarlyTrafficSecret(opened.suite, opened.psk[0..hlen]);
+            // Atomically records with the ticket's own retention deadline.
+            if (ticketAgeValid) {
+                if (self.replayCache) |rc| {
+                    if (rc.checkAndRecordWithRetention(o.ticket, nowMs, opened.createdMs, opened.lifetimeSecs)) {
+                        self.earlyDataAccepted = true;
+                        self.clientEarlyTrafficSecret = self.deriveClientEarlyTrafficSecret(opened.suite, opened.psk[0..hlen]);
+                    }
                 }
             }
         }
@@ -1245,6 +1321,7 @@ pub const Engine = struct {
         try msg.append(self.allocator, @intCast(bodyLen & 0xFF));
         try msg.appendSlice(self.allocator, body.items);
         self.spliceHelloRetryRequest(msg.items);
+        self.hrrTranscriptPrefix = self.transcript;
         self.state = .serverHelloSent;
         return msg.toOwnedSlice(self.allocator);
     }
@@ -1321,81 +1398,70 @@ pub const Engine = struct {
             const data = chBody[pos..dataEnd];
 
             if (extType == @backingInt(handshakeMod.ExtensionType.key_share)) {
-                // KeyShareClientHello: clientShares = vector< KeyShareEntry >.
-                var kp: usize = 2; // skip vector length
-                if (data.len >= 2) {
-                    const listLen: usize = (@as(usize, data[0]) << 8) | data[1];
-                    const listEnd = @min(data.len, 2 + listLen);
-                    while (kp + 4 <= listEnd) {
-                        const group = std.mem.readInt(u16, data[kp..][0..2], .big);
-                        const shareLen: usize = (@as(usize, data[kp + 2]) << 8) | data[kp + 3];
-                        kp += 4;
-                        if (kp + shareLen > listEnd) break;
-                        if (group == @backingInt(handshakeMod.NamedGroup.x25519) and shareLen == 32) {
-                            if (peerShare == null) peerShare = data[kp..][0..32].*;
-                        } else if (group == @backingInt(handshakeMod.NamedGroup.secp256r1) and shareLen == 65 and data[kp] == 0x04) {
-                            if (self.peerP256Key == null) {
-                                var slot: [65]u8 = undefined;
-                                @memcpy(&slot, data[kp..][0..65]);
-                                self.peerP256Key = slot;
-                            }
-                        } else if (group == @backingInt(handshakeMod.NamedGroup.x25519_ml_kem768) and
-                            shareLen == HY_PK_LEN)
-                        {
-                            // Keep the client's hybrid public key for the
-                            // encapsulation below. Engine is per-connection
-                            // (acceptBuffered stack-local), so this is not shared.
-                            // Assign through a local: unwrapping the optional
-                            // right after storing `undefined` into it is
-                            // undefined behavior (the store may be elided,
-                            // leaving a null tag) and faults on some backends.
-                            if (self.peerHybridKey == null) {
-                                var slot: [HY_PK_LEN]u8 = undefined;
-                                @memcpy(&slot, data[kp..][0..HY_PK_LEN]);
-                                self.peerHybridKey = slot;
-                            }
+                if (data.len < 2) return error.ProtocolViolation;
+                const listLen: usize = (@as(usize, data[0]) << 8) | data[1];
+                if (2 + listLen != data.len) return error.ProtocolViolation;
+                var kp: usize = 2;
+                while (kp < data.len) {
+                    if (kp + 4 > data.len) return error.ProtocolViolation;
+                    const group = std.mem.readInt(u16, data[kp..][0..2], .big);
+                    const shareLen: usize = (@as(usize, data[kp + 2]) << 8) | data[kp + 3];
+                    kp += 4;
+                    if (shareLen > data.len - kp) return error.ProtocolViolation;
+                    if (group == @backingInt(handshakeMod.NamedGroup.x25519) and shareLen == 32) {
+                        if (peerShare == null) peerShare = data[kp..][0..32].*;
+                    } else if (group == @backingInt(handshakeMod.NamedGroup.secp256r1) and shareLen == 65 and data[kp] == 0x04) {
+                        if (self.peerP256Key == null) {
+                            var slot: [65]u8 = undefined;
+                            @memcpy(&slot, data[kp..][0..65]);
+                            self.peerP256Key = slot;
                         }
-                        kp += shareLen;
+                    } else if (group == @backingInt(handshakeMod.NamedGroup.x25519_ml_kem768) and
+                        shareLen == HY_PK_LEN)
+                    {
+                        if (self.peerHybridKey == null) {
+                            var slot: [HY_PK_LEN]u8 = undefined;
+                            @memcpy(&slot, data[kp..][0..HY_PK_LEN]);
+                            self.peerHybridKey = slot;
+                        }
                     }
+                    kp += shareLen;
                 }
             } else if (extType == @backingInt(handshakeMod.ExtensionType.signature_algorithms)) {
-                // SignatureSchemeList: vector<u16>; 0x0403 = ecdsa_secp256r1_sha256.
-                if (data.len >= 2) {
-                    const listLen: usize = (@as(usize, data[0]) << 8) | data[1];
-                    const listEnd = @min(data.len, 2 + listLen);
-                    var sp: usize = 2;
-                    while (sp + 2 <= listEnd) : (sp += 2) {
-                        const scheme = std.mem.readInt(u16, data[sp..][0..2], .big);
-                        if (scheme == @backingInt(handshakeMod.SignatureScheme.ecdsa_secp256r1_sha256)) {
-                            self.peerOffersEcdsa = true;
-                        }
-                        if (scheme == @backingInt(handshakeMod.SignatureScheme.ecdsa_secp384r1_sha384)) {
-                            self.peerOffersEcdsa384 = true;
-                        }
-                        if (scheme == @backingInt(handshakeMod.SignatureScheme.ed25519)) {
-                            self.peerOffersEd25519 = true;
-                        }
-                        if (scheme == @backingInt(handshakeMod.SignatureScheme.rsa_pss_rsae_sha256)) {
-                            self.peerOffersRsaPss256 = true;
-                        }
-                        if (scheme == @backingInt(handshakeMod.SignatureScheme.rsa_pss_rsae_sha384)) {
-                            self.peerOffersRsaPss384 = true;
-                        }
-                        if (scheme == @backingInt(handshakeMod.SignatureScheme.rsa_pss_rsae_sha512)) {
-                            self.peerOffersRsaPss512 = true;
-                        }
+                if (data.len < 2) return error.ProtocolViolation;
+                const listLen: usize = (@as(usize, data[0]) << 8) | data[1];
+                if (listLen % 2 != 0 or 2 + listLen != data.len) return error.ProtocolViolation;
+                var sp: usize = 2;
+                while (sp + 2 <= data.len) : (sp += 2) {
+                    const scheme = std.mem.readInt(u16, data[sp..][0..2], .big);
+                    if (scheme == @backingInt(handshakeMod.SignatureScheme.ecdsa_secp256r1_sha256)) {
+                        self.peerOffersEcdsa = true;
+                    }
+                    if (scheme == @backingInt(handshakeMod.SignatureScheme.ecdsa_secp384r1_sha384)) {
+                        self.peerOffersEcdsa384 = true;
+                    }
+                    if (scheme == @backingInt(handshakeMod.SignatureScheme.ed25519)) {
+                        self.peerOffersEd25519 = true;
+                    }
+                    if (scheme == @backingInt(handshakeMod.SignatureScheme.rsa_pss_rsae_sha256)) {
+                        self.peerOffersRsaPss256 = true;
+                    }
+                    if (scheme == @backingInt(handshakeMod.SignatureScheme.rsa_pss_rsae_sha384)) {
+                        self.peerOffersRsaPss384 = true;
+                    }
+                    if (scheme == @backingInt(handshakeMod.SignatureScheme.rsa_pss_rsae_sha512)) {
+                        self.peerOffersRsaPss512 = true;
                     }
                 }
             } else if (extType == @backingInt(handshakeMod.ExtensionType.supported_groups)) {
-                if (data.len >= 2) {
-                    const listLen: usize = (@as(usize, data[0]) << 8) | data[1];
-                    const listEnd = @min(data.len, 2 + listLen);
-                    var gp: usize = 2;
-                    while (gp + 2 <= listEnd) : (gp += 2) {
-                        const group = std.mem.readInt(u16, data[gp..][0..2], .big);
-                        if (group == @backingInt(handshakeMod.NamedGroup.x25519)) self.peerSupportsX25519 = true;
-                        if (group == @backingInt(handshakeMod.NamedGroup.secp256r1)) self.peerSupportsP256 = true;
-                    }
+                if (data.len < 2) return error.ProtocolViolation;
+                const listLen: usize = (@as(usize, data[0]) << 8) | data[1];
+                if (listLen % 2 != 0 or 2 + listLen != data.len) return error.ProtocolViolation;
+                var gp: usize = 2;
+                while (gp + 2 <= data.len) : (gp += 2) {
+                    const group = std.mem.readInt(u16, data[gp..][0..2], .big);
+                    if (group == @backingInt(handshakeMod.NamedGroup.x25519)) self.peerSupportsX25519 = true;
+                    if (group == @backingInt(handshakeMod.NamedGroup.secp256r1)) self.peerSupportsP256 = true;
                 }
             } else if (extType == @backingInt(handshakeMod.ExtensionType.status_request)) {
                 if (data.len >= 1 and data[0] == 1) self.peerRequestsOcsp = true;
@@ -1576,6 +1642,7 @@ pub const Engine = struct {
         var listBuf = std.ArrayList(u8).empty;
         defer listBuf.deinit(self.allocator);
         for (ders) |der| {
+            if (der.len > 0xFFFFFF) return error.ProtocolViolation;
             const len: u24 = @intCast(der.len);
             try listBuf.append(self.allocator, @intCast((len >> 16) & 0xFF));
             try listBuf.append(self.allocator, @intCast((len >> 8) & 0xFF));
@@ -1583,6 +1650,7 @@ pub const Engine = struct {
             try listBuf.appendSlice(self.allocator, der);
             try listBuf.appendSlice(self.allocator, &.{ 0x00, 0x00 }); // empty extensions
         }
+        if (listBuf.items.len > 0xFFFFFF - 4) return error.ProtocolViolation;
         const total: u24 = @intCast(listBuf.items.len);
         try body.append(self.allocator, @intCast((total >> 16) & 0xFF));
         try body.append(self.allocator, @intCast((total >> 8) & 0xFF));
@@ -1640,7 +1708,9 @@ pub const Engine = struct {
             for (ders.items) |d| self.allocator.free(d);
             ders.deinit(self.allocator);
         }
+        const maxCertChainCount: usize = 16;
         while (pos < listEnd) {
+            if (ders.items.len >= maxCertChainCount) return error.ProtocolViolation;
             if (pos + 3 > listEnd) return error.ProtocolViolation;
             const certLen: usize = (@as(usize, msg[pos]) << 16) | (@as(usize, msg[pos + 1]) << 8) | msg[pos + 2];
             pos += 3;
@@ -1685,7 +1755,13 @@ pub const Engine = struct {
             }
             pos += extLen;
         }
+        if (self.state != .encryptedExtensionsReceived and self.state != .start and self.state != .clientHelloReceived) {
+            // Allow direct unit tests calling processClientCertificate from fresh engine,
+            // reject repeated or out-of-order calls during an active client handshake.
+            if (self.role == .client) return error.ProtocolViolation;
+        }
         self.transcript.feed(msg);
+        if (self.role == .client) self.state = .certificateReceived;
         return .{ .allocator = self.allocator, .ders = try ders.toOwnedSlice(self.allocator) };
     }
 
@@ -1938,7 +2014,7 @@ pub const Engine = struct {
                                     const nameType = body[pos + 2];
                                     if (nameType == 0) {
                                         const nameLen: usize = (@as(usize, body[pos + 3]) << 8) | body[pos + 4];
-                                        if (pos + 5 + nameLen <= body.len) {
+                                        if (pos + 5 + nameLen <= pos + extDataLen) {
                                             const sni = body[pos + 5 ..][0..nameLen];
                                             if (sni.len > 0 and sni.len < 256) {
                                                 if (self.sniHostname) |old| self.allocator.free(old);
@@ -2209,20 +2285,20 @@ pub const Engine = struct {
                 // Simple PEM scan for CERTIFICATE blocks
                 var off: usize = 0;
                 while (std.mem.indexOfPos(u8, certChainPem, off, "-----BEGIN CERTIFICATE-----")) |b| {
-                    const e = std.mem.indexOfPos(u8, certChainPem, b, "-----END CERTIFICATE-----") orelse break;
+                    const e = std.mem.indexOfPos(u8, certChainPem, b, "-----END CERTIFICATE-----") orelse return error.ProtocolViolation;
                     const b64 = certChainPem[b + 27 .. e];
                     var clean = std.ArrayList(u8).empty;
                     defer clean.deinit(self.allocator);
                     for (b64) |c| if (c != '\n' and c != '\r' and c != ' ' and c != '\t') try clean.append(self.allocator, c);
-                    const derLen = std.base64.standard.Decoder.calcSizeForSlice(clean.items) catch break;
-                    const der = self.allocator.alloc(u8, derLen) catch break;
+                    const derLen = std.base64.standard.Decoder.calcSizeForSlice(clean.items) catch return error.ProtocolViolation;
+                    const der = try self.allocator.alloc(u8, derLen);
                     std.base64.standard.Decoder.decode(der, clean.items) catch {
                         self.allocator.free(der);
-                        break;
+                        return error.ProtocolViolation;
                     };
                     try certs.append(self.allocator, der);
                     off = e + 25;
-                    if (certs.items.len >= 8) break;
+                    if (certs.items.len >= 16) break;
                 }
                 if (certs.items.len > 0) {
                     var listBuf = std.ArrayList(u8).empty;
@@ -3090,6 +3166,7 @@ test "hello retry request completes a full handshake after retry" {
     try std.testing.expectError(error.HandshakeFailed, server.produceHelloRetryRequest());
 
     try client.processClientHello(ch1);
+    client.state = .clientHelloSent;
     try client.processServerHello(hrr);
     try std.testing.expectEqual(handshakeMod.NamedGroup.x25519, client.hrrPendingGroup.?);
     // A second HRR aborts loudly.
@@ -3393,6 +3470,7 @@ test "server answers a hybrid-only ClientHello with a hybrid key share" {
     client.hybridMlKem = mlKp;
     client.hybridOffered = true;
     client.localKeypair = xKp;
+    client.state = .clientHelloSent;
     try client.processServerHello(sh);
     try std.testing.expectEqualSlices(u8, server.sharedSecret.?.slice(), client.sharedSecret.?.slice());
 }
@@ -3659,4 +3737,67 @@ test "TLS 1.3 RSA certificate authentication and RSA mutual TLS" {
     try server.processClientCertificateVerify(clientCv, leafDer);
     try server.verifyClientFinished(clientFin);
     try std.testing.expectEqualSlices(u8, server.apKeys.?.clientKeySlice(), client.apKeys.?.clientKeySlice());
+}
+
+test "selectPsk verifies PSK binder using HRR transcript prefix" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const keys = try sessionMod.TicketKeys.generate(io);
+    const now: u64 = 1_700_000_000_000;
+    const psk: [32]u8 = @splat(0x44);
+    const ticketBlob = try keys.seal(io, psk[0..], .AES_128_GCM_SHA256, now, 3600, 0, 0, "h2");
+    const ticket = try a.dupe(u8, &ticketBlob);
+    var ticketOwned = true;
+    errdefer if (ticketOwned) a.free(ticket);
+    const hostCopy = try a.dupe(u8, "example.com");
+    var pskBuf: [48]u8 = @splat(0);
+    @memcpy(pskBuf[0..32], &psk);
+    var alpnBuf: [16]u8 = @splat(0);
+    @memcpy(alpnBuf[0..2], "h2");
+    var session = sessionMod.ClientSession{
+        .ticket = ticket,
+        .psk = pskBuf,
+        .ageAdd = 0,
+        .createdMs = now,
+        .lifetimeSecs = 3600,
+        .suite = .AES_128_GCM_SHA256,
+        .host = hostCopy,
+        .maxEarlyData = 0,
+        .alpn = alpnBuf,
+        .alpnLen = 2,
+    };
+    ticketOwned = false;
+    defer session.deinit(a);
+
+    var server = Engine.init(a, io, .{ .role = .server });
+    defer server.deinit();
+    server.ticketKeys = keys;
+
+    var client = Engine.init(a, io, .{ .role = .client });
+    defer client.deinit();
+
+    const ch1Base = handshakeMod.ClientHello{
+        .random = @splat(0x11),
+        .cipherSuites = &.{.AES_128_GCM_SHA256},
+        .keyShareEntries = &.{},
+        .signatureAlgorithms = &.{.ecdsa_secp256r1_sha256},
+        .alpnProtocols = &.{},
+        .serverName = null,
+    };
+    const ch1 = try ch1Base.encode(a);
+    defer a.free(ch1);
+
+    try server.processClientHello(ch1);
+    const hrr = try server.produceHelloRetryRequest();
+    defer a.free(hrr);
+
+    try client.processClientHello(ch1);
+    client.state = .clientHelloSent;
+    try client.processServerHello(hrr);
+
+    const ch2 = try client.produceClientHelloResumption(&.{}, &.{}, null, &session, now + 1000, null);
+    defer a.free(ch2);
+    try server.processClientHello(ch2);
+    try std.testing.expect(server.selectPsk(ch2, now + 1000));
+    try std.testing.expect(server.resumptionPsk != null);
 }

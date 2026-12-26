@@ -101,7 +101,7 @@ pub const PrivateKey = struct {
 const Tlv = struct { tag: u8, body: []const u8, next: usize };
 
 fn readTlv(buf: []const u8, pos: usize) !Tlv {
-    if (pos + 2 > buf.len) return error.InvalidKey;
+    if (pos > buf.len or buf.len - pos < 2) return error.InvalidKey;
     const tag = buf[pos];
     var p = pos + 1;
     const first = buf[p];
@@ -111,17 +111,20 @@ fn readTlv(buf: []const u8, pos: usize) !Tlv {
         len = first;
     } else {
         const n: usize = first & 0x7f;
-        if (n == 0 or n > 4 or p + n > buf.len) return error.InvalidKey;
+        if (n == 0 or n > 4 or buf.len - p < n) return error.InvalidKey;
+        if (buf[p] == 0) return error.InvalidKey;
         for (buf[p..][0..n]) |b| len = (len << 8) | b;
+        if (len < 128) return error.InvalidKey;
         p += n;
     }
-    if (p + len > buf.len) return error.InvalidKey;
+    if (len > buf.len - p) return error.InvalidKey;
     return .{ .tag = tag, .body = buf[p .. p + len], .next = p + len };
 }
 
 fn readPositiveInt(der: []const u8, pos: usize) !struct { bytes: []const u8, next: usize } {
     const t = try readTlv(der, pos);
     if (t.tag != 0x02 or t.body.len == 0) return error.InvalidKey;
+    if (t.body[0] & 0x80 != 0) return error.InvalidKey;
     var off: usize = 0;
     while (off + 1 < t.body.len and t.body[off] == 0) off += 1;
     return .{ .bytes = t.body[off..], .next = t.next };
@@ -136,7 +139,7 @@ fn parsePkcs1(der: []const u8, out: *PrivateKey) !void {
     const n = try readPositiveInt(seq, version.next);
     const e = try readPositiveInt(seq, n.next);
     const d = try readPositiveInt(seq, e.next);
-    if (n.bytes.len < 64 or n.bytes.len > max_modulus_len or d.bytes.len > max_modulus_len) return error.InvalidKey;
+    if (n.bytes.len < 256 or n.bytes.len > max_modulus_len or d.bytes.len > max_modulus_len) return error.InvalidKey;
     if (e.bytes.len == 0 or e.bytes.len > max_pubexp_len) return error.InvalidKey;
     if (n.bytes[n.bytes.len - 1] & 1 == 0) return error.InvalidKey;
 
@@ -179,7 +182,7 @@ fn parsePkcs1(der: []const u8, out: *PrivateKey) !void {
 
 fn parseDerKey(der: []const u8, out: *PrivateKey) !void {
     const outer = try readTlv(der, 0);
-    if (outer.tag != 0x30) return error.InvalidKey;
+    if (outer.tag != 0x30 or outer.next != der.len) return error.InvalidKey;
     const seq = outer.body;
     const first = try readTlv(seq, 0);
     if (first.tag != 0x02) return error.InvalidKey;
@@ -190,8 +193,9 @@ fn parseDerKey(der: []const u8, out: *PrivateKey) !void {
         return;
     }
     if (second.tag != 0x30) return error.InvalidKey;
-    const rsaOid = [_]u8{ 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01 };
-    if (std.mem.indexOf(u8, second.body, &rsaOid) == null) return error.InvalidKey;
+    const algOid = try readTlv(second.body, 0);
+    const rsaOidBytes = [_]u8{ 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01 };
+    if (algOid.tag != 0x06 or !std.mem.eql(u8, algOid.body, &rsaOidBytes)) return error.InvalidKey;
     const third = try readTlv(seq, second.next);
     if (third.tag != 0x04) return error.InvalidKey;
     try parsePkcs1(third.body, out);
@@ -346,6 +350,7 @@ fn signPkcs1With(comptime Hash: type, key: *const PrivateKey, msg: []const u8, i
     const tLen = prefix.len + Hash.digest_length;
     if (k < tLen + 11) return error.SignFailed;
     var em_buf: [max_modulus_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &em_buf);
     const em = em_buf[0..k];
     em[0] = 0x00;
     em[1] = 0x01;
@@ -400,6 +405,7 @@ fn signPssWith(comptime Hash: type, key: *const PrivateKey, msg: []const u8, sal
     Hash.hash(msg, &m_hash, .{});
 
     var m_prime: [8 + hLen + hLen]u8 = undefined;
+    defer std.crypto.secureZero(u8, &m_prime);
     @memset(m_prime[0..8], 0);
     @memcpy(m_prime[8..][0..hLen], &m_hash);
     @memcpy(m_prime[8 + hLen ..][0..hLen], salt);
@@ -407,6 +413,7 @@ fn signPssWith(comptime Hash: type, key: *const PrivateKey, msg: []const u8, sal
     Hash.hash(&m_prime, &h, .{});
 
     var db_buf: [max_modulus_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &db_buf);
     const db_len = emLen - hLen - 1;
     const db = db_buf[0..db_len];
     const ps_len = db_len - hLen - 1;
@@ -415,6 +422,7 @@ fn signPssWith(comptime Hash: type, key: *const PrivateKey, msg: []const u8, sal
     @memcpy(db[ps_len + 1 ..][0..hLen], salt);
 
     var mask_buf: [max_modulus_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &mask_buf);
     const mask = mask_buf[0..db_len];
     mgf1(Hash, mask, &h);
     for (db, mask) |*d, m| d.* ^= m;
@@ -423,6 +431,7 @@ fn signPssWith(comptime Hash: type, key: *const PrivateKey, msg: []const u8, sal
     if (zero_bits > 0) db[0] &= @as(u8, 0xff) >> @intCast(zero_bits);
 
     var em_buf: [max_modulus_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &em_buf);
     const em = em_buf[0..emLen];
     @memcpy(em[0..db_len], db);
     @memcpy(em[db_len..][0..hLen], &h);
@@ -435,6 +444,7 @@ fn signPssWith(comptime Hash: type, key: *const PrivateKey, msg: []const u8, sal
 /// Signs `msg` with RSASSA-PSS (salt length equals the hash length) using blinded RSA-CRT.
 pub fn signPss(key: *const PrivateKey, alg: HashAlg, msg: []const u8, io: std.Io, out: *[max_modulus_len]u8) !usize {
     var salt: [64]u8 = undefined;
+    defer std.crypto.secureZero(u8, &salt);
     const sLen: usize = switch (alg) {
         .sha256 => 32,
         .sha384 => 48,
@@ -463,7 +473,7 @@ fn loadPublicKey(leafDer: []const u8) !PubKeyParts {
 fn verifyPssLarge(comptime Hash: type, modulus: []const u8, exp: []const u8, msg: []const u8, sig: []const u8) !void {
     const k = modulus.len;
     const hLen = Hash.digest_length;
-    if (k < hLen + hLen + 2 or k > max_modulus_len or sig.len != k) return error.InvalidSignature;
+    if (k < hLen + hLen + 2 or k > max_modulus_len or sig.len != k or modulus[0] == 0) return error.InvalidSignature;
     const mod_n = Modulus.fromBytes(modulus, .big) catch return error.InvalidSignature;
     const s_fe = Modulus.Fe.fromBytes(mod_n, sig, .big) catch return error.InvalidSignature;
     const em_fe = mod_n.powWithEncodedPublicExponent(s_fe, exp, .big) catch return error.InvalidSignature;
@@ -610,4 +620,14 @@ test "RSA private key signs with blinded CRT and public key verifies PKCS1 and P
 
     const pk512Len = try signPkcs1(&key, .sha512, msg, io, &sig);
     try verifyPkcs1(leafChain.certs[0], msg, sig[0..pk512Len], .sha512);
+}
+
+test "RSA rejects negative integer and trailing DER bytes" {
+    var key: PrivateKey = .{};
+    // Negative INTEGER (-1).
+    const negInt = [_]u8{ 0x02, 0x01, 0xff };
+    try std.testing.expectError(error.InvalidKey, readPositiveInt(&negInt, 0));
+    // Trailing garbage after valid SEQUENCE.
+    const trailing = [_]u8{ 0x30, 0x03, 0x02, 0x01, 0x00, 0x00 };
+    try std.testing.expectError(error.InvalidKey, parseDerKey(&trailing, &key));
 }

@@ -116,7 +116,7 @@ pub fn parseCacheControl(headers: []const Header) CacheDirectives {
                 }
             }
         } else if (std.ascii.eqlIgnoreCase(h.name, "pragma")) {
-            if (std.mem.indexOf(u8, h.value, "no-cache") != null) {
+            if (parseMod.hasToken(h.value, "no-cache")) {
                 sawPragmaNoCache = true;
             }
         }
@@ -439,7 +439,7 @@ pub const HttpCache = struct {
             self.removeAtLocked(existingIdx);
         }
 
-        while ((self.entries.items.len >= self.cfg.maxEntries or self.totalBytes + newEntry.approxBytes > self.cfg.maxBytes) and self.entries.items.len > 0) {
+        while ((self.entries.items.len >= self.cfg.maxEntries or newEntry.approxBytes > self.cfg.maxBytes -| self.totalBytes) and self.entries.items.len > 0) {
             self.evictLruLocked();
         }
 
@@ -449,7 +449,7 @@ pub const HttpCache = struct {
             newEntry.deinit(self.allocator);
             return;
         };
-        self.totalBytes += newEntry.approxBytes;
+        self.totalBytes +|= newEntry.approxBytes;
     }
 
     /// Merges a `304 Not Modified` response into the matching cached entry
@@ -474,12 +474,19 @@ pub const HttpCache = struct {
         var entry = &self.entries.items[idx];
 
         const merged = mergeHeaders(self.allocator, entry.headers, resp304.headers) catch return null;
+        var oldHdrBytes: usize = 0;
         for (entry.headers) |h| {
+            oldHdrBytes +|= h.name.len +| h.value.len;
             self.allocator.free(h.name);
             self.allocator.free(h.value);
         }
         self.allocator.free(entry.headers);
         entry.headers = merged;
+        var newHdrBytes: usize = 0;
+        for (entry.headers) |h| newHdrBytes +|= h.name.len +| h.value.len;
+        self.totalBytes -|= entry.approxBytes;
+        entry.approxBytes = (entry.approxBytes -| oldHdrBytes) +| newHdrBytes;
+        self.totalBytes +|= entry.approxBytes;
 
         entry.requestTimeSec = reqTimeSec;
         entry.responseTimeSec = respTimeSec;
@@ -492,7 +499,27 @@ pub const HttpCache = struct {
         self.accessSeq += 1;
         entry.lastAccessSeq = self.accessSeq;
 
-        return entry.cloneResponse(outAllocator) catch null;
+        const cloned = entry.cloneResponse(outAllocator) catch null;
+        const entryTooBig = entry.approxBytes > self.cfg.maxBytes;
+        if (entryTooBig) {
+            self.removeAtLocked(idx);
+        } else {
+            // Keep totalBytes bounded after merged 304 headers grow an entry.
+            while (self.totalBytes > self.cfg.maxBytes and self.entries.items.len > 1) {
+                var oldestIdx: ?usize = null;
+                var oldestSeq: u64 = 0;
+                for (self.entries.items, 0..) |e, i| {
+                    if (e.lastAccessSeq == self.accessSeq and std.mem.eql(u8, e.keyUrl, key)) continue;
+                    if (oldestIdx == null or e.lastAccessSeq < oldestSeq) {
+                        oldestIdx = i;
+                        oldestSeq = e.lastAccessSeq;
+                    }
+                }
+                const evict = oldestIdx orelse break;
+                self.removeAtLocked(evict);
+            }
+        }
+        return cloned;
     }
 
     /// Returns a cloned cached response when an origin error occurs within the
@@ -631,7 +658,9 @@ pub const HttpCache = struct {
 
         for (parsed.value.entries) |se| {
             const method = Method.fromString(se.method) orelse continue;
+            if (se.headers.len > 4096 or se.varyHeaders.len > 256) continue;
             const decLen = std.base64.standard.Decoder.calcSizeForSlice(se.bodyBase64) catch continue;
+            if (decLen > self.cfg.maxBodyBytes) continue;
             const rawBody = try self.allocator.alloc(u8, decLen);
             defer self.allocator.free(rawBody);
             std.base64.standard.Decoder.decode(rawBody, se.bodyBase64) catch continue;
@@ -769,9 +798,9 @@ fn buildEntry(
     const varyHdrs = try extractVaryHeaders(allocator, respHeaders, reqHeaders);
     errdefer freeHeaderSlice(allocator, varyHdrs);
 
-    var total: usize = ownedKey.len + bodyCopy.len;
-    for (hdrs) |h| total += h.name.len + h.value.len;
-    for (varyHdrs) |h| total += h.name.len + h.value.len;
+    var total: usize = ownedKey.len +| bodyCopy.len;
+    for (hdrs) |h| total +|= h.name.len +| h.value.len;
+    for (varyHdrs) |h| total +|= h.name.len +| h.value.len;
 
     return .{
         .keyUrl = ownedKey,
@@ -1131,4 +1160,47 @@ test "httpCache exportJson/importJson, custom StorageBackend, and stale-if-error
     var sie = c2.lookupStaleIfError(a, .GET, "http://example.com/res", &.{}).?;
     defer sie.deinit();
     try std.testing.expectEqualStrings("persisted-payload", sie.body);
+}
+
+test "httpCache Pragma case-insensitivity, 304 byte accounting, and importJson body cap" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const pragmaHdr = [_]Header{.{ .name = "Pragma", .value = "NO-CACHE" }};
+    try std.testing.expect(parseCacheControl(&pragmaHdr).noCache);
+    const pragmaOther = [_]Header{.{ .name = "Pragma", .value = "x-no-cache-ext" }};
+    try std.testing.expect(!parseCacheControl(&pragmaOther).noCache);
+
+    var c = HttpCache.init(a, io, .{ .enabled = true, .maxBytes = 128, .maxBodyBytes = 16 });
+    defer c.deinit();
+    const now = nowSeconds(io);
+    const h = try cloneHeaders(a, &.{
+        .{ .name = "Cache-Control", .value = "max-age=60" },
+        .{ .name = "ETag", .value = "\"1\"" },
+    });
+    var r = Response{ .allocator = a, .status = 200, .headers = h, .body = try a.dupe(u8, "ok") };
+    defer r.deinit();
+    c.store(.GET, "http://example.com/sz", &.{}, &r, now, now);
+    const beforeBytes = c.totalBytes;
+    try std.testing.expect(beforeBytes > 0);
+
+    const bigVal = try a.alloc(u8, 60);
+    defer a.free(bigVal);
+    @memset(bigVal, 'x');
+    const h304 = try cloneHeaders(a, &.{
+        .{ .name = "Cache-Control", .value = "max-age=60" },
+        .{ .name = "X-Pad", .value = bigVal },
+    });
+    var r304 = Response{ .allocator = a, .status = 304, .headers = h304, .body = try a.dupe(u8, "") };
+    defer r304.deinit();
+    var merged = c.applyNotModified(a, .GET, "http://example.com/sz", &.{}, &r304, now, now).?;
+    defer merged.deinit();
+    try std.testing.expect(c.totalBytes > beforeBytes);
+    try std.testing.expect(c.totalBytes <= c.cfg.maxBytes);
+
+    // Oversized base64 payload (> maxBodyBytes=16) is skipped before decoding.
+    const bigJson =
+        \\{"version":1,"entries":[{"keyUrl":"http://example.com/big","method":"GET","status":200,"headers":[{"name":"Cache-Control","value":"max-age=60"}],"varyHeaders":[],"bodyBase64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","requestTimeSec":1,"responseTimeSec":1}]}
+    ;
+    try c.importJson(bigJson);
+    try std.testing.expectEqual(@as(usize, 1), c.count());
 }

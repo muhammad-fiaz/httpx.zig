@@ -180,16 +180,40 @@ const Session = struct {
     }
 
     fn hasDisallowedControlChars(line: []const u8) bool {
-        return std.mem.indexOfAny(u8, line, "\r\x00") != null;
+        return std.mem.indexOfAny(u8, line, "\r\n\x00") != null;
+    }
+
+    fn ctEql(a: []const u8, b: []const u8) bool {
+        const len = @max(a.len, b.len);
+        var diff: u8 = @intFromBool(a.len != b.len);
+        for (0..len) |i| {
+            const ba: u8 = if (i < a.len) a[i] else 0;
+            const bb: u8 = if (i < b.len) b[i] else 0;
+            diff |= ba ^ bb;
+        }
+        return diff == 0;
+    }
+
+    fn peerMatchesActive(self: *const Session, target: *const addressMod.Address) bool {
+        const peerText = self.control.peerAddress();
+        if (peerText.len == 0) return false;
+        const peerAddr = addressMod.Address.parseIp(peerText) catch return false;
+        if (peerAddr.family != target.family) return false;
+        const cmpLen: usize = if (peerAddr.family == .ip4) 4 else 16;
+        return std.mem.eql(u8, peerAddr.bytes[0..cmpLen], target.bytes[0..cmpLen]);
     }
 
     fn run(self: *Session) Error!void {
+        defer std.crypto.secureZero(u8, &self.userBuf);
         defer if (self.passive) |*p| p.close(self.io);
         defer if (self.tlsConn) |*c| c.deinit();
         try self.reply("220 httpx FTP server ready");
         var line: [4096]u8 = undefined;
+        defer std.crypto.secureZero(u8, &line);
         while (try self.readLine(&line)) |command| {
-            if (!try self.dispatch(command)) break;
+            const keepOpen = try self.dispatch(command);
+            std.crypto.secureZero(u8, line[0..command.len]);
+            if (!keepOpen) break;
         }
     }
 
@@ -277,7 +301,12 @@ const Session = struct {
         }
         if (std.mem.eql(u8, name, "PASS")) {
             const user = self.userBuf[0..self.userLen];
-            self.loggedIn = if (self.cfg.callbacks.authenticate) |f| f(self.cfg.callbacks.context, user, arg) else std.mem.eql(u8, user, self.cfg.user) and std.mem.eql(u8, arg, self.cfg.password);
+            self.loggedIn = if (self.cfg.callbacks.authenticate) |f|
+                f(self.cfg.callbacks.context, user, arg)
+            else
+                ctEql(user, self.cfg.user) and ctEql(arg, self.cfg.password);
+            std.crypto.secureZero(u8, &self.userBuf);
+            self.userLen = 0;
             try self.reply(if (self.loggedIn) "230 Logged in" else "530 Login incorrect");
             return true;
         }
@@ -305,9 +334,35 @@ const Session = struct {
             const created = std.mem.eql(u8, name, "MKD");
             if (f(self.cfg.callbacks.context, arg, created)) {
                 if (created) {
-                    var b: [4096]u8 = undefined;
-                    const r = std.fmt.bufPrint(&b, "257 \"{s}\" created", .{arg}) catch return error.WriteFailed;
-                    try self.reply(r);
+                    var b: [590]u8 = undefined;
+                    var used: usize = 0;
+                    const prefix = "257 \"";
+                    const suffix = "\" created";
+                    @memcpy(b[0..prefix.len], prefix);
+                    used = prefix.len;
+                    var fits = true;
+                    for (arg) |ch| {
+                        const need: usize = if (ch == '"') 2 else 1;
+                        if (used + need + suffix.len > b.len) {
+                            fits = false;
+                            break;
+                        }
+                        if (ch == '"') {
+                            b[used] = '"';
+                            b[used + 1] = '"';
+                            used += 2;
+                        } else {
+                            b[used] = ch;
+                            used += 1;
+                        }
+                    }
+                    if (fits) {
+                        @memcpy(b[used..][0..suffix.len], suffix);
+                        used += suffix.len;
+                        try self.reply(b[0..used]);
+                    } else {
+                        try self.reply("257 Directory created");
+                    }
                 } else try self.reply("250 Directory removed");
             } else try self.reply("550 Directory operation failed");
             return true;
@@ -490,7 +545,7 @@ const Session = struct {
             try self.reply("501 Invalid PORT");
             return true;
         }
-        self.active = .{
+        const target = addressMod.Address{
             .family = .ip4,
             .port = port,
             .bytes = .{
@@ -500,6 +555,11 @@ const Session = struct {
                 @as(u8, @intCast(values[3])),
             } ++ @as([12]u8, @splat(0)),
         };
+        if (!self.peerMatchesActive(&target)) {
+            try self.reply("504 PORT address must match control peer");
+            return true;
+        }
+        self.active = target;
         if (self.passive) |*p| {
             p.close(self.io);
             self.passive = null;
@@ -560,6 +620,10 @@ const Session = struct {
             return true;
         }
         addr.port = port;
+        if (!self.peerMatchesActive(&addr)) {
+            try self.reply("504 EPRT address must match control peer");
+            return true;
+        }
         self.active = addr;
         if (self.passive) |*p| {
             p.close(self.io);
@@ -788,4 +852,12 @@ test "FTP server validates zigantic config and half-configured TLS" {
         .port = 0,
         .certChainPem = "-----BEGIN CERTIFICATE-----\n",
     }));
+}
+
+test "FTP server ctEql and control char checks" {
+    try std.testing.expect(Session.ctEql("secret", "secret"));
+    try std.testing.expect(!Session.ctEql("secret", "secreX"));
+    try std.testing.expect(!Session.ctEql("secret", "secret2"));
+    try std.testing.expect(Session.hasDisallowedControlChars("MKD a\nb"));
+    try std.testing.expect(Session.hasDisallowedControlChars("MKD a\x00b"));
 }

@@ -81,7 +81,8 @@ pub const HandshakeKeysResult = struct { hsSecret: [32]u8, keys: LevelKeys };
 /// ECDHE shared secret, and CH..SH transcript hash.
 pub fn handshakeKeysWithEarly(earlySec: [32]u8, sharedSecret: [32]u8, chShHash: [32]u8) HandshakeKeysResult {
     const eh = emptyHash();
-    const derived = qcrypto.deriveSecretWithContext(earlySec, "derived", &eh);
+    var derived = qcrypto.deriveSecretWithContext(earlySec, "derived", &eh);
+    defer std.crypto.secureZero(u8, &derived);
     const hs = HkdfSha256.extract(&derived, &sharedSecret);
     const cHs = qcrypto.deriveSecretWithContext(hs, "c hs traffic", &chShHash);
     const sHs = qcrypto.deriveSecretWithContext(hs, "s hs traffic", &chShHash);
@@ -103,7 +104,8 @@ pub fn handshakeKeys(sharedSecret: [32]u8, chShHash: [32]u8) HandshakeKeysResult
 /// master=Extract(derived,0); c/s ap traffic=Derive(master,...,hash).
 pub fn applicationKeys(hsSecret: [32]u8, chSfHash: [32]u8) struct { apSecret: [32]u8, keys: LevelKeys } {
     const eh = emptyHash();
-    const derived = qcrypto.deriveSecretWithContext(hsSecret, "derived", &eh);
+    var derived = qcrypto.deriveSecretWithContext(hsSecret, "derived", &eh);
+    defer std.crypto.secureZero(u8, &derived);
     const zero: [32]u8 = @splat(0);
     const master = HkdfSha256.extract(&derived, &zero);
     const cAp = qcrypto.deriveSecretWithContext(master, "c ap traffic", &chSfHash);

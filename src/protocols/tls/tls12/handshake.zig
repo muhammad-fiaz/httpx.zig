@@ -133,7 +133,9 @@ pub const ClientHello = struct {
         if (self.sessionId.len > 0) try body.appendSlice(allocator, self.sessionId);
 
         const extraScsv: usize = if (self.renegotiationInfo) 1 else 0;
-        try appendU16(&body, allocator, @intCast((self.cipherSuites.len + extraScsv) * 2));
+        const csTotal = (self.cipherSuites.len + extraScsv) * 2;
+        if (csTotal > std.math.maxInt(u16)) return error.TlsHandshakeFailed;
+        try appendU16(&body, allocator, @intCast(csTotal));
         for (self.cipherSuites) |s| try appendU16(&body, allocator, @backingInt(s));
         if (self.renegotiationInfo) try appendU16(&body, allocator, emptyRenegotiationInfoScsv);
 
@@ -144,6 +146,7 @@ pub const ClientHello = struct {
         defer exts.deinit(allocator);
 
         if (self.serverName) |sni| {
+            if (sni.len == 0 or sni.len > std.math.maxInt(u16) - 3) return error.TlsHandshakeFailed;
             var sniBuf: std.ArrayList(u8) = .empty;
             defer sniBuf.deinit(allocator);
             try appendU16(&sniBuf, allocator, @intCast(3 + sni.len));
@@ -207,9 +210,12 @@ pub const ClientHello = struct {
         if (self.renegotiationInfo) try appendExt(&exts, allocator, 0xFF01, &.{0x00});
         // session_ticket (35, RFC 5077)
         if (self.ticketSupport or self.sessionTicket != null) {
-            try appendExt(&exts, allocator, 0x0023, self.sessionTicket orelse &.{});
+            const ticketBytes = self.sessionTicket orelse &.{};
+            if (ticketBytes.len > std.math.maxInt(u16)) return error.TlsHandshakeFailed;
+            try appendExt(&exts, allocator, 0x0023, ticketBytes);
         }
 
+        if (exts.items.len > std.math.maxInt(u16)) return error.TlsHandshakeFailed;
         try appendU16(&body, allocator, @intCast(exts.items.len));
         try body.appendSlice(allocator, exts.items);
 
@@ -341,93 +347,106 @@ pub fn decodeClientHelloFor(allocator: Allocator, body: []const u8, key_kind: Ce
     if (pos + 2 <= body.len) {
         const extTotal = std.mem.readInt(u16, body[pos..][0..2], .big);
         pos += 2;
-        if (pos + extTotal > body.len) return error.TlsHandshakeFailed;
+        if (pos + extTotal != body.len) return error.TlsHandshakeFailed;
         const end = pos + extTotal;
+        var seenExts: [16]u16 = undefined;
+        var seenCount: usize = 0;
         while (pos + 4 <= end) {
             const et = std.mem.readInt(u16, body[pos..][0..2], .big);
             const el = std.mem.readInt(u16, body[pos + 2 ..][0..2], .big);
             pos += 4;
             if (pos + el > end) return error.TlsHandshakeFailed;
+            // Reject duplicate known extensions (RFC 5246 §7.4.1.4).
+            for (seenExts[0..seenCount]) |prev| {
+                if (prev == et) return error.TlsHandshakeFailed;
+            }
+            switch (et) {
+                0x0000, 0x0005, 0x000A, 0x000D, 0x0010, 0x0012, 0x0017, 0x0023, 0xFF01 => {
+                    if (seenCount < seenExts.len) {
+                        seenExts[seenCount] = et;
+                        seenCount += 1;
+                    }
+                },
+                else => {},
+            }
             const ed = body[pos .. pos + el];
             pos += el;
             switch (et) {
                 0x0000 => {
-                    if (ed.len >= 5) {
-                        const listLen = std.mem.readInt(u16, ed[0..2], .big);
-                        if (listLen + 2 <= ed.len and ed[2] == 0) {
-                            const nLen = std.mem.readInt(u16, ed[3..5], .big);
-                            if (5 + nLen <= ed.len and serverName == null) {
-                                serverName = try allocator.dupe(u8, ed[5 .. 5 + nLen]);
-                            }
-                        }
-                    }
+                    if (ed.len < 5) return error.TlsHandshakeFailed;
+                    const listLen = std.mem.readInt(u16, ed[0..2], .big);
+                    if (listLen + 2 != ed.len or ed[2] != 0) return error.TlsHandshakeFailed;
+                    const nLen = std.mem.readInt(u16, ed[3..5], .big);
+                    if (5 + nLen != ed.len or nLen == 0) return error.TlsHandshakeFailed;
+                    serverName = try allocator.dupe(u8, ed[5 .. 5 + nLen]);
                 },
                 0x000A => {
-                    if (ed.len >= 2) {
-                        const gl = std.mem.readInt(u16, ed[0..2], .big);
-                        var gpos: usize = 2;
-                        while (gpos + 2 <= 2 + gl and gpos + 2 <= ed.len) : (gpos += 2) {
-                            const g = std.mem.readInt(u16, ed[gpos..][0..2], .big);
-                            if (g == @backingInt(cipher.NamedCurve.x25519)) supportsX25519 = true;
-                            if (g == @backingInt(cipher.NamedCurve.secp256r1)) supportsP256 = true;
-                            if (g == @backingInt(cipher.NamedCurve.secp384r1)) supportsP384 = true;
-                        }
+                    if (ed.len < 2) return error.TlsHandshakeFailed;
+                    const gl = std.mem.readInt(u16, ed[0..2], .big);
+                    if (gl % 2 != 0 or 2 + gl != ed.len) return error.TlsHandshakeFailed;
+                    var gpos: usize = 2;
+                    while (gpos + 2 <= ed.len) : (gpos += 2) {
+                        const g = std.mem.readInt(u16, ed[gpos..][0..2], .big);
+                        if (g == @backingInt(cipher.NamedCurve.x25519)) supportsX25519 = true;
+                        if (g == @backingInt(cipher.NamedCurve.secp256r1)) supportsP256 = true;
+                        if (g == @backingInt(cipher.NamedCurve.secp384r1)) supportsP384 = true;
                     }
                 },
                 0x0005 => {
                     if (ed.len >= 1 and ed[0] == 1) requestsOcsp = true;
                 },
                 0x0012 => {
+                    if (ed.len != 0) return error.TlsHandshakeFailed;
                     requestsSct = true;
                 },
                 0x0010 => {
-                    if (ed.len >= 2) {
-                        const ll = std.mem.readInt(u16, ed[0..2], .big);
-                        if (2 + ll <= ed.len) {
-                            const names = alpnMod.parseList(allocator, ed[2 .. 2 + ll]) catch &.{};
-                            defer if (names.len > 0) allocator.free(names);
-                            for (names) |nm| try alpnOut.append(allocator, try allocator.dupe(u8, nm));
-                        }
-                    }
+                    if (ed.len < 2) return error.TlsHandshakeFailed;
+                    const ll = std.mem.readInt(u16, ed[0..2], .big);
+                    if (2 + ll != ed.len) return error.TlsHandshakeFailed;
+                    const names = alpnMod.parseList(allocator, ed[2 .. 2 + ll]) catch return error.TlsHandshakeFailed;
+                    defer allocator.free(names);
+                    for (names) |nm| try alpnOut.append(allocator, try allocator.dupe(u8, nm));
                 },
                 0x0017 => {
-                    if (ed.len == 0) ems = true;
+                    if (ed.len != 0) return error.TlsHandshakeFailed;
+                    ems = true;
                 },
                 0x000D => {
-                    if (ed.len >= 2) {
-                        const sl = std.mem.readInt(u16, ed[0..2], .big);
-                        if (2 + sl <= ed.len) {
-                            sawSigAlgs = true;
-                            var sp: usize = 2;
-                            while (sp + 2 <= 2 + sl) : (sp += 2) {
-                                const alg = std.mem.readInt(u16, ed[sp..][0..2], .big);
-                                if (alg == cipher.sigAlgEcdsaP256Sha256) sigEcdsa = true;
-                                if (alg == cipher.sigAlgEcdsaP384Sha384) sigEcdsa384 = true;
-                                if (alg == cipher.sigAlgEd25519) sigEd25519 = true;
-                                if (alg == cipher.sigAlgRsaPkcs1Sha256) sigRsaPkcs1 = true;
-                                if (alg == cipher.sigAlgRsaPkcs1Sha384) sigRsaPkcs1384 = true;
-                                if (alg == cipher.sigAlgRsaPkcs1Sha512) sigRsaPkcs1512 = true;
-                                if (alg == cipher.sigAlgRsaPssRsaeSha256) sigRsaPss = true;
-                                if (alg == cipher.sigAlgRsaPssRsaeSha384) sigRsaPss384 = true;
-                                if (alg == cipher.sigAlgRsaPssRsaeSha512) sigRsaPss512 = true;
-                            }
-                        }
+                    if (ed.len < 2) return error.TlsHandshakeFailed;
+                    const sl = std.mem.readInt(u16, ed[0..2], .big);
+                    if (sl % 2 != 0 or 2 + sl != ed.len) return error.TlsHandshakeFailed;
+                    sawSigAlgs = true;
+                    var sp: usize = 2;
+                    while (sp + 2 <= ed.len) : (sp += 2) {
+                        const alg = std.mem.readInt(u16, ed[sp..][0..2], .big);
+                        if (alg == cipher.sigAlgEcdsaP256Sha256) sigEcdsa = true;
+                        if (alg == cipher.sigAlgEcdsaP384Sha384) sigEcdsa384 = true;
+                        if (alg == cipher.sigAlgEd25519) sigEd25519 = true;
+                        if (alg == cipher.sigAlgRsaPkcs1Sha256) sigRsaPkcs1 = true;
+                        if (alg == cipher.sigAlgRsaPkcs1Sha384) sigRsaPkcs1384 = true;
+                        if (alg == cipher.sigAlgRsaPkcs1Sha512) sigRsaPkcs1512 = true;
+                        if (alg == cipher.sigAlgRsaPssRsaeSha256) sigRsaPss = true;
+                        if (alg == cipher.sigAlgRsaPssRsaeSha384) sigRsaPss384 = true;
+                        if (alg == cipher.sigAlgRsaPssRsaeSha512) sigRsaPss512 = true;
                     }
                 },
                 0xFF01 => {
-                    if (ed.len == 1 and ed[0] == 0) renego = true;
+                    if (ed.len != 1 or ed[0] != 0) return error.TlsHandshakeFailed;
+                    renego = true;
                 },
                 0x0023 => {
                     if (ed.len > 256) return error.TlsHandshakeFailed;
                     ticketSupport = true;
                     if (ed.len > 0) {
-                        if (sessionTicket) |old| allocator.free(old);
                         sessionTicket = try allocator.dupe(u8, ed);
                     }
                 },
                 else => {},
             }
         }
+        if (pos != end) return error.TlsHandshakeFailed;
+    } else if (pos != body.len) {
+        return error.TlsHandshakeFailed;
     }
 
     return .{
@@ -572,50 +591,63 @@ pub fn decodeServerHello(allocator: Allocator, body: []const u8) !ParsedServerHe
     if (pos + 2 <= body.len) {
         const extTotal = std.mem.readInt(u16, body[pos..][0..2], .big);
         pos += 2;
-        if (pos + extTotal > body.len) return error.TlsHandshakeFailed;
+        if (pos + extTotal != body.len) return error.TlsHandshakeFailed;
         const end = pos + extTotal;
+        var seenExts: [16]u16 = undefined;
+        var seenCount: usize = 0;
         while (pos + 4 <= end) {
             const et = std.mem.readInt(u16, body[pos..][0..2], .big);
             const el = std.mem.readInt(u16, body[pos + 2 ..][0..2], .big);
             pos += 4;
             if (pos + el > end) return error.TlsHandshakeFailed;
+            for (seenExts[0..seenCount]) |prev| {
+                if (prev == et) return error.TlsHandshakeFailed;
+            }
+            if (seenCount < seenExts.len) {
+                seenExts[seenCount] = et;
+                seenCount += 1;
+            }
             const ed = body[pos .. pos + el];
             pos += el;
             switch (et) {
                 0x0010 => {
-                    if (ed.len >= 2) {
-                        const ll = std.mem.readInt(u16, ed[0..2], .big);
-                        if (2 + ll <= ed.len) {
-                            const names = alpnMod.parseList(allocator, ed[2 .. 2 + ll]) catch &.{};
-                            defer if (names.len > 0) allocator.free(names);
-                            if (names.len > 0) {
-                                selectedAlpn = alpnMod.Protocol.fromWire(names[0]);
-                                const copyLen = @min(names[0].len, alpnRawBuf.len);
-                                @memcpy(alpnRawBuf[0..copyLen], names[0][0..copyLen]);
-                                alpnRawLen = @intCast(copyLen);
-                            }
-                        }
-                    }
+                    if (ed.len < 2) return error.TlsHandshakeFailed;
+                    const ll = std.mem.readInt(u16, ed[0..2], .big);
+                    if (2 + ll != ed.len) return error.TlsHandshakeFailed;
+                    const names = alpnMod.parseList(allocator, ed[2 .. 2 + ll]) catch return error.TlsHandshakeFailed;
+                    defer allocator.free(names);
+                    // RFC 7301 §3.1: ServerHello ALPN must contain exactly one protocol name.
+                    if (names.len != 1) return error.TlsHandshakeFailed;
+                    selectedAlpn = alpnMod.Protocol.fromWire(names[0]);
+                    const copyLen = @min(names[0].len, alpnRawBuf.len);
+                    @memcpy(alpnRawBuf[0..copyLen], names[0][0..copyLen]);
+                    alpnRawLen = @intCast(copyLen);
                 },
                 0x0017 => {
-                    if (ed.len == 0) ems = true;
+                    if (ed.len != 0) return error.TlsHandshakeFailed;
+                    ems = true;
                 },
                 0xFF01 => {
-                    if (ed.len == 1 and ed[0] == 0) renego = true;
+                    if (ed.len != 1 or ed[0] != 0) return error.TlsHandshakeFailed;
+                    renego = true;
                 },
                 0x0023 => {
-                    if (ed.len == 0) sessionTicket = true;
+                    if (ed.len != 0) return error.TlsHandshakeFailed;
+                    sessionTicket = true;
                 },
                 0x0005 => {
-                    if (ed.len == 0) statusRequest = true;
+                    if (ed.len != 0) return error.TlsHandshakeFailed;
+                    statusRequest = true;
                 },
                 0x0012 => {
-                    if (sctList) |old| allocator.free(old);
                     sctList = try allocator.dupe(u8, ed);
                 },
                 else => {},
             }
         }
+        if (pos != end) return error.TlsHandshakeFailed;
+    } else if (pos != body.len) {
+        return error.TlsHandshakeFailed;
     }
     return .{
         .random = random,
@@ -684,7 +716,9 @@ pub fn decodeCertificate(allocator: Allocator, body: []const u8) ![][]u8 {
         ders.deinit(allocator);
     }
     var pos: usize = 3;
+    const maxChainCount: usize = 16;
     while (pos < body.len) {
+        if (ders.items.len >= maxChainCount) return error.TlsHandshakeFailed;
         if (pos + 3 > body.len) return error.TlsHandshakeFailed;
         const cLen = (@as(usize, body[pos]) << 16) | (@as(usize, body[pos + 1]) << 8) | body[pos + 2];
         pos += 3;
@@ -704,6 +738,7 @@ pub fn encodeServerKeyExchange(
     sigAlg: u16,
     signature: []const u8,
 ) ![]u8 {
+    if (pubKey.len > 255 or signature.len > std.math.maxInt(u16)) return error.TlsHandshakeFailed;
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(allocator);
     try body.append(allocator, 3); // named_curve
@@ -753,6 +788,7 @@ pub fn encodeCertificateRequest(allocator: Allocator) ![]u8 {
 }
 
 pub fn encodeCertificateVerify(allocator: Allocator, sigAlg: u16, signature: []const u8) ![]u8 {
+    if (signature.len > std.math.maxInt(u16)) return error.TlsHandshakeFailed;
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(allocator);
     try appendU16(&body, allocator, sigAlg);
@@ -779,6 +815,7 @@ pub fn encodeServerHelloDone(allocator: Allocator) ![]u8 {
 }
 
 pub fn encodeClientKeyExchange(allocator: Allocator, pubKey: []const u8) ![]u8 {
+    if (pubKey.len > 255) return error.TlsHandshakeFailed;
     var body = try allocator.alloc(u8, 1 + pubKey.len);
     defer allocator.free(body);
     body[0] = @intCast(pubKey.len);
@@ -859,4 +896,36 @@ test "TLS 1.2 ClientHello/ServerHello roundtrip with EMS, SCSV, session ID, and 
     try std.testing.expect(psh.extendedMasterSecret);
     try std.testing.expect(psh.renegotiationInfo);
     try std.testing.expect(hasDowngradeSentinel(psh.random));
+}
+
+test "TLS 1.2 handshake rejects duplicate extensions and multi-entry ServerHello ALPN" {
+    const a = std.testing.allocator;
+    // ServerHello with duplicate extended_master_secret extensions (0x0017).
+    var shDup: [38 + 2 + 8]u8 = @splat(0);
+    shDup[0] = 0x03;
+    shDup[1] = 0x03;
+    shDup[35] = 0xc0;
+    shDup[36] = 0x2b;
+    shDup[39] = 8;
+    shDup[41] = 0x17;
+    shDup[45] = 0x17;
+    try std.testing.expectError(error.TlsHandshakeFailed, decodeServerHello(a, &shDup));
+
+    // ServerHello ALPN containing two protocol entries ("h2", "h1").
+    var shAlpn: [38 + 2 + 12]u8 = @splat(0);
+    shAlpn[0] = 0x03;
+    shAlpn[1] = 0x03;
+    shAlpn[35] = 0xc0;
+    shAlpn[36] = 0x2b;
+    shAlpn[39] = 12;
+    shAlpn[41] = 0x10;
+    shAlpn[43] = 8;
+    shAlpn[45] = 6;
+    shAlpn[46] = 2;
+    shAlpn[47] = 'h';
+    shAlpn[48] = '2';
+    shAlpn[49] = 2;
+    shAlpn[50] = 'h';
+    shAlpn[51] = '1';
+    try std.testing.expectError(error.TlsHandshakeFailed, decodeServerHello(a, &shAlpn));
 }

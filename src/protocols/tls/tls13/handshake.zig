@@ -383,6 +383,7 @@ pub const ClientHello = struct {
         try body.appendSlice(allocator, exts.items);
 
         // Prepend handshake type + u24 length
+        if (body.items.len > 0xFFFFFF) return error.ProtocolViolation;
         const msgTypeByte: u8 = @backingInt(HandshakeType.client_hello);
         const bodyLen: u24 = @intCast(body.items.len);
         var header: [4]u8 = undefined;
@@ -524,6 +525,7 @@ pub fn pskAgeSpan(msg: []u8, index: usize) ![4]u8 {
 pub fn parsePskFirst(msg: []const u8) !?struct { ticket: []const u8, obfuscatedAge: u32, binders: []const u8 } {
     const ext = pskExtBody(msg) catch return null;
     const body = msg[ext.start..][0..ext.len];
+    if (body.len < 2) return error.ProtocolViolation;
     const idLen: usize = (@as(usize, body[0]) << 8) | body[1];
     const listEnd = 2 + idLen;
     if (listEnd + 2 > body.len) return error.ProtocolViolation;
@@ -728,12 +730,14 @@ pub const NewSessionTicket = struct {
         while (ep + 4 <= body.len) {
             const t = std.mem.readInt(u16, body[ep..][0..2], .big);
             const l: usize = std.mem.readInt(u16, body[ep + 2 ..][0..2], .big);
+            if (l > body.len - (ep + 4)) return error.ProtocolViolation;
             if (t == @backingInt(ExtensionType.early_data)) {
-                if (l != 4 or ep + 4 + l > body.len) return error.ProtocolViolation;
+                if (l != 4) return error.ProtocolViolation;
                 maxEarlyData = std.mem.readInt(u32, body[ep + 4 ..][0..4], .big);
             }
             ep += 4 + l;
         }
+        if (ep != body.len) return error.ProtocolViolation;
         if (lifetime == 0) return error.ProtocolViolation;
         return .{
             .lifetimeSecs = lifetime,
@@ -1283,4 +1287,20 @@ test "EncryptedExtensions decodes earlyDataAccepted" {
 
     const ee = try EncryptedExtensions.decode(body.items);
     try std.testing.expect(ee.earlyDataAccepted);
+}
+
+test "parsePskFirst rejects truncated 0- and 1-byte PSK extension bodies" {
+    const a = std.testing.allocator;
+    // ClientHello with a 1-byte pre_shared_key (0x0029) extension body.
+    var msg = std.ArrayList(u8).empty;
+    defer msg.deinit(a);
+    try msg.appendSlice(a, &.{ 0x01, 0x00, 0x00, 0x2d }); // header: 45 bytes
+    try msg.appendSlice(a, &.{ 0x03, 0x03 }); // version
+    try msg.appendNTimes(a, 0x11, 32); // random
+    try msg.append(a, 0); // sid len
+    try msg.appendSlice(a, &.{ 0x00, 0x02, 0x13, 0x01 }); // cs
+    try msg.appendSlice(a, &.{ 0x01, 0x00 }); // comp
+    try msg.appendSlice(a, &.{ 0x00, 0x05 }); // ext total len = 5
+    try msg.appendSlice(a, &.{ 0x00, 0x29, 0x00, 0x01, 0x00 }); // PSK ext len 1
+    try std.testing.expectError(error.ProtocolViolation, parsePskFirst(msg.items));
 }

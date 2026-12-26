@@ -1099,12 +1099,18 @@ fn filterFormat(allocator: Allocator, value: Value, args: []const Value, kwargs:
             i += 1;
         }
         var width: usize = 0;
-        while (i < fmt.len and std.ascii.isDigit(fmt[i])) : (i += 1) width = width * 10 + @as(usize, @intCast(fmt[i] - '0'));
+        while (i < fmt.len and std.ascii.isDigit(fmt[i])) : (i += 1) {
+            if (width >= 10_000) return error.RenderError;
+            width = width * 10 + @as(usize, @intCast(fmt[i] - '0'));
+        }
         var prec: ?usize = null;
         if (i < fmt.len and fmt[i] == '.') {
             i += 1;
             prec = 0;
-            while (i < fmt.len and std.ascii.isDigit(fmt[i])) : (i += 1) prec.? = prec.? * 10 + @as(usize, @intCast(fmt[i] - '0'));
+            while (i < fmt.len and std.ascii.isDigit(fmt[i])) : (i += 1) {
+                if (prec.? >= 10_000) return error.RenderError;
+                prec.? = prec.? * 10 + @as(usize, @intCast(fmt[i] - '0'));
+            }
         }
         if (i >= fmt.len) return error.RenderError;
         const spec = fmt[i];
@@ -1578,11 +1584,11 @@ fn filterToJson(allocator: Allocator, value: Value, args: []const Value, kwargs:
     var indent: ?usize = null;
     if (filterKwarg(kwargs, "indent")) |v| {
         const raw = filterIntValue(v, -1);
-        if (raw < 0) return error.RenderError;
+        if (raw < 0 or raw > 16) return error.RenderError;
         indent = @intCast(raw);
     } else if (args.len > 0) {
         const raw = filterIntValue(args[0], -1);
-        if (raw < 0) return error.RenderError;
+        if (raw < 0 or raw > 16) return error.RenderError;
         indent = @intCast(raw);
     }
     var out = std.ArrayList(u8).empty;

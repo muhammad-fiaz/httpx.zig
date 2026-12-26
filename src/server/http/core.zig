@@ -718,10 +718,12 @@ const H3PumpCtx = struct {
         const r = p.getOrCreate(sid) orelse return;
         if (data.len > r.maxBody -| r.body.items.len) {
             r.tooLarge = true;
+            p.queue(r);
             return;
         }
         r.body.appendSlice(r.allocator, data) catch {
             r.failed = true;
+            p.queue(r);
         };
     }
 
@@ -1130,15 +1132,6 @@ pub const Server = struct {
         errdefer {
             srv.router.deinit();
             if (srv.siteHost) |*host| host.deinit();
-            if (templateEngine) |eng| {
-                eng.deinit();
-                allocator.destroy(eng);
-            }
-            if (loadedCertPem) |c| allocator.free(c);
-            if (loadedKeyPem) |k| {
-                std.crypto.secureZero(u8, @constCast(k));
-                allocator.free(k);
-            }
             if (h3Ep_opt) |*ep| {
                 ep.deinit();
             }
@@ -1255,6 +1248,7 @@ pub const Server = struct {
             fn handle(ctx: *Context) anyerror!Response {
                 const reg: *metricsMod.Registry = @ptrCast(@alignCast(ctx.userData orelse return error.NoMetricsRegistry));
                 const buf = try ctx.allocator.alloc(u8, 65536);
+                defer ctx.allocator.free(buf);
                 var w: std.Io.Writer = .fixed(buf);
                 try reg.renderPrometheus(&w);
                 const body = try ctx.allocator.dupe(u8, w.buffered());
@@ -1767,14 +1761,34 @@ pub const Server = struct {
             .message = "server started",
         });
         if (self.h3Endpoint != null and self.h3Pump == null) {
-            const pumpPtr = self.allocator.create(quicTransport.Pump) catch null;
-            if (pumpPtr) |p| {
+            if (self.allocator.create(quicTransport.Pump)) |p| {
                 if (p.start(&self.h3Endpoint.?, self.allocator)) {
-                    self.h3Pump = p;
-                    self.h3Thread = std.Thread.spawn(.{}, Server.runHttp3Loop, .{self}) catch null;
+                    if (std.Thread.spawn(.{}, Server.runHttp3Loop, .{self})) |th| {
+                        self.h3Pump = p;
+                        self.h3Thread = th;
+                    } else |_| {
+                        p.stop();
+                        self.allocator.destroy(p);
+                        self.emit(.{
+                            .kind = .serverStopped,
+                            .level = .err,
+                            .message = "failed to spawn HTTP/3 worker thread",
+                        });
+                    }
                 } else |_| {
                     self.allocator.destroy(p);
+                    self.emit(.{
+                        .kind = .serverStopped,
+                        .level = .err,
+                        .message = "failed to start HTTP/3 pump",
+                    });
                 }
+            } else |_| {
+                self.emit(.{
+                    .kind = .serverStopped,
+                    .level = .err,
+                    .message = "failed to allocate HTTP/3 pump",
+                });
             }
         }
         var workerTotal: usize = self.cfg.limits.workers;
@@ -2025,8 +2039,9 @@ pub const Server = struct {
         };
         defer h2ctx.arena.deinit();
         const peer = conn.peerAddress();
-        @memcpy(h2ctx.peerBuf[0..peer.len], peer);
-        h2ctx.peerLen = peer.len;
+        const peerLen = @min(peer.len, h2ctx.peerBuf.len);
+        @memcpy(h2ctx.peerBuf[0..peerLen], peer[0..peerLen]);
+        h2ctx.peerLen = peerLen;
 
         const H2Bridge = struct {
             fn handle(ctxPtr: ?*anyopaque, mStr: []const u8, pStr: []const u8, hdrs: []const transportMod.Header, reqTrailers: []const transportMod.Header, bStr: []const u8) anyerror!transportMod.HandlerResponse {
@@ -2737,6 +2752,10 @@ pub const Server = struct {
             _ = sendSimpleError(conn, 400, "invalid message framing") catch 0;
             return false;
         };
+        if (framing.framing == .contentLength and framing.length > self.cfg.maxBody) {
+            _ = sendSimpleError(conn, 413, "payload too large") catch 0;
+            return false;
+        }
         if (hasExpect and reqHead.minorVersion == 1 and framing.framing != .none) {
             const interim = writerMod.buildInformational(arena, 100, &.{}) catch return false;
             defer arena.free(interim);
@@ -2823,6 +2842,11 @@ pub const Server = struct {
                             if (pending != 0) clientClose = true;
                             upgradeInitial = raw.items[0..pending];
                             break;
+                        }
+                        const maxRaw = std.math.add(usize, self.cfg.maxBody, 64 * 1024) catch std.math.maxInt(usize);
+                        if (raw.items.len >= maxRaw) {
+                            _ = sendSimpleError(conn, 413, "payload too large") catch 0;
+                            return false;
                         }
                         const n = conn.read(chunkReadBuf[0..]) catch return false;
                         if (n == 0) return false;
@@ -3006,8 +3030,8 @@ pub const Server = struct {
         // status, headers, and body in a single writeAll with zero allocations.
         const canSkipCompression = acceptEncoding == null or acceptEncoding.?.len == 0 or
             (compressionConfig.preferSmaller and res.body.len < encoding.minCompressSize and
-                std.mem.indexOf(u8, acceptEncoding.?, "q=0") == null and
-                std.mem.indexOf(u8, acceptEncoding.?, "identity") == null);
+                std.ascii.findIgnoreCase(acceptEncoding.?, "q=0") == null and
+                std.ascii.findIgnoreCase(acceptEncoding.?, "identity") == null);
         if (!isHead and res.headers.len == 0 and res.status >= 200 and
             res.status != 204 and res.status != 205 and res.status != 304 and
             res.body.len <= 768 and canSkipCompression)
@@ -3048,13 +3072,13 @@ pub const Server = struct {
         defer lines.deinit(arena);
 
         lines.append(arena, if (connHdr.len > 0)
-            (std.fmt.allocPrint(arena, "Connection: {s}", .{connHdr}) catch return 0)
+            try std.fmt.allocPrint(arena, "Connection: {s}", .{connHdr})
         else
-            "Connection: close") catch return 0;
+            "Connection: close") catch |e| return e;
 
         if (res.contentType) |ct| {
-            const line = std.fmt.allocPrint(arena, "Content-Type: {s}", .{ct}) catch return 0;
-            lines.append(arena, line) catch return 0;
+            const line = try std.fmt.allocPrint(arena, "Content-Type: {s}", .{ct});
+            try lines.append(arena, line);
         }
         for (res.headers) |h| {
             // `connHdr` is the single source of truth for connection reuse.
@@ -3066,8 +3090,8 @@ pub const Server = struct {
                 std.ascii.eqlIgnoreCase(h.name, "transfer-encoding") or
                 std.ascii.eqlIgnoreCase(h.name, "te") or
                 isOverriddenContentType(res, h.name)) continue;
-            const line = std.fmt.allocPrint(arena, "{s}: {s}", .{ h.name, h.value }) catch return 0;
-            lines.append(arena, line) catch return 0;
+            const line = try std.fmt.allocPrint(arena, "{s}: {s}", .{ h.name, h.value });
+            try lines.append(arena, line);
         }
 
         var encodedBody: ?[]u8 = null;
@@ -3104,11 +3128,11 @@ pub const Server = struct {
             bodyOut = coding.body;
             encodedBody = if (coding.contentEncoding != null) @constCast(coding.body) else null;
             contentEncoding = coding.contentEncoding;
-            if (coding.varyAcceptEncoding) lines.append(arena, "Vary: Accept-Encoding") catch return 0;
+            if (coding.varyAcceptEncoding) try lines.append(arena, "Vary: Accept-Encoding");
         }
         if (contentEncoding) |ce| {
-            const line = std.fmt.allocPrint(arena, "Content-Encoding: {s}", .{ce}) catch return 0;
-            lines.append(arena, line) catch return 0;
+            const line = try std.fmt.allocPrint(arena, "Content-Encoding: {s}", .{ce});
+            try lines.append(arena, line);
         }
         if (isHead and res.status >= 200 and res.status != 204 and res.status != 205 and res.status != 304) {
             // HEAD reports the selected representation's length: preserve a
@@ -3116,8 +3140,8 @@ pub const Server = struct {
             // of deriving zero from the intentionally empty body.
             const declaredLen: ?usize = if (isHead and res.body.len == 0) declaredHeadContentLength(res.headers) else null;
             const declaredLength = declaredLen orelse bodyOut.len;
-            const line = std.fmt.allocPrint(arena, "Content-Length: {d}", .{declaredLength}) catch return 0;
-            lines.append(arena, line) catch return 0;
+            const line = try std.fmt.allocPrint(arena, "Content-Length: {d}", .{declaredLength});
+            try lines.append(arena, line);
         }
         const reason: []const u8 = if (writerMod.reasonPhrase(res.status).len > 0)
             writerMod.reasonPhrase(res.status)
@@ -3125,20 +3149,20 @@ pub const Server = struct {
             statusMod.reasonPhrase(res.status);
         var respHeaders = try arena.alloc(writerMod.Header, lines.items.len);
         for (lines.items, 0..) |line, i| {
-            const colon = std.mem.indexOfScalar(u8, line, ':') orelse return 0;
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidHeader;
             respHeaders[i] = .{
                 .name = std.mem.trim(u8, line[0..colon], " "),
                 .value = std.mem.trim(u8, line[colon + 1 ..], " "),
             };
         }
-        const raw = writerMod.buildResponse(
+        const raw = try writerMod.buildResponse(
             arena,
             res.status,
             reason,
             bodyOut,
             .{ .minorVersion = minor, .headers = respHeaders },
             isHead,
-        ) catch return 0;
+        );
         try conn.writeAll(raw);
         return raw.len;
     }
@@ -5281,4 +5305,44 @@ test "embedded site adopts a configured template engine with a valid root" {
     try std.testing.expectEqual(@as(u16, 200), response.status);
     defer allocator.free(response.body);
     try std.testing.expectEqualStrings("<h1>embedded home</h1>", response.body);
+}
+
+test "Expect: 100-continue with oversized Content-Length returns 413 without 100 Continue" {
+    if (builtin.single_threaded) return;
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    var srv = try Server.init(a, ctx.io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .maxBody = 16,
+        .limits = .{ .maxConnections = 1 },
+    });
+    defer srv.deinit();
+    try srv.router.post("/upload", echoRawHandler, .{});
+
+    const Runner = struct {
+        fn run(s: *Server) void {
+            s.run();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Runner.run, .{&srv});
+    defer t.join();
+
+    var client = try tcp.connect(ctx.io, "127.0.0.1", srv.localPort());
+    defer client.close();
+    try client.writeAll("POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 1024\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n");
+
+    var buf: [512]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n = client.read(buf[total..]) catch break;
+        if (n == 0) break;
+        total += n;
+    }
+    const resp = buf[0..total];
+    try std.testing.expect(std.mem.indexOf(u8, resp, "100 Continue") == null);
+    try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 413"));
+    srv.requestShutdown();
 }

@@ -291,6 +291,58 @@ pub const Sink = struct {
     }
 };
 
+/// Determines whether ANSI color sequences should be emitted given TTY status,
+/// explicit `ColorMode`, and the `NO_COLOR` convention.
+pub fn resolveColor(mode: ColorMode, isTty: bool, noColorEnvSet: bool) bool {
+    return switch (mode) {
+        .always => true,
+        .never => false,
+        .auto => isTty and !noColorEnvSet,
+    };
+}
+
+fn writeSanitized(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
+    var start: usize = 0;
+    for (text, 0..) |c, i| {
+        if (c == '\r' or c == '\n' or c == '\t' or c < 0x20 or c == 0x7F) {
+            if (i > start) try w.writeAll(text[start..i]);
+            switch (c) {
+                '\r' => try w.writeAll("\\r"),
+                '\n' => try w.writeAll("\\n"),
+                '\t' => try w.writeAll("\\t"),
+                else => try w.print("\\x{x:0>2}", .{c}),
+            }
+            start = i + 1;
+        }
+    }
+    if (start < text.len) try w.writeAll(text[start..]);
+}
+
+/// Trims a trailing incomplete UTF-8 byte sequence so truncation never splits a code point.
+fn trimIncompleteUtf8(bytes: []const u8) []const u8 {
+    if (bytes.len == 0) return bytes;
+    var i: usize = bytes.len;
+    var cont: usize = 0;
+    while (i > 0 and cont < 3 and (bytes[i - 1] & 0xC0) == 0x80) {
+        i -= 1;
+        cont += 1;
+    }
+    if (i == 0) return bytes;
+    const lead = bytes[i - 1];
+    const expected: usize = if (lead < 0x80)
+        1
+    else if ((lead & 0xE0) == 0xC0)
+        2
+    else if ((lead & 0xF0) == 0xE0)
+        3
+    else if ((lead & 0xF8) == 0xF0)
+        4
+    else
+        return bytes;
+    const have = bytes.len - (i - 1);
+    return if (have < expected) bytes[0 .. i - 1] else bytes;
+}
+
 /// Optional logging adapter handle (application use only — not used by HTTPX
 /// internals to produce automatic output).
 ///
@@ -326,10 +378,9 @@ pub const Logger = struct {
         if (@backingInt(level) < @backingInt(self.minLevel)) return;
 
         var buf: [1024]u8 = undefined;
-        const message = std.fmt.bufPrint(&buf, fmt, args) catch blk: {
-            // Truncated but still useful.
-            break :blk buf[0..];
-        };
+        var fbs = std.Io.Writer.fixed(&buf);
+        fbs.print(fmt, args) catch {};
+        const message = trimIncompleteUtf8(fbs.buffered());
         self.sink.deliver(.{
             .level = level,
             .component = component,
@@ -351,7 +402,7 @@ pub const Logger = struct {
         self.sink.deliver(.{
             .level = level,
             .component = component,
-            .message = ffs(&fbs),
+            .message = trimIncompleteUtf8(ffs(&fbs)),
         });
     }
 
@@ -390,9 +441,15 @@ pub const WriterSink = struct {
         if (self.color) w.writeAll(record.level.colorCode().slice()) catch return;
         w.writeAll(record.level.label()) catch return;
         if (self.color) w.writeAll(tint.ansi.reset.all) catch return;
-        w.print(" [{s}] {s}", .{ record.component, record.message }) catch return;
+        w.writeAll(" [") catch return;
+        writeSanitized(w, record.component) catch return;
+        w.writeAll("] ") catch return;
+        writeSanitized(w, record.message) catch return;
         for (record.fields) |f| {
-            w.print(" {s}={s}", .{ f.name, f.value }) catch return;
+            w.writeAll(" ") catch return;
+            writeSanitized(w, f.name) catch return;
+            w.writeAll("=") catch return;
+            writeSanitized(w, f.value) catch return;
         }
         w.writeAll("\n") catch return;
     }
@@ -404,11 +461,15 @@ pub const WriterSink = struct {
 /// Use this in callbacks to filter sensitive data before printing.
 pub fn isSensitiveHeader(name: []const u8) bool {
     const sensitive = [_][]const u8{
-        "authorization",    "proxy-authorization", "cookie",
-        "set-cookie",       "x-api-key",           "api-key",
-        "private-key",      "session-token",       "access-token",
-        "x-auth-token",     "x-session-id",        "x-secret",
-        "x-internal-token",
+        "authorization",      "proxy-authorization",  "x-forwarded-authorization",
+        "authentication",     "cookie",               "set-cookie",
+        "x-api-key",          "api-key",              "private-key",
+        "session-token",      "access-token",         "refresh-token",
+        "id-token",           "x-auth-token",         "x-access-token",
+        "x-refresh-token",    "x-session-id",         "x-csrf-token",
+        "x-xsrf-token",       "csrf-token",           "x-secret",
+        "x-internal-token",   "x-amz-security-token", "www-authenticate",
+        "proxy-authenticate",
     };
     for (sensitive) |s| {
         if (std.ascii.eqlIgnoreCase(name, s)) return true;
@@ -436,7 +497,7 @@ test "writer sink colored output" {
     var ws = WriterSink.init(&w, true);
     const l = Logger.writer(&ws, .debug, true);
     l.log(.err, "tls", "handshake failed", .{});
-    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "\x1b[31m") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), Level.err.colorCode().slice()) != null);
 }
 
 test "level filtering happens before formatting" {
@@ -504,26 +565,46 @@ test "redaction list" {
     try std.testing.expect(isSensitiveHeader("X-API-Key"));
     try std.testing.expect(isSensitiveHeader("X-Secret"));
     try std.testing.expect(isSensitiveHeader("X-Internal-Token"));
+    try std.testing.expect(isSensitiveHeader("X-CSRF-Token"));
+    try std.testing.expect(isSensitiveHeader("X-Amz-Security-Token"));
+    try std.testing.expect(isSensitiveHeader("Refresh-Token"));
     try std.testing.expect(!isSensitiveHeader("Content-Type"));
     try std.testing.expect(!isSensitiveHeader("Accept"));
 }
 
+test "writer sink escapes control characters to prevent log injection" {
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var ws = WriterSink.init(&w, false);
+    const l = Logger.writer(&ws, .debug, true);
+    l.log(.warn, "http", "bad\r\nFAKE\x1b[31m", .{});
+    const out = w.buffered();
+    try std.testing.expect(std.mem.indexOf(u8, out, "\r") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\\r\\nFAKE\\x1b[31m") != null);
+    try std.testing.expect(!resolveColor(.auto, false, false));
+    try std.testing.expect(!resolveColor(.auto, true, true));
+    try std.testing.expect(resolveColor(.auto, true, false));
+    try std.testing.expect(resolveColor(.always, false, true));
+    try std.testing.expect(!resolveColor(.never, true, false));
+    try std.testing.expectEqualStrings("a", trimIncompleteUtf8(&[_]u8{ 'a', 0xC3 }));
+    try std.testing.expectEqualStrings("aé", trimIncompleteUtf8("aé"));
+}
+
 test "ServerEvent callback receives structured data" {
     const Capture = struct {
-        seen: usize = 0,
-        lastKind: ServerEventKind = .serverStarted,
-        lastStatus: u16 = 0,
-        lastMethod: []const u8 = "",
+        threadlocal var seen: usize = 0;
+        threadlocal var lastKind: ServerEventKind = .serverStarted;
+        threadlocal var lastStatus: u16 = 0;
+        threadlocal var lastMethod: []const u8 = "";
 
         fn cb(event: ServerEvent) void {
-            // Access through a threadlocal to capture in test — use a global
-            // mutable for simplicity in a single-threaded test.
-            _ = event; // Callback validity test: compiles and is callable.
+            seen += 1;
+            lastKind = event.kind;
+            lastStatus = event.status;
+            lastMethod = event.method;
         }
     };
-    _ = Capture{};
-
-    // Verify event construction and field access compile and produce correct values.
+    Capture.seen = 0;
     const ev = ServerEvent{
         .kind = .requestCompleted,
         .level = .info,
@@ -534,6 +615,12 @@ test "ServerEvent callback receives structured data" {
         .bytesIn = 0,
         .bytesOut = 64,
     };
+    const callback: ServerEventCallback = Capture.cb;
+    callback(ev);
+    try std.testing.expectEqual(@as(usize, 1), Capture.seen);
+    try std.testing.expectEqual(ServerEventKind.requestCompleted, Capture.lastKind);
+    try std.testing.expectEqualStrings("GET", Capture.lastMethod);
+    try std.testing.expectEqual(@as(u16, 200), Capture.lastStatus);
     try std.testing.expectEqualStrings("GET", ev.methodName());
     try std.testing.expectEqual(@as(u16, 200), ev.statusCode());
     try std.testing.expectEqual(@as(i64, 3), ev.durationMs);

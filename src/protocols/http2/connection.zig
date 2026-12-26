@@ -181,6 +181,11 @@ pub const Session = struct {
     goawayLastStream: ?u31 = null,
     /// Rapid Reset mitigation (CVE-2023-44487).
     rapidResetBudget: usize = DEFAULT_MAX_RAPID_RESETS,
+    continuationFrames: usize = 0,
+    emptyDataFrames: usize = 0,
+    maxContinuationFrames: usize = 32,
+    maxEmptyDataFrames: usize = 64,
+    maxOutboundBytes: usize = 4 * 1024 * 1024,
 
     /// Queued outbound bytes.
     outbound: std.ArrayList(u8) = .empty,
@@ -377,6 +382,9 @@ pub const Session = struct {
                     self.settingsAcked = true;
                     return;
                 }
+                if (self.outbound.items.len > self.maxOutboundBytes) {
+                    return self.connError(.enhanceYourCalm);
+                }
                 try self.applyPeerSettings(entries);
                 try frameMod.writeSettingsAck(&self.outbound, self.allocator);
             },
@@ -397,19 +405,27 @@ pub const Session = struct {
                         if (cs.id == hdr.streamId) {
                             self.continuationStream = null;
                             self.continuationSid = null;
+                            self.continuationFrames = 0;
                         }
                     }
                     try self.removeStream(hdr.streamId);
-                } else if (!self.isKnownStreamId(hdr.streamId)) {
+                } else if (self.isKnownStreamId(hdr.streamId)) {
+                    if (self.rapidResetBudget == 0) {
+                        return self.connError(.enhanceYourCalm);
+                    }
+                    self.rapidResetBudget -= 1;
+                } else {
                     // RST_STREAM cannot create a stream. On an idle stream
                     // it is a connection-level PROTOCOL_ERROR (RFC 9113 5.4.1).
                     return self.connError(.protocolError);
                 }
-                // RST_STREAM for a closed stream is ignored.
             },
             .windowUpdate => |w| try self.handleWindowUpdate(hdr.streamId, w.increment),
             .ping => |p| {
                 if (!hdr.hasAck()) {
+                    if (self.outbound.items.len > self.maxOutboundBytes) {
+                        return self.connError(.enhanceYourCalm);
+                    }
                     try frameMod.writePing(&self.outbound, self.allocator, true, p.opaqueData);
                 } else if (self.cbs.onPingAck) |cb| {
                     cb(self.cbs.ctx, p.opaqueData);
@@ -716,10 +732,13 @@ pub const Session = struct {
         const st = self.continuationStream orelse return self.connError(.protocolError);
         const expectedSid = self.continuationSid orelse return self.connError(.protocolError);
         if (expectedSid != sid) return self.connError(.protocolError);
+        self.continuationFrames += 1;
+        if (self.continuationFrames > self.maxContinuationFrames) return self.connError(.enhanceYourCalm);
         const accumulated = st.headerBlock.?.items.len;
         if (block.len > self.maxHeaderBlock -| accumulated) return self.connError(.enhanceYourCalm);
         st.headerBlock.?.appendSlice(self.allocator, block) catch return Error.OutOfMemory;
         if (!endHeaders) return;
+        self.continuationFrames = 0;
 
         const endStream = self.continuationEndStream;
         const refuse = self.continuationRefuse;
@@ -1150,6 +1169,14 @@ pub const Session = struct {
     }
 
     fn handleData(self: *Session, sid: u31, flowLen: usize, data: []const u8, endStream: bool) Error!void {
+        if (data.len == 0 and !endStream) {
+            self.emptyDataFrames += 1;
+            if (self.emptyDataFrames > self.maxEmptyDataFrames) {
+                return self.connError(.enhanceYourCalm);
+            }
+        } else {
+            self.emptyDataFrames = 0;
+        }
         // Connection-level flow control always applies and counts the whole
         // payload, including the Pad Length field and trailing padding
         // (RFC 9113 Sections 6.1 and 6.9.1).
@@ -1382,7 +1409,9 @@ pub const Session = struct {
 
         var listSize: usize = 0;
         for (normalized) |f| {
-            listSize += hpackMod.ENTRY_OVERHEAD + f.name.len + f.value.len;
+            const pair = std.math.add(usize, f.name.len, f.value.len) catch return Error.HeaderListTooLarge;
+            const entry = std.math.add(usize, hpackMod.ENTRY_OVERHEAD, pair) catch return Error.HeaderListTooLarge;
+            listSize = std.math.add(usize, listSize, entry) catch return Error.HeaderListTooLarge;
         }
         if (listSize > self.peerSettings.maxHeaderListSize) return Error.HeaderListTooLarge;
 
@@ -1470,7 +1499,9 @@ pub const Session = struct {
         // Header list size is bounded by the peer's SETTINGS_MAX_HEADER_LIST_SIZE.
         var list_size: usize = 0;
         for (normalized) |f| {
-            list_size += hpackMod.ENTRY_OVERHEAD + f.name.len + f.value.len;
+            const pair = std.math.add(usize, f.name.len, f.value.len) catch return Error.HeaderListTooLarge;
+            const entry = std.math.add(usize, hpackMod.ENTRY_OVERHEAD, pair) catch return Error.HeaderListTooLarge;
+            list_size = std.math.add(usize, list_size, entry) catch return Error.HeaderListTooLarge;
         }
         if (list_size > self.peerSettings.maxHeaderListSize) return Error.HeaderListTooLarge;
 

@@ -176,9 +176,41 @@ pub fn validateUpgradeResponse(responseHead: []const u8, expectedAccept: *const 
     if (!hasHeaderToken(responseHead, "Connection", "Upgrade")) return false;
 
     // Match the header field itself, not the first occurrence of the text:
-    // another field's value must not be able to impersonate the accept token.
-    const value = headerValue(responseHead, "Sec-WebSocket-Accept") orelse return false;
-    return std.mem.eql(u8, value, expectedAccept);
+    // another field's value must not be able to impersonate the accept token,
+    // and duplicate Sec-WebSocket-Accept fields are rejected as ambiguous.
+    var acceptCount: usize = 0;
+    var acceptMatch = false;
+    var pos: usize = 0;
+    while (pos < responseHead.len) {
+        const end = std.mem.indexOfPos(u8, responseHead, pos, "\r\n") orelse responseHead.len;
+        const line = responseHead[pos..end];
+        if (std.mem.indexOfScalar(u8, line, ':')) |colon| {
+            const fieldName = std.mem.trim(u8, line[0..colon], " \t");
+            if (std.ascii.eqlIgnoreCase(fieldName, "Sec-WebSocket-Accept")) {
+                acceptCount += 1;
+                const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                acceptMatch = std.mem.eql(u8, val, expectedAccept);
+            }
+        }
+        pos = if (end < responseHead.len) end + 2 else responseHead.len;
+    }
+    return acceptCount == 1 and acceptMatch;
+}
+
+/// Counts occurrences of header field `name` (case-insensitive) in a header block.
+pub fn headerCount(head: []const u8, name: []const u8) usize {
+    var count: usize = 0;
+    var pos: usize = 0;
+    while (pos < head.len) {
+        const end = std.mem.indexOfPos(u8, head, pos, "\r\n") orelse head.len;
+        const line = head[pos..end];
+        if (std.mem.indexOfScalar(u8, line, ':')) |colon| {
+            const fieldName = std.mem.trim(u8, line[0..colon], " \t");
+            if (std.ascii.eqlIgnoreCase(fieldName, name)) count += 1;
+        }
+        pos = if (end < head.len) end + 2 else head.len;
+    }
+    return count;
 }
 
 /// First value of the named field (case-insensitive), trimmed of OWS.
@@ -285,4 +317,20 @@ test "upgrade request accepts valid extra headers" {
     const req = try buildUpgradeRequest(a, "srv.example.com:8080", "/chat?x=1", "dGhlIHNhbXBsZSBub25jZQ==", &.{"X-Test: ok"});
     defer a.free(req);
     try std.testing.expect(std.mem.indexOf(u8, req, "X-Test: ok\r\n") != null);
+}
+
+test "upgrade response rejects duplicate Sec-WebSocket-Accept headers" {
+    const dupMixed = "HTTP/1.1 101 Switching Protocols\r\n" ++
+        "Upgrade: websocket\r\n" ++
+        "Connection: Upgrade\r\n" ++
+        "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n" ++
+        "Sec-WebSocket-Accept: wrong\r\n\r\n";
+    try std.testing.expect(!validateUpgradeResponse(dupMixed, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+
+    const dupSame = "HTTP/1.1 101 Switching Protocols\r\n" ++
+        "Upgrade: websocket\r\n" ++
+        "Connection: Upgrade\r\n" ++
+        "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n" ++
+        "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+    try std.testing.expect(!validateUpgradeResponse(dupSame, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
 }

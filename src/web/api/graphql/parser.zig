@@ -534,6 +534,9 @@ pub const Parser = struct {
                 }
             },
             .punctuatorBracketL => {
+                self.currentDepth += 1;
+                if (self.currentDepth > self.limits.maxDepth) return error.MaxQueryDepthExceeded;
+                defer self.currentDepth -= 1;
                 try self.advance();
                 var items = std.ArrayList(ast.Value).empty;
                 while (self.currentToken.kind != .punctuatorBracketR and self.currentToken.kind != .eof) {
@@ -545,6 +548,9 @@ pub const Parser = struct {
                 return ast.Value{ .list = try items.toOwnedSlice(self.allocator) };
             },
             .punctuatorBraceL => {
+                self.currentDepth += 1;
+                if (self.currentDepth > self.limits.maxDepth) return error.MaxQueryDepthExceeded;
+                defer self.currentDepth -= 1;
                 try self.advance();
                 var fields = std.ArrayList(ast.ObjectField).empty;
                 while (self.currentToken.kind != .punctuatorBraceR and self.currentToken.kind != .eof) {
@@ -599,4 +605,12 @@ test "parse basic query" {
     }
     try std.testing.expectEqual(@as(usize, 2), doc.definitions.len);
     try std.testing.expectEqualStrings("MyQuery", doc.definitions[0].operation.name.?);
+}
+
+test "parseValue enforces maxDepth on nested lists and objects" {
+    const a = std.testing.allocator;
+    var pList = try Parser.init(a, "[[[[[]]]]]", .{ .maxDepth = 3 });
+    try std.testing.expectError(error.MaxQueryDepthExceeded, pList.parseValue());
+    var pObj = try Parser.init(a, "{a:{b:{c:{d:1}}}}", .{ .maxDepth = 3 });
+    try std.testing.expectError(error.MaxQueryDepthExceeded, pObj.parseValue());
 }

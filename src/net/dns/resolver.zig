@@ -515,11 +515,8 @@ pub fn parseResponse(allocator: Allocator, msg: []const u8) !Response {
 pub fn buildQuery(allocator: Allocator, id: u16, name: []const u8, qtype: RecordType) ![]u8 {
     var q = Question{ .name = name, .qtype = qtype };
 
-    // Size estimate: header + max name encoding + fixed
-    const maxName = name.len + 2;
-    var buf = try allocator.alloc(u8, HEADER_SIZE + 4 + maxName);
-    errdefer allocator.free(buf);
-
+    var scratch: [HEADER_SIZE + 260]u8 = undefined;
+    if (name.len > 255) return error.NameTooLong;
     const flags: u16 = @as(u16, @bitCast(Flags{})); // rd=1, rest default
     const hdr = Header{
         .id = id,
@@ -529,10 +526,10 @@ pub fn buildQuery(allocator: Allocator, id: u16, name: []const u8, qtype: Record
         .nscount = 0,
         .arcount = 0,
     };
-    hdr.write(buf[0..HEADER_SIZE]);
+    hdr.write(scratch[0..HEADER_SIZE]);
 
-    const qlen = try q.encode(buf[HEADER_SIZE..]);
-    return allocator.realloc(buf, HEADER_SIZE + qlen) catch buf[0 .. HEADER_SIZE + qlen];
+    const qlen = try q.encode(scratch[HEADER_SIZE..]);
+    return allocator.dupe(u8, scratch[0 .. HEADER_SIZE + qlen]);
 }
 
 test "encode name simple" {
@@ -743,7 +740,9 @@ test "query build roundtrip structure" {
     try std.testing.expectEqual(@as(u16, 1), hdr.qdcount);
     // First question label
     try std.testing.expectEqual(@as(u8, 7), pkt[12]); // "example" is 7 bytes
-
+    // Force type-checking of queryDot against tls.Client.Config.
+    const dotFn = &queryDot;
+    try std.testing.expect(@intFromPtr(dotFn) != 0);
 }
 
 // Resolver: query a nameserver over UDP, TCP fallback on truncation
@@ -913,8 +912,8 @@ pub fn queryDot(allocator: Allocator, io: std.Io, name: []const u8, qtype: Recor
     socket.setWriteTimeoutMs(tMs);
 
     var tlsClient = try tlsClientMod.Client.init(allocator, io, .{
-        .verify = opts.verify,
-        .caBundlePem = opts.caBundlePem,
+        .verify = if (opts.verify) .caBundle else .none,
+        .caPem = opts.caBundlePem,
     });
     defer tlsClient.deinit();
     var tlsConn = try tlsClient.connect(&socket, opts.serverName, .{});
@@ -1046,7 +1045,8 @@ fn queryUdpWindows(allocator: Allocator, io: std.Io, nsAddr: net.IpAddress, pack
                 const n = ws.recvfrom(sock, &buf, @intCast(buf.len), 0, &src, &srcLen);
                 if (n == ws.SOCKET_ERROR) return error.ReadFailed;
                 if (n <= 0) return error.InvalidResponse;
-                if (src.family != @as(u16, @intCast(ws.AF_INET)) or
+                if (srcLen < @sizeOf(ws.sockaddrIn) or
+                    src.family != @as(u16, @intCast(ws.AF_INET)) or
                     std.mem.bigToNative(u16, src.port) != v4.port or
                     !std.mem.eql(u8, src.addr[0..], v4.bytes[0..])) continue;
                 return try allocator.dupe(u8, buf[0..@intCast(n)]);
@@ -1075,7 +1075,8 @@ fn queryUdpWindows(allocator: Allocator, io: std.Io, nsAddr: net.IpAddress, pack
                 const n = ws.recvfrom(sock, &buf, @intCast(buf.len), 0, &src, &srcLen);
                 if (n == ws.SOCKET_ERROR) return error.ReadFailed;
                 if (n <= 0) return error.InvalidResponse;
-                if (src.family != @as(u16, @intCast(ws.AF_INET6)) or
+                if (srcLen < @sizeOf(ws.sockaddrIn6) or
+                    src.family != @as(u16, @intCast(ws.AF_INET6)) or
                     std.mem.bigToNative(u16, src.port) != v6.port or
                     !std.mem.eql(u8, src.addr[0..], v6.bytes[0..])) continue;
                 return try allocator.dupe(u8, buf[0..@intCast(n)]);

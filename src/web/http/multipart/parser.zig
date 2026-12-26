@@ -1007,10 +1007,17 @@ fn parseExtendedValue(allocator: Allocator, raw: []const u8, limits: Limits) Par
     errdefer allocator.free(decoded);
     if (!common.isQuotedStringSafe(decoded)) return ParseError.InvalidParameter;
 
+    const ownedCharset = try dupeOrEmpty(allocator, charset);
+    errdefer freeOwned(allocator, ownedCharset);
+    const ownedLanguage = try dupeOrEmpty(allocator, language);
+    errdefer freeOwned(allocator, ownedLanguage);
+    const ownedValue = try dupeOrEmpty(allocator, encoded);
+    errdefer freeOwned(allocator, ownedValue);
+
     return .{
-        .charset = try dupeOrEmpty(allocator, charset),
-        .language = try dupeOrEmpty(allocator, language),
-        .value = try dupeOrEmpty(allocator, encoded),
+        .charset = ownedCharset,
+        .language = ownedLanguage,
+        .value = ownedValue,
         .decoded = if (decoded.len > 0) decoded else blk: {
             allocator.free(decoded);
             break :blk "";

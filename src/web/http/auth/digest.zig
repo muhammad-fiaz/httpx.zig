@@ -190,6 +190,7 @@ pub fn computeResponse(
 
     // HA1 = H(username:realm:password)
     var a1Buf: [1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &a1Buf);
     const a1 = try std.fmt.bufPrint(&a1Buf, "{s}:{s}:{s}", .{ creds.username, realm, creds.password });
 
     const hashLen: usize = if (algorithm == .sha256) 64 else 32;
@@ -234,6 +235,13 @@ pub fn computeResponse(
     return out[0..hashLen];
 }
 
+fn isSafeQuotedParam(s: []const u8) bool {
+    for (s) |c| {
+        if (c == '"' or c == '\\' or c == '\r' or c == '\n' or c == 0) return false;
+    }
+    return true;
+}
+
 /// Builds a client "Authorization: Digest ..." header value allocated with `a`.
 pub fn buildAuthorizationHeader(
     a: Allocator,
@@ -244,6 +252,15 @@ pub fn buildAuthorizationHeader(
     nc: u32,
     cnonce: []const u8,
 ) ![]u8 {
+    if (!isSafeQuotedParam(creds.username) or
+        !isSafeQuotedParam(ch.realm) or
+        !isSafeQuotedParam(ch.nonce) or
+        !isSafeQuotedParam(uri) or
+        !isSafeQuotedParam(cnonce) or
+        (ch.@"opaque" != null and !isSafeQuotedParam(ch.@"opaque".?)))
+    {
+        return error.InvalidParameter;
+    }
     var respBuf: [64]u8 = undefined;
     const response = try computeResponse(
         &respBuf,
@@ -571,4 +588,17 @@ test "rfc 2617 md5 test vector calculation" {
     // MD5 is opt-in for verification because it is cryptographically weak.
     try std.testing.expect(!verifyAuthorization(creds, ch.realm, ch.nonce, "GET", "/dir/index.html", authHdr));
     try std.testing.expect(verifyAuthorizationWithOptions(creds, ch.realm, ch.nonce, "GET", "/dir/index.html", authHdr, .{ .allowMd5 = true }));
+}
+
+test "buildAuthorizationHeader rejects quote and CRLF injection" {
+    const a = std.testing.allocator;
+    const ch = Challenge{ .realm = "r", .nonce = "n", .qop = "auth" };
+    try std.testing.expectError(
+        error.InvalidParameter,
+        buildAuthorizationHeader(a, .{ .username = "a\", evil=\"1", .password = "pw" }, ch, "GET", "/", 1, "c"),
+    );
+    try std.testing.expectError(
+        error.InvalidParameter,
+        buildAuthorizationHeader(a, .{ .username = "alice", .password = "pw" }, ch, "GET", "/\r\nX: y", 1, "c"),
+    );
 }

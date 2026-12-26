@@ -89,11 +89,11 @@ pub fn parseSct(bytes: []const u8) SctError!SignedCertificateTimestamp {
 
     const extLen = std.mem.readInt(u16, bytes[pos..][0..2], .big);
     pos += 2;
-    if (pos + extLen > bytes.len) return SctError.TruncatedData;
+    if (extLen > bytes.len - pos) return SctError.TruncatedData;
     const extensions = bytes[pos .. pos + extLen];
     pos += extLen;
 
-    if (pos + 4 > bytes.len) return SctError.TruncatedData;
+    if (bytes.len - pos < 4) return SctError.TruncatedData;
     const hashAlgo: HashAlgorithm = @fromBackingInt(@intCast(bytes[pos]));
     pos += 1;
     const sigAlgo: SignatureAlgorithm = @fromBackingInt(@intCast(bytes[pos]));
@@ -101,8 +101,11 @@ pub fn parseSct(bytes: []const u8) SctError!SignedCertificateTimestamp {
 
     const sigLen = std.mem.readInt(u16, bytes[pos..][0..2], .big);
     pos += 2;
-    if (pos + sigLen > bytes.len) return SctError.TruncatedData;
+    if (sigLen == 0) return SctError.InvalidSignature;
+    if (sigLen > bytes.len - pos) return SctError.TruncatedData;
     const signature = bytes[pos .. pos + sigLen];
+    pos += sigLen;
+    if (pos != bytes.len) return SctError.MalformedLength;
 
     return .{
         .version = .v1,
@@ -121,7 +124,7 @@ pub fn parseSctList(allocator: Allocator, bytes: []const u8) SctError![]SignedCe
     if (bytes.len < 2) return SctError.TruncatedData;
 
     const listLen = std.mem.readInt(u16, bytes[0..2], .big);
-    if (2 + listLen > bytes.len) return SctError.TruncatedData;
+    if (listLen != bytes.len - 2) return SctError.MalformedLength;
 
     var list = std.ArrayList(SignedCertificateTimestamp).empty;
     errdefer list.deinit(allocator);
@@ -130,10 +133,10 @@ pub fn parseSctList(allocator: Allocator, bytes: []const u8) SctError![]SignedCe
     const end = 2 + listLen;
 
     while (pos < end) {
-        if (pos + 2 > end) return SctError.TruncatedData;
+        if (end - pos < 2) return SctError.TruncatedData;
         const sctLen = std.mem.readInt(u16, bytes[pos..][0..2], .big);
         pos += 2;
-        if (pos + sctLen > end) return SctError.TruncatedData;
+        if (sctLen > end - pos) return SctError.TruncatedData;
 
         const sct = try parseSct(bytes[pos .. pos + sctLen]);
         try list.append(allocator, sct);
@@ -234,4 +237,13 @@ test "parse sct list" {
     try std.testing.expectEqual(@as(usize, 1), parsedList.len);
     try std.testing.expectEqual(@as(u64, 123456789), parsedList[0].timestampMs);
     try std.testing.expectEqual(SignatureAlgorithm.rsa, parsedList[0].sigAlgo);
+}
+
+test "parseSct rejects trailing bytes and zero-length signature" {
+    var raw: [49]u8 = @splat(0);
+    std.mem.writeInt(u16, raw[45..47], 1, .big); // sigLen = 1
+    _ = try parseSct(raw[0..48]);
+    try std.testing.expectError(SctError.MalformedLength, parseSct(&raw));
+    std.mem.writeInt(u16, raw[45..47], 0, .big); // sigLen = 0
+    try std.testing.expectError(SctError.InvalidSignature, parseSct(raw[0..47]));
 }
