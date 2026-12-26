@@ -803,7 +803,7 @@ pub const Parser = struct {
         }
         var cursor: usize = 0;
         var stripLeading = false;
-        try self.parseTokenNodes(a, scan.tokens, &cursor, &nodesList, &blocksList, &includesList, &macrosList, &extendsPath, null, false, &stripLeading);
+        try self.parseTokenNodes(a, scan.tokens, &cursor, &nodesList, &blocksList, &includesList, &macrosList, &extendsPath, null, false, &stripLeading, 0);
 
         return .{
             .nodes = try nodesList.toOwnedSlice(a),
@@ -861,6 +861,8 @@ pub const Parser = struct {
         if (stripped.right) stripLeading.* = true;
     }
 
+    const maxParseDepth: usize = 64;
+
     fn parseTokenNodes(
         self: *Parser,
         a: Allocator,
@@ -874,7 +876,12 @@ pub const Parser = struct {
         stopTag: ?[]const u8,
         inLoop: bool,
         stripLeading: *bool,
+        depth: usize,
     ) TemplateError!void {
+        if (depth > maxParseDepth) {
+            const off = if (cursor.* < tokens.len) tokens[cursor.*].start else 0;
+            return self.fail(.syntaxError, off, "template nesting depth exceeded");
+        }
         while (cursor.* < tokens.len) {
             const tok = tokens[cursor.*];
             switch (tok.kind) {
@@ -946,7 +953,7 @@ pub const Parser = struct {
                         var thenNodes = std.ArrayList(TemplateNode).empty;
                         var elifBranches = std.ArrayList(ElifBranch).empty;
                         var elseNodes = std.ArrayList(TemplateNode).empty;
-                        try self.parseTokenNodes(a, tokens, cursor, &thenNodes, blocksList, includesList, macrosList, extendsPath, "endif_elif_else", inLoop, stripLeading);
+                        try self.parseTokenNodes(a, tokens, cursor, &thenNodes, blocksList, includesList, macrosList, extendsPath, "endif_elif_else", inLoop, stripLeading, depth + 1);
                         var tailBody: []const TemplateNode = thenNodes.items;
                         while (true) {
                             const nxt = self.peekDirectiveCmd(tokens, cursor.*);
@@ -959,7 +966,7 @@ pub const Parser = struct {
                                 const elifLoc = lineColFromOffset(self.source, elifTok.start);
                                 cursor.* += 1;
                                 var branchBody = std.ArrayList(TemplateNode).empty;
-                                try self.parseTokenNodes(a, tokens, cursor, &branchBody, blocksList, includesList, macrosList, extendsPath, "endif_elif_else", inLoop, stripLeading);
+                                try self.parseTokenNodes(a, tokens, cursor, &branchBody, blocksList, includesList, macrosList, extendsPath, "endif_elif_else", inLoop, stripLeading, depth + 1);
                                 try elifBranches.append(a, .{
                                     .condition = elifCond,
                                     .bodyNodes = try branchBody.toOwnedSlice(a),
@@ -977,7 +984,7 @@ pub const Parser = struct {
                             trimSliceTail(tailBody);
                             if (stripDashControl(self.source[tokens[cursor.*].start + 2 .. tokens[cursor.*].end - 2]).right) stripLeading.* = true;
                             cursor.* += 1;
-                            try self.parseTokenNodes(a, tokens, cursor, &elseNodes, blocksList, includesList, macrosList, extendsPath, "endif", inLoop, stripLeading);
+                            try self.parseTokenNodes(a, tokens, cursor, &elseNodes, blocksList, includesList, macrosList, extendsPath, "endif", inLoop, stripLeading, depth + 1);
                             if (!std.mem.eql(u8, self.peekDirectiveCmd(tokens, cursor.*), "endif")) {
                                 return self.fail(.unclosedBlock, tagStart, "unclosed {% if %}, expected {% endif %}");
                             }
@@ -1025,13 +1032,13 @@ pub const Parser = struct {
                         }
                         var bodyNodes = std.ArrayList(TemplateNode).empty;
                         var elseNodes = std.ArrayList(TemplateNode).empty;
-                        try self.parseTokenNodes(a, tokens, cursor, &bodyNodes, blocksList, includesList, macrosList, extendsPath, "endfor_else", true, stripLeading);
+                        try self.parseTokenNodes(a, tokens, cursor, &bodyNodes, blocksList, includesList, macrosList, extendsPath, "endfor_else", true, stripLeading, depth + 1);
                         const forTail = self.peekDirectiveCmd(tokens, cursor.*);
                         if (std.mem.eql(u8, forTail, "else")) {
                             trimSliceTail(bodyNodes.items);
                             if (stripDashControl(self.source[tokens[cursor.*].start + 2 .. tokens[cursor.*].end - 2]).right) stripLeading.* = true;
                             cursor.* += 1;
-                            try self.parseTokenNodes(a, tokens, cursor, &elseNodes, blocksList, includesList, macrosList, extendsPath, "endfor", true, stripLeading);
+                            try self.parseTokenNodes(a, tokens, cursor, &elseNodes, blocksList, includesList, macrosList, extendsPath, "endfor", true, stripLeading, depth + 1);
                             if (!std.mem.eql(u8, self.peekDirectiveCmd(tokens, cursor.*), "endfor")) {
                                 return self.fail(.unclosedBlock, tagStart, "unclosed {% for %}, expected {% endfor %}");
                             }
@@ -1064,7 +1071,7 @@ pub const Parser = struct {
                             return self.fail(.syntaxError, tagStart, "expected block name in '{% block name %}'");
                         }
                         var bodyNodes = std.ArrayList(TemplateNode).empty;
-                        try self.parseTokenNodes(a, tokens, cursor, &bodyNodes, blocksList, includesList, macrosList, extendsPath, "endblock", inLoop, stripLeading);
+                        try self.parseTokenNodes(a, tokens, cursor, &bodyNodes, blocksList, includesList, macrosList, extendsPath, "endblock", inLoop, stripLeading, depth + 1);
                         if (std.mem.eql(u8, self.peekDirectiveCmd(tokens, cursor.*), "endblock")) {
                             trimSliceTail(bodyNodes.items);
                             if (stripDashControl(self.source[tokens[cursor.*].start + 2 .. tokens[cursor.*].end - 2]).right) stripLeading.* = true;
@@ -1138,7 +1145,7 @@ pub const Parser = struct {
                             return self.fail(.syntaxError, tagStart, "expected a filter after '{% filter %}'");
                         }
                         var filterBody = std.ArrayList(TemplateNode).empty;
-                        try self.parseTokenNodes(a, tokens, cursor, &filterBody, blocksList, includesList, macrosList, extendsPath, endName, inLoop, stripLeading);
+                        try self.parseTokenNodes(a, tokens, cursor, &filterBody, blocksList, includesList, macrosList, extendsPath, endName, inLoop, stripLeading, depth + 1);
                         if (!std.mem.eql(u8, self.peekDirectiveCmd(tokens, cursor.*), endName)) {
                             return self.fail(.unclosedBlock, tagStart, "unclosed {% filter %}, expected {% endfilter %}");
                         }
@@ -1154,7 +1161,7 @@ pub const Parser = struct {
                             return self.fail(.syntaxError, tagStart, "invalid with syntax, expected '{% with a=1, b=x %}'");
                         };
                         var withBody = std.ArrayList(TemplateNode).empty;
-                        try self.parseTokenNodes(a, tokens, cursor, &withBody, blocksList, includesList, macrosList, extendsPath, "endwith", inLoop, stripLeading);
+                        try self.parseTokenNodes(a, tokens, cursor, &withBody, blocksList, includesList, macrosList, extendsPath, "endwith", inLoop, stripLeading, depth + 1);
                         if (!std.mem.eql(u8, self.peekDirectiveCmd(tokens, cursor.*), "endwith")) {
                             return self.fail(.unclosedBlock, tagStart, "unclosed {% with %}, expected {% endwith %}");
                         }
@@ -1170,7 +1177,7 @@ pub const Parser = struct {
                             return self.fail(.syntaxError, tagStart, "invalid autoescape flag, expected true or false");
                         };
                         var aeBody = std.ArrayList(TemplateNode).empty;
-                        try self.parseTokenNodes(a, tokens, cursor, &aeBody, blocksList, includesList, macrosList, extendsPath, "endautoescape", inLoop, stripLeading);
+                        try self.parseTokenNodes(a, tokens, cursor, &aeBody, blocksList, includesList, macrosList, extendsPath, "endautoescape", inLoop, stripLeading, depth + 1);
                         if (!std.mem.eql(u8, self.peekDirectiveCmd(tokens, cursor.*), "endautoescape")) {
                             return self.fail(.unclosedBlock, tagStart, "unclosed {% autoescape %}, expected {% endautoescape %}");
                         }
@@ -1196,7 +1203,7 @@ pub const Parser = struct {
                                 return self.fail(.syntaxError, tagStart, "invalid set syntax, expected '{% set name = value %}' or '{% set name %}...{% endset %}'");
                             }
                             var setBody = std.ArrayList(TemplateNode).empty;
-                            try self.parseTokenNodes(a, tokens, cursor, &setBody, blocksList, includesList, macrosList, extendsPath, "endset", inLoop, stripLeading);
+                            try self.parseTokenNodes(a, tokens, cursor, &setBody, blocksList, includesList, macrosList, extendsPath, "endset", inLoop, stripLeading, depth + 1);
                             if (!std.mem.eql(u8, self.peekDirectiveCmd(tokens, cursor.*), "endset")) {
                                 return self.fail(.unclosedBlock, tagStart, "unclosed {% set %}, expected {% endset %}");
                             }
@@ -1212,7 +1219,7 @@ pub const Parser = struct {
                         // `{% call(item) macro() %}` declares caller parameters.
                         var callerParams: []const []const u8 = &.{};
                         if (sig.len > 0 and sig[0] == '(') {
-                            var depth: usize = 0;
+                            var parenDepth: usize = 0;
                             var qi: u8 = 0;
                             var ci: usize = 0;
                             var closeAt: ?usize = null;
@@ -1224,10 +1231,10 @@ pub const Parser = struct {
                                 }
                                 switch (c) {
                                     '"', '\'' => qi = c,
-                                    '(' => depth += 1,
+                                    '(' => parenDepth += 1,
                                     ')' => {
-                                        depth -= 1;
-                                        if (depth == 0) {
+                                        parenDepth -= 1;
+                                        if (parenDepth == 0) {
                                             closeAt = ci;
                                             break;
                                         }
@@ -1256,7 +1263,7 @@ pub const Parser = struct {
                             return self.fail(.syntaxError, tagStart, "invalid call syntax, expected '{% call [(args)] name(args) %}'");
                         };
                         var callBody = std.ArrayList(TemplateNode).empty;
-                        try self.parseTokenNodes(a, tokens, cursor, &callBody, blocksList, includesList, macrosList, extendsPath, "endcall", inLoop, stripLeading);
+                        try self.parseTokenNodes(a, tokens, cursor, &callBody, blocksList, includesList, macrosList, extendsPath, "endcall", inLoop, stripLeading, depth + 1);
                         if (!std.mem.eql(u8, self.peekDirectiveCmd(tokens, cursor.*), "endcall")) {
                             return self.fail(.unclosedBlock, tagStart, "unclosed {% call %}, expected {% endcall %}");
                         }
@@ -1272,7 +1279,7 @@ pub const Parser = struct {
                             return self.fail(.syntaxError, tagStart, "invalid macro signature, expected '{% macro name(args) %}'");
                         };
                         var bodyNodes = std.ArrayList(TemplateNode).empty;
-                        try self.parseTokenNodes(a, tokens, cursor, &bodyNodes, blocksList, includesList, macrosList, extendsPath, "endmacro", inLoop, stripLeading);
+                        try self.parseTokenNodes(a, tokens, cursor, &bodyNodes, blocksList, includesList, macrosList, extendsPath, "endmacro", inLoop, stripLeading, depth + 1);
                         if (!std.mem.eql(u8, self.peekDirectiveCmd(tokens, cursor.*), "endmacro")) {
                             return self.fail(.unclosedBlock, tagStart, "unclosed {% macro %}, expected {% endmacro %}");
                         }
@@ -1868,4 +1875,14 @@ test "Parser helpers split names values and for heads" {
     try testing.expect(parseAutoescapeFlag("FALSE") == false);
     try testing.expect(parseAutoescapeFlag("x") == null);
     _ = alloc;
+}
+
+test "Parser rejects excessively nested blocks" {
+    const a = std.testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(a);
+    for (0..80) |_| try src.appendSlice(a, "{% if x %}");
+    for (0..80) |_| try src.appendSlice(a, "{% endif %}");
+    var parser = Parser.init(a, "deep.html", src.items);
+    try std.testing.expectError(TemplateError.SyntaxError, parser.parse());
 }

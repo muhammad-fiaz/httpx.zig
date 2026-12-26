@@ -1522,15 +1522,41 @@ pub const Client = struct {
     }
 
     /// Opens a Server-Sent Events (SSE) stream using `Accept: text/event-stream`
-    /// and `Cache-Control: no-cache`. Release the returned stream with `deinit`.
-    pub fn sse(self: *Client, url: []const u8) Error!ResponseStream {
-        const sseHeaders = [_]req.Header{
+    /// and `Cache-Control: no-cache`, merging any caller-supplied request options
+    /// (timeouts, headers, TLS, auth, cancel, proxy, etc.).
+    /// Release the returned stream with `deinit`.
+    pub fn sse(self: *Client, url: []const u8, opts: anytype) Error!ResponseStream {
+        const defaultSseHeaders = [_]req.Header{
             .{ .name = "accept", .value = "text/event-stream" },
             .{ .name = "cache-control", .value = "no-cache" },
         };
+        const T = @TypeOf(opts);
+        if (@typeInfo(T) != .@"struct") @compileError("options must be a struct");
+        const hasHeaders = @hasField(T, "headers");
+        var mergedHeaders: std.ArrayList(req.Header) = .empty;
+        defer mergedHeaders.deinit(self.allocator);
+        try mergedHeaders.appendSlice(self.allocator, &defaultSseHeaders);
+        if (hasHeaders) {
+            const extra = @field(opts, "headers");
+            const ExtraT = @TypeOf(extra);
+            if (@typeInfo(ExtraT) == .optional) {
+                if (extra) |eh| try mergedHeaders.appendSlice(self.allocator, eh);
+            } else {
+                try mergedHeaders.appendSlice(self.allocator, extra);
+            }
+        }
         return self.requestStream(url, .{
             .method = .GET,
-            .headers = @as([]const req.Header, &sseHeaders),
+            .headers = mergedHeaders.items,
+            .timeoutMs = if (@hasField(T, "timeoutMs")) opts.timeoutMs else null,
+            .connectTimeoutMs = if (@hasField(T, "connectTimeoutMs")) opts.connectTimeoutMs else null,
+            .readTimeoutMs = if (@hasField(T, "readTimeoutMs")) opts.readTimeoutMs else null,
+            .tls = if (@hasField(T, "tls")) opts.tls else null,
+            .auth = if (@hasField(T, "auth")) opts.auth else null,
+            .proxy = if (@hasField(T, "proxy")) opts.proxy else null,
+            .cancel = if (@hasField(T, "cancel")) opts.cancel else null,
+            .http2 = if (@hasField(T, "http2")) opts.http2 else null,
+            .http3 = if (@hasField(T, "http3")) opts.http3 else null,
         });
     }
 

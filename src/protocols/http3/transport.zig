@@ -925,7 +925,7 @@ pub const PooledConn = struct {
         const conn = try quicConn.Connection.init(allocator, io, opts.quic);
         errdefer conn.deinit();
 
-        const ep = try quicEp.Endpoint.init(allocator, io, conn, .{});
+        const ep = try quicEp.Endpoint.init(allocator, io, conn, .{ .ipv6 = (dest == .ip6) });
 
         const driver = try allocator.create(quicHs.Handshake);
         errdefer allocator.destroy(driver);

@@ -899,11 +899,21 @@ fn h3DoRequest(
                     for (cachedStrs) |s| a.free(s);
                     a.free(cachedStrs);
                 }
+                var fallbackV6: ?addressMod.Address = null;
                 for (cachedStrs) |s| {
                     if (parseAddrString(s, port)) |parsed| {
-                        destAddr = parsed;
+                        if (parsed.family == .ip4) {
+                            destAddr = parsed;
+                            haveDest = true;
+                            break;
+                        }
+                        if (fallbackV6 == null) fallbackV6 = parsed;
+                    }
+                }
+                if (!haveDest) {
+                    if (fallbackV6) |v6| {
+                        destAddr = v6;
                         haveDest = true;
-                        break;
                     }
                 }
             } else |_| {}
@@ -3273,6 +3283,36 @@ fn readFullResponseWithOptions(
                 .body = decodedFast,
             }, .reusable = already.len == clen };
         }
+        if (clen <= 1024 * 1024) {
+            // Direct-read fast path: allocate once for bounded Content-Length
+            // and read straight into the final buffer (zero intermediate copy).
+            const ownedBody = try a.alloc(u8, clen);
+            errdefer a.free(ownedBody);
+            @memcpy(ownedBody[0..already.len], already);
+            var pos: usize = already.len;
+            while (pos < clen) {
+                if (cancel) |cf| {
+                    if (cf.load(.acquire)) return Error.Cancelled;
+                }
+                const n = conn.read(ownedBody[pos..clen]) catch return Error.ReadFailed;
+                if (n == 0) return Error.MalformedResponse;
+                pos += n;
+            }
+            const decodedBody = if (!hasContentEncoding)
+                ownedBody
+            else
+                decodeResponseBodyLimited(a, headers, ownedBody, maxSize) catch |err| {
+                    return err;
+                };
+            return .{ .resp = .{
+                .allocator = a,
+                .status = respHead.statusCode,
+                .version = if (respHead.minorVersion == 0) .http10 else .http11,
+                .headers = headers,
+                .headerStorage = ownedStorage,
+                .body = decodedBody,
+            }, .reusable = true };
+        }
     }
     if (headSlice.len - headEnd > maxSize) return Error.ResponseTooLarge;
 
@@ -3302,6 +3342,7 @@ fn readFullResponseWithOptions(
     if (framing.framing == .contentLength) {
         const clen = framing.length;
         if (clen > maxSize) return Error.ResponseTooLarge;
+        try body.ensureTotalCapacity(a, @min(clen, 256 * 1024));
         while (body.items.len < clen) {
             if (cancel) |cf| {
                 if (cf.load(.acquire)) return Error.Cancelled;

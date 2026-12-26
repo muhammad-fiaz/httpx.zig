@@ -861,6 +861,7 @@ test {
     _ = middleware.cors;
     _ = middleware.helmet;
     _ = middleware.recovery;
+    _ = signals;
     _ = static.files;
     _ = static.spa;
     _ = static.watcher;

@@ -42,6 +42,7 @@ pub fn enforceAuth(reqCtx: *Context, next: NextFn, provider: AuthProvider) anyer
             .headers = &.{.{ .name = "WWW-Authenticate", .value = provider.scheme }},
         };
     }
+    reqCtx.authenticatedSubject = id.?.subject;
     return next(reqCtx);
 }
 

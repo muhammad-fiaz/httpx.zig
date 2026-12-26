@@ -19,6 +19,8 @@ pub const Error = error{
 
 /// Default upper bound for decompressed payloads.
 pub const MAX_DECOMPRESSED_SIZE: usize = 64 * 1024 * 1024;
+/// Default maximum decompression expansion ratio checked for outputs > 64 KiB.
+pub const MAX_DECOMPRESSION_RATIO: usize = 1000;
 
 /// Compression algorithms exposed by this module.
 ///

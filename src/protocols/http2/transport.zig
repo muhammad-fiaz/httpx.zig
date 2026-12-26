@@ -1207,11 +1207,13 @@ fn dispatchReady(ctx: *ServerCtx) !void {
         var extra = std.ArrayList(Header).empty;
         defer extra.deinit(ctx.allocator);
 
+        var ownedBody: ?[]u8 = null;
+        defer if (ownedBody) |b| ctx.allocator.free(b);
         if (ctx.options.decorate) |hook| {
             const owned = hook(ctx.options.handlerCtx, ctx.allocator, &resp, st.method.items, st.hdrs.items, &extra) catch null;
             if (owned) |b| {
-                // The transport owns the replacement body.
-                defer ctx.allocator.free(b);
+                // The transport owns the replacement body until after it is sent.
+                ownedBody = b;
                 resp.body = b;
             }
         }
@@ -1910,4 +1912,54 @@ test "HTTP/2 server retains request trailers independently" {
     try std.testing.expectEqual(@as(usize, 1), stream.trailers.items.len);
     try std.testing.expectEqualStrings("content-type", stream.hdrs.items[0].name);
     try std.testing.expectEqualStrings("x-checksum", stream.trailers.items[0].name);
+}
+
+test "HTTP/2 decorate replacement body stays alive until DATA frames are emitted" {
+    const a = std.testing.allocator;
+    const expected = "decorated-body-must-survive-until-send";
+    const Mock = struct {
+        fn handle(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const Header, _: []const Header, _: []const u8) anyerror!HandlerResponse {
+            return .{ .status = 200, .body = "original" };
+        }
+        fn decorate(_: ?*anyopaque, alloc: Allocator, _: *HandlerResponse, _: []const u8, _: []const Header, _: *std.ArrayList(Header)) anyerror!?[]u8 {
+            return try alloc.dupe(u8, expected);
+        }
+    };
+
+    var session = try Session.init(a, .server, .{});
+    defer session.deinit();
+    try session.startHandshake();
+    session.outbound.clearRetainingCapacity();
+
+    var server = ServerCtx{
+        .allocator = a,
+        .session = &session,
+        .options = .{ .handler = Mock.handle, .decorate = Mock.decorate },
+        .streams = std.AutoHashMap(u31, *ServerStream).init(a),
+    };
+    defer server.deinit();
+
+    // Feed a minimal client connection preface + empty SETTINGS + GET /test HEADERS (END_STREAM|END_HEADERS).
+    var clientSess = try Session.init(a, .client, .{});
+    defer clientSess.deinit();
+    try clientSess.startHandshake();
+    var reqHdrs = [_]hpack.HeaderField{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = ":scheme", .value = "https" },
+        .{ .name = ":authority", .value = "localhost" },
+        .{ .name = ":path", .value = "/test" },
+    };
+    try clientSess.sendHeaders(1, &reqHdrs, true);
+
+    session.cbs = .{
+        .ctx = &server,
+        .onHeaders = svrOnHeaders,
+        .onData = svrOnData,
+        .onStreamEnd = svrOnStreamEnd,
+        .onReset = svrOnReset,
+    };
+    try session.feed(clientSess.outbound.items);
+    try dispatchReady(&server);
+    try drainResponses(&server);
+    try std.testing.expect(std.mem.indexOf(u8, session.outbound.items, expected) != null);
 }

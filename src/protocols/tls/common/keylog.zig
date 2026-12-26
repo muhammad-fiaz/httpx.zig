@@ -6,6 +6,9 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const sync = @import("../../../common/root.zig").sync;
+
+var fileMutex: sync.Spinlock = .{};
 
 /// Standard NSS SSLKEYLOGFILE labels for TLS 1.2 and TLS 1.3.
 pub const Label = enum {
@@ -89,14 +92,17 @@ pub fn emit(
             std.Io.File.Permissions.fromMode(0o600)
         else
             .default_file;
+        fileMutex.lock();
+        defer fileMutex.unlock();
         const file = std.Io.Dir.cwd().createFile(io, path, .{
+            .read = true,
             .truncate = false,
             .lock = .exclusive,
             .permissions = perms,
         }) catch return;
         defer file.close(io);
-        const st = file.stat(io) catch return;
-        file.writePositionalAll(io, line, st.size) catch {};
+        const end = file.length(io) catch return;
+        file.writePositionalAll(io, line, end) catch {};
     }
 }
 
@@ -128,4 +134,38 @@ test "KeyLogCallback receives formatted lines" {
     const got = cap.buf[0..cap.len];
     try std.testing.expect(std.mem.startsWith(u8, got, "CLIENT_RANDOM "));
     try std.testing.expectEqual(@as(usize, "CLIENT_RANDOM".len + 1 + 64 + 1 + 96 + 1), got.len);
+}
+
+test "keylog concurrent file writes produce intact lines" {
+    if (builtin.single_threaded or builtin.cpu.arch == .wasm32 or builtin.cpu.arch == .wasm64) return;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const path = ".zig-cache/tmp-keylog-concurrent.log";
+    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    const Worker = struct {
+        fn run(wio: std.Io, p: []const u8, id: u8) void {
+            const rand: [32]u8 = @splat(id);
+            const sec: [32]u8 = @splat(id ^ 0x5a);
+            for (0..15) |_| {
+                emit(wio, p, null, .CLIENT_TRAFFIC_SECRET_0, rand, &sec);
+            }
+        }
+    };
+    var threads: [6]std.Thread = undefined;
+    for (&threads, 0..) |*th, i| {
+        th.* = try std.Thread.spawn(.{}, Worker.run, .{ io, path, @as(u8, @intCast(i + 1)) });
+    }
+    for (&threads) |*th| th.join();
+
+    const data = try std.Io.Dir.cwd().readFileAlloc(io, path, std.testing.allocator, .limited(128 * 1024));
+    defer std.testing.allocator.free(data);
+    var lines: usize = 0;
+    var it = std.mem.splitScalar(u8, data, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        try std.testing.expect(std.mem.startsWith(u8, line, "CLIENT_TRAFFIC_SECRET_0 "));
+        lines += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 6 * 15), lines);
 }

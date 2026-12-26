@@ -44,6 +44,7 @@ pub const AlpnProtocol = common.alpn.Protocol;
 pub const alpn = common.alpn;
 pub const certCompress = common.certCompress;
 pub const certificate = common.certificate;
+pub const crl = common.crl;
 pub const key = common.key;
 pub const keylog = common.keylog;
 pub const KeyLogCallback = common.keylog.KeyLogCallback;

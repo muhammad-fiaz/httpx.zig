@@ -1802,6 +1802,11 @@ pub const Server = struct {
             .queueCapacity = @intCast(@min(self.cfg.limits.maxQueued, std.math.maxInt(u32))),
             .autoStart = false,
         }) catch return;
+        // When `workers == 0` (auto), allow the pool to grow on demand up to
+        // `maxActive` so idle keep-alive connections do not starve new ones.
+        if (self.cfg.limits.workers == 0) {
+            workers.maxWorkers = self.cfg.limits.maxActive;
+        }
         defer workers.deinit();
         workers.start() catch return;
         self.deadlineMonitorStop.store(false, .release);
@@ -1834,9 +1839,23 @@ pub const Server = struct {
             const sock = &task.socket;
             self.connsMu.lock();
             var admitted = false;
-            if (!self.stopFlag.load(.acquire) and self.activeConns.items.len < self.cfg.limits.maxActive) {
-                self.activeConns.append(self.allocator, sock) catch {};
-                admitted = self.activeConns.items.len > 0 and self.activeConns.items[self.activeConns.items.len - 1] == sock;
+            var admittedCount: usize = 0;
+            if (!self.stopFlag.load(.acquire)) {
+                if (self.activeConns.items.len >= self.cfg.limits.maxActive) {
+                    // Under pressure, interrupt one idle keep-alive connection so
+                    // idle peers cannot starve new incoming requests.
+                    for (self.activeConns.items) |active| {
+                        if (active.idleKeepAlive.load(.acquire)) {
+                            active.interruptIo();
+                            break;
+                        }
+                    }
+                }
+                if (self.activeConns.items.len < self.cfg.limits.maxActive) {
+                    self.activeConns.append(self.allocator, sock) catch {};
+                    admitted = self.activeConns.items.len > 0 and self.activeConns.items[self.activeConns.items.len - 1] == sock;
+                    if (admitted) admittedCount = self.activeConns.items.len;
+                }
             }
             self.connsMu.unlock();
             if (!admitted) {
@@ -1845,6 +1864,7 @@ pub const Server = struct {
                 continue;
             }
 
+            workers.tryGrowFor(admittedCount);
             workers.trySubmit(runConnectionTask, task, null) catch {
                 self.removeActiveConnection(sock);
                 sock.close();
@@ -2667,7 +2687,17 @@ pub const Server = struct {
             if (allowLf and filled >= 2 and std.mem.indexOf(u8, headBuf[scanFrom..filled], "\n\n") != null) {
                 break;
             }
-            const n = conn.read(headBuf[filled..]) catch return false;
+            const rawSock = switch (conn) {
+                .plain => |s| s,
+                .tls => |t| t.socket,
+            };
+            const waitingIdle = requestIndex > 0 and !headerDeadlineStarted;
+            if (waitingIdle) rawSock.idleKeepAlive.store(true, .release);
+            const n = conn.read(headBuf[filled..]) catch {
+                if (waitingIdle) rawSock.idleKeepAlive.store(false, .release);
+                return false;
+            };
+            if (waitingIdle) rawSock.idleKeepAlive.store(false, .release);
             if (n == 0) return false; // peer closed
             scanFrom = if (filled > 3) filled - 3 else 0;
             filled += n;
@@ -3025,146 +3055,169 @@ pub const Server = struct {
     }
 
     fn writeResponse(conn: StreamConn, arena: Allocator, minor: u8, res: Response, isHead: bool, connHdr: []const u8, acceptEncoding: ?[]const u8, compressionConfig: compression.Config, maxCompressionInput: usize) !usize {
-        // Zero-alloc stack fast path for small uncompressed HTTP/1.x responses
-        // without custom response headers or Accept-Encoding negotiation. Emits
-        // status, headers, and body in a single writeAll with zero allocations.
+        if (!writerMod.validStatus(res.status)) return error.InvalidStatus;
+        var encodedBody: ?[]u8 = null;
+        defer if (encodedBody) |b| arena.free(b);
+
+        var bodyOut: []const u8 = res.body;
+        var contentEncoding: ?[]const u8 = null;
+        var varyAcceptEncoding = false;
+
         const canSkipCompression = acceptEncoding == null or acceptEncoding.?.len == 0 or
             (compressionConfig.preferSmaller and res.body.len < encoding.minCompressSize and
                 std.ascii.findIgnoreCase(acceptEncoding.?, "q=0") == null and
                 std.ascii.findIgnoreCase(acceptEncoding.?, "identity") == null);
-        if (!isHead and res.headers.len == 0 and res.status >= 200 and
-            res.status != 204 and res.status != 205 and res.status != 304 and
-            res.body.len <= 768 and canSkipCompression)
+
+        if (res.status != 204 and res.status != 205 and res.status != 304 and
+            !hasHeader(res.headers, "content-encoding"))
         {
-            const rp0 = writerMod.reasonPhrase(res.status);
-            const reasonFast: []const u8 = if (rp0.len > 0) rp0 else statusMod.reasonPhrase(res.status);
-            const connVal = if (connHdr.len > 0) connHdr else "close";
-            const includeVary = res.body.len > 0 and res.body.len <= maxCompressionInput;
-            const ctOk = if (res.contentType) |ct| writerMod.validHeaderValue(ct) else true;
-            if (ctOk and writerMod.validStatus(res.status)) {
-                var fastBuf: [1024]u8 = undefined;
-                var pos: usize = 0;
-                const ok = appendBytes(&fastBuf, &pos, if (minor == 0) "HTTP/1.0 " else "HTTP/1.1 ") and
-                    appendDec(&fastBuf, &pos, res.status) and
-                    appendBytes(&fastBuf, &pos, " ") and
-                    appendBytes(&fastBuf, &pos, reasonFast) and
-                    appendBytes(&fastBuf, &pos, "\r\nConnection: ") and
-                    appendBytes(&fastBuf, &pos, connVal) and
-                    appendBytes(&fastBuf, &pos, "\r\n") and
-                    (if (res.contentType) |ct|
-                        appendBytes(&fastBuf, &pos, "Content-Type: ") and appendBytes(&fastBuf, &pos, ct) and appendBytes(&fastBuf, &pos, "\r\n")
-                    else
-                        true) and
-                    (if (includeVary) appendBytes(&fastBuf, &pos, "Vary: Accept-Encoding\r\n") else true) and
-                    appendBytes(&fastBuf, &pos, "Content-Length: ") and
-                    appendDec(&fastBuf, &pos, res.body.len) and
-                    appendBytes(&fastBuf, &pos, "\r\n\r\n") and
-                    appendBytes(&fastBuf, &pos, res.body);
-                if (ok) {
-                    try conn.writeAll(fastBuf[0..pos]);
-                    return pos;
-                }
+            if (canSkipCompression) {
+                varyAcceptEncoding = res.body.len > 0 and res.body.len <= maxCompressionInput;
+            } else {
+                const coding = encoding.encodeResponseBody(
+                    arena,
+                    res.body,
+                    acceptEncoding,
+                    compressionConfig,
+                    maxCompressionInput,
+                ) catch |err| switch (err) {
+                    error.NotAcceptable => return writeResponse(
+                        conn,
+                        arena,
+                        minor,
+                        .{ .status = 406, .body = "" },
+                        isHead,
+                        connHdr,
+                        null,
+                        compressionConfig,
+                        maxCompressionInput,
+                    ),
+                    else => return err,
+                };
+                bodyOut = coding.body;
+                encodedBody = if (coding.contentEncoding != null) @constCast(coding.body) else null;
+                contentEncoding = coding.contentEncoding;
+                varyAcceptEncoding = coding.varyAcceptEncoding;
             }
         }
 
-        // connHdr selects the Connection header emitted ("" -> legacy close).
-        var lines: std.ArrayList([]const u8) = .empty;
-        defer lines.deinit(arena);
+        // Write status line and validated headers directly into a stack buffer
+        // (spilling to `arena` only if headers exceed 4 KiB). Avoids `lines`,
+        // `allocPrint`, re-splitting on `:`, and copying large response bodies.
+        const HeadSink = struct {
+            stack: [4096]u8 = undefined,
+            len: usize = 0,
+            spill: std.ArrayList(u8) = .empty,
+            spilled: bool = false,
+            arena: Allocator,
 
-        lines.append(arena, if (connHdr.len > 0)
-            try std.fmt.allocPrint(arena, "Connection: {s}", .{connHdr})
-        else
-            "Connection: close") catch |e| return e;
+            fn deinit(self: *@This()) void {
+                if (self.spilled) self.spill.deinit(self.arena);
+            }
+            fn append(self: *@This(), bytes: []const u8) !void {
+                if (!self.spilled) {
+                    if (self.len + bytes.len <= self.stack.len) {
+                        @memcpy(self.stack[self.len..][0..bytes.len], bytes);
+                        self.len += bytes.len;
+                        return;
+                    }
+                    try self.spill.ensureTotalCapacity(self.arena, self.len + bytes.len + 256);
+                    self.spill.appendSliceAssumeCapacity(self.stack[0..self.len]);
+                    self.spilled = true;
+                }
+                try self.spill.appendSlice(self.arena, bytes);
+            }
+            fn appendDec(self: *@This(), value: usize) !void {
+                var numBuf: [24]u8 = undefined;
+                const s = std.fmt.bufPrint(&numBuf, "{d}", .{value}) catch return error.OutOfMemory;
+                try self.append(s);
+            }
+            fn appendHeader(self: *@This(), name: []const u8, value: []const u8) !void {
+                if (!writerMod.validToken(name)) return error.InvalidHeader;
+                const trimmed = std.mem.trim(u8, value, " \t");
+                if (!writerMod.validHeaderValue(trimmed)) return error.InvalidHeader;
+                try self.append(name);
+                try self.append(": ");
+                try self.append(trimmed);
+                try self.append("\r\n");
+            }
+            fn slice(self: *const @This()) []const u8 {
+                return if (self.spilled) self.spill.items else self.stack[0..self.len];
+            }
+            fn remainingStack(self: *const @This()) usize {
+                return if (self.spilled) 0 else self.stack.len - self.len;
+            }
+        };
 
+        var sink = HeadSink{ .arena = arena };
+        defer sink.deinit();
+
+        const rp0 = writerMod.reasonPhrase(res.status);
+        const reason: []const u8 = if (rp0.len > 0) rp0 else statusMod.reasonPhrase(res.status);
+        try sink.append(if (minor == 0) "HTTP/1.0 " else "HTTP/1.1 ");
+        try sink.appendDec(res.status);
+        if (reason.len > 0) {
+            try sink.append(" ");
+            try sink.append(reason);
+        }
+        try sink.append("\r\n");
+
+        const connVal = if (connHdr.len > 0) connHdr else "close";
+        try sink.appendHeader("Connection", connVal);
         if (res.contentType) |ct| {
-            const line = try std.fmt.allocPrint(arena, "Content-Type: {s}", .{ct});
-            try lines.append(arena, line);
+            try sink.appendHeader("Content-Type", ct);
         }
         for (res.headers) |h| {
-            // `connHdr` is the single source of truth for connection reuse.
-            // Skip any handler-supplied hop-by-hop connection headers so the
-            // response never carries two conflicting Connection lines.
             if (std.ascii.eqlIgnoreCase(h.name, "connection") or
                 std.ascii.eqlIgnoreCase(h.name, "keep-alive") or
                 std.ascii.eqlIgnoreCase(h.name, "content-length") or
                 std.ascii.eqlIgnoreCase(h.name, "transfer-encoding") or
                 std.ascii.eqlIgnoreCase(h.name, "te") or
                 isOverriddenContentType(res, h.name)) continue;
-            const line = try std.fmt.allocPrint(arena, "{s}: {s}", .{ h.name, h.value });
-            try lines.append(arena, line);
+            try sink.appendHeader(h.name, h.value);
+        }
+        if (varyAcceptEncoding) try sink.append("Vary: Accept-Encoding\r\n");
+        if (contentEncoding) |ce| try sink.appendHeader("Content-Encoding", ce);
+
+        const bodyless = res.status < 200 or res.status == 204 or res.status == 205 or res.status == 304;
+        if (bodyless) {
+            try sink.append("\r\n");
+            const hbytes = sink.slice();
+            try conn.writeAll(hbytes);
+            return hbytes.len;
+        }
+        if (isHead) {
+            const declaredLen: ?usize = if (res.body.len == 0) declaredHeadContentLength(res.headers) else null;
+            const declaredLength = declaredLen orelse bodyOut.len;
+            try sink.append("Content-Length: ");
+            try sink.appendDec(declaredLength);
+            try sink.append("\r\n\r\n");
+            const hbytes = sink.slice();
+            try conn.writeAll(hbytes);
+            return hbytes.len;
         }
 
-        var encodedBody: ?[]u8 = null;
-        defer if (encodedBody) |b| arena.free(b);
-        // HEAD carries the metadata for the corresponding GET representation,
-        // including negotiated coding and encoded Content-Length, but the
-        // serializer suppresses the representation bytes via `isHead`.
-        var bodyOut: []const u8 = res.body;
-        var contentEncoding: ?[]const u8 = null;
-        // 204 and 304 never carry a body, so there is nothing to code.
-        if (res.status != 204 and res.status != 205 and res.status != 304 and
-            !hasHeader(res.headers, "content-encoding"))
-        {
-            const coding = encoding.encodeResponseBody(
-                arena,
-                res.body,
-                acceptEncoding,
-                compressionConfig,
-                maxCompressionInput,
-            ) catch |err| switch (err) {
-                error.NotAcceptable => return writeResponse(
-                    conn,
-                    arena,
-                    minor,
-                    .{ .status = 406, .body = "" },
-                    isHead,
-                    connHdr,
-                    null,
-                    compressionConfig,
-                    maxCompressionInput,
-                ),
-                else => return err,
-            };
-            bodyOut = coding.body;
-            encodedBody = if (coding.contentEncoding != null) @constCast(coding.body) else null;
-            contentEncoding = coding.contentEncoding;
-            if (coding.varyAcceptEncoding) try lines.append(arena, "Vary: Accept-Encoding");
+        try sink.append("Content-Length: ");
+        try sink.appendDec(bodyOut.len);
+        try sink.append("\r\n\r\n");
+
+        // Coalesce headers + small bodies into the stack buffer for one syscall;
+        // stream larger bodies directly without allocating or copying them.
+        if (bodyOut.len == 0) {
+            const hbytes = sink.slice();
+            try conn.writeAll(hbytes);
+            return hbytes.len;
         }
-        if (contentEncoding) |ce| {
-            const line = try std.fmt.allocPrint(arena, "Content-Encoding: {s}", .{ce});
-            try lines.append(arena, line);
+        if (!sink.spilled and bodyOut.len <= sink.remainingStack()) {
+            try sink.append(bodyOut);
+            const combined = sink.slice();
+            try conn.writeAll(combined);
+            return combined.len;
         }
-        if (isHead and res.status >= 200 and res.status != 204 and res.status != 205 and res.status != 304) {
-            // HEAD reports the selected representation's length: preserve a
-            // valid handler declaration (e.g. static files, ranges) instead
-            // of deriving zero from the intentionally empty body.
-            const declaredLen: ?usize = if (isHead and res.body.len == 0) declaredHeadContentLength(res.headers) else null;
-            const declaredLength = declaredLen orelse bodyOut.len;
-            const line = try std.fmt.allocPrint(arena, "Content-Length: {d}", .{declaredLength});
-            try lines.append(arena, line);
-        }
-        const reason: []const u8 = if (writerMod.reasonPhrase(res.status).len > 0)
-            writerMod.reasonPhrase(res.status)
-        else
-            statusMod.reasonPhrase(res.status);
-        var respHeaders = try arena.alloc(writerMod.Header, lines.items.len);
-        for (lines.items, 0..) |line, i| {
-            const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidHeader;
-            respHeaders[i] = .{
-                .name = std.mem.trim(u8, line[0..colon], " "),
-                .value = std.mem.trim(u8, line[colon + 1 ..], " "),
-            };
-        }
-        const raw = try writerMod.buildResponse(
-            arena,
-            res.status,
-            reason,
-            bodyOut,
-            .{ .minorVersion = minor, .headers = respHeaders },
-            isHead,
-        );
-        try conn.writeAll(raw);
-        return raw.len;
+        const hbytes = sink.slice();
+        try conn.writeAll(hbytes);
+        try conn.writeAll(bodyOut);
+        return hbytes.len + bodyOut.len;
     }
 
     fn sendSimpleError(conn: StreamConn, status: u16, text: []const u8) !usize {
@@ -5345,4 +5398,73 @@ test "Expect: 100-continue with oversized Content-Length returns 413 without 100
     try std.testing.expect(std.mem.indexOf(u8, resp, "100 Continue") == null);
     try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 413"));
     srv.requestShutdown();
+}
+
+test "idle keep-alive connections beyond default workers do not starve new requests" {
+    if (builtin.single_threaded) return;
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    var srv = try Server.init(a, ctx.io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .keepAlive = true,
+        .limits = .{
+            .maxConnections = 0,
+            .maxActive = 32,
+            .maxQueued = 32,
+            .workers = 0,
+        },
+        .timeouts = .{
+            .initialRequest = 5_000,
+            .keepAliveIdle = 5_000,
+        },
+    });
+    defer srv.deinit();
+    try srv.router.get("/ping", struct {
+        fn handle(_: *routerMod.Context) anyerror!routerMod.Response {
+            return .{ .status = 200, .body = "pong", .contentType = "text/plain" };
+        }
+    }.handle, .{});
+
+    const Runner = struct {
+        fn run(s: *Server) void {
+            s.run();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Runner.run, .{&srv});
+    defer {
+        srv.requestShutdown();
+        t.join();
+    }
+
+    const port = srv.localPort();
+
+    // Open 20 keep-alive connections (more than the 16-worker cap) and send one
+    // request on each so every connection enters the idle keep-alive loop.
+    var idle: [20]tcp.Socket = undefined;
+    var opened: usize = 0;
+    defer for (idle[0..opened]) |*s| s.close();
+
+    var buf: [512]u8 = undefined;
+    for (&idle) |*s| {
+        s.* = try tcp.connect(ctx.io, "127.0.0.1", port);
+        opened += 1;
+        s.setReadTimeoutMs(500);
+        try s.writeAll("GET /ping HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n");
+        const n = s.read(&buf) catch 0;
+        try std.testing.expect(n > 0);
+        try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200"));
+    }
+
+    // With all 20 connections parked idle, a 21st connection must still be
+    // served promptly well before the 5 s keepAliveIdle timeout.
+    var fresh = try tcp.connect(ctx.io, "127.0.0.1", port);
+    defer fresh.close();
+    fresh.setReadTimeoutMs(500);
+    try fresh.writeAll("GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    const n = try fresh.read(&buf);
+    try std.testing.expect(n > 0);
+    try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200"));
 }

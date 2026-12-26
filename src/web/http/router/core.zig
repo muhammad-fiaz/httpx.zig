@@ -134,6 +134,8 @@ pub const Context = struct {
     routeMiddlewareIndex: usize = 0,
     /// Remote peer network address (e.g. "127.0.0.1" or "[::1]").
     peerAddress: []const u8 = "",
+    /// Authenticated principal subject set by auth middleware (never from client headers).
+    authenticatedSubject: ?[]const u8 = null,
     /// True if connection was established over direct TLS / HTTPS.
     isTls: bool = false,
     /// Whether reverse proxy forwarded headers (X-Forwarded-For, X-Forwarded-Proto, X-Forwarded-Host) are trusted.

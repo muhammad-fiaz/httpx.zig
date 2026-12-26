@@ -70,30 +70,61 @@ pub fn decompressBound(allocator: Allocator, data: []const u8) Error!usize {
     return dep.decompressBound(allocator, data) catch |err| return mapError(err);
 }
 
-/// Decompresses Zstandard frames while rejecting outputs beyond `maxSize`.
-///
-/// Uses the dependency's streaming decoder so a frame that omits its content
-/// size (for example a streamed frame) is still bounded by actual output
-/// rather than the conservative per-block worst-case bound.
+/// Decompresses all concatenated and skippable Zstandard frames while
+/// rejecting outputs beyond `maxSize` or `common.MAX_DECOMPRESSION_RATIO`.
 pub fn decompressLimited(allocator: Allocator, data: []const u8, maxSize: usize) Error![]u8 {
+    return decompressLimitedWithRatio(allocator, data, maxSize, common.MAX_DECOMPRESSION_RATIO);
+}
+
+/// Decompresses all concatenated and skippable Zstandard frames while
+/// enforcing both `maxSize` and `maxRatio` (applied once output exceeds 64 KiB).
+pub fn decompressLimitedWithRatio(allocator: Allocator, data: []const u8, maxSize: usize, maxRatio: usize) Error![]u8 {
     if (data.len == 0) return Error.CorruptData;
-    var decompressor = StreamingDecompressor.init(allocator);
-    defer decompressor.deinit();
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
     var input = data;
     var buf: [8192]u8 = undefined;
-    while (true) {
-        const r = decompressor.decompressStream(&buf, input) catch |err| return mapError(err);
-        input = input[r.inConsumed..];
-        if (r.outProduced > 0) {
-            const new_len = std.math.add(usize, out.items.len, r.outProduced) catch return Error.DecompressedTooLarge;
-            if (new_len > maxSize) return Error.DecompressedTooLarge;
-            out.appendSlice(allocator, buf[0..r.outProduced]) catch return Error.OutOfMemory;
+    var framesDecoded: usize = 0;
+
+    while (input.len > 0) {
+        if (input.len < 4) return Error.CorruptData;
+        const magic = std.mem.readInt(u32, input[0..4], .little);
+        // RFC 8878 §3.1.2: Skippable frame magic range 0x184D2A50..0x184D2A5F.
+        if (magic >= 0x184D2A50 and magic <= 0x184D2A5F) {
+            if (input.len < 8) return Error.CorruptData;
+            const frameSize: usize = std.mem.readInt(u32, input[4..8], .little);
+            if (frameSize > input.len - 8) return Error.CorruptData;
+            input = input[8 + frameSize ..];
+            framesDecoded += 1;
+            continue;
         }
-        if (!r.needsMore and r.outProduced == 0) return out.toOwnedSlice(allocator) catch Error.OutOfMemory;
-        if (r.inConsumed == 0 and r.outProduced == 0) return Error.CorruptData;
+        if (!dep.isZstdFrame(input)) return Error.CorruptData;
+
+        var decompressor = StreamingDecompressor.init(allocator);
+        defer decompressor.deinit();
+        var frameDone = false;
+        while (!frameDone) {
+            const r = decompressor.decompressStream(&buf, input) catch |err| return mapError(err);
+            input = input[r.inConsumed..];
+            if (r.outProduced > 0) {
+                const new_len = std.math.add(usize, out.items.len, r.outProduced) catch return Error.DecompressedTooLarge;
+                if (new_len > maxSize) return Error.DecompressedTooLarge;
+                if (maxRatio > 0 and new_len > 64 * 1024 and new_len / data.len > maxRatio) {
+                    return Error.DecompressedTooLarge;
+                }
+                out.appendSlice(allocator, buf[0..r.outProduced]) catch return Error.OutOfMemory;
+            }
+            if (!r.needsMore and r.outProduced == 0) {
+                frameDone = true;
+            } else if (r.inConsumed == 0 and r.outProduced == 0) {
+                return Error.CorruptData;
+            }
+        }
+        framesDecoded += 1;
     }
+
+    if (framesDecoded == 0) return Error.CorruptData;
+    return out.toOwnedSlice(allocator) catch Error.OutOfMemory;
 }
 
 /// Reports whether `data` starts with a regular Zstandard frame magic number.
@@ -177,4 +208,36 @@ test "zstd streaming decompressor handles chunked output" {
         if (r.inConsumed == 0 and r.outProduced == 0) break;
     }
     try std.testing.expectEqualStrings(original, out[0..produced]);
+}
+
+test "zstd decodes concatenated and skippable frames and enforces ratio limit" {
+    const a = std.testing.allocator;
+    const f1 = try compress(a, "first-frame-");
+    defer a.free(f1);
+    const f2 = try compress(a, "second-frame");
+    defer a.free(f2);
+
+    var combined: std.ArrayList(u8) = .empty;
+    defer combined.deinit(a);
+    // Skippable frame before f1
+    try combined.appendSlice(a, &[_]u8{ 0x50, 0x2A, 0x4D, 0x18, 0x03, 0x00, 0x00, 0x00, 'm', 'e', 't' });
+    try combined.appendSlice(a, f1);
+    // Skippable frame between f1 and f2
+    try combined.appendSlice(a, &[_]u8{ 0x5F, 0x2A, 0x4D, 0x18, 0x02, 0x00, 0x00, 0x00, 0x01, 0x02 });
+    try combined.appendSlice(a, f2);
+
+    const decoded = try decompressLimited(a, combined.items, 1024);
+    defer a.free(decoded);
+    try std.testing.expectEqualStrings("first-frame-second-frame", decoded);
+
+    // Truncated skippable frame must fail.
+    try std.testing.expectError(Error.CorruptData, decompressLimited(a, &[_]u8{ 0x50, 0x2A, 0x4D, 0x18, 0x10, 0x00, 0x00, 0x00, 'x' }, 1024));
+
+    // Ratio limit rejects highly compressible bomb (> 64 KiB output).
+    const zeros = try a.alloc(u8, 128 * 1024);
+    defer a.free(zeros);
+    @memset(zeros, 0);
+    const bomb = try compress(a, zeros);
+    defer a.free(bomb);
+    try std.testing.expectError(Error.DecompressedTooLarge, decompressLimitedWithRatio(a, bomb, 256 * 1024, 10));
 }

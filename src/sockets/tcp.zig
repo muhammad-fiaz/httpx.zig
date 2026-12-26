@@ -356,6 +356,9 @@ pub const Socket = struct {
     readInterrupted: std.atomic.Value(bool) = .init(false),
     /// Set when a blocking write was interrupted.
     writeInterrupted: std.atomic.Value(bool) = .init(false),
+    /// True while a server worker is blocked waiting for the next request on
+    /// an idle keep-alive connection.
+    idleKeepAlive: std.atomic.Value(bool) = .init(false),
     /// Peer IP text captured at accept time. Empty for client sockets.
     peerAddressBuf: [64]u8 = undefined,
     /// Peer address length. Defaults to `0`.

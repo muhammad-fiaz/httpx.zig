@@ -20,6 +20,15 @@ const gzip = @import("../compression/gzip.zig");
 const zlib = @import("../compression/zlib.zig");
 const brotli = @import("../compression/brotli.zig");
 const zstd = @import("../compression/zstd.zig");
+const h2Frame = @import("../protocols/http2/frame.zig");
+const quicPacket = @import("../protocols/quic/packet.zig");
+const wsFrame = @import("../protocols/websocket/frame.zig");
+const tlsCert = @import("../protocols/tls/common/certificate.zig");
+const tlsOcsp = @import("../protocols/tls/common/ocsp.zig");
+const tlsCrl = @import("../protocols/tls/common/crl.zig");
+const tplParser = @import("../web/site/templates/parser.zig");
+const tplRenderer = @import("../web/site/templates/renderer.zig");
+const tplContext = @import("../web/site/templates/context.zig");
 
 /// Produces either a mutated seed or arbitrary bytes with a bounded length.
 fn nextInput(rng: std.Random, buf: []u8, seeds: []const []const u8) []u8 {
@@ -252,4 +261,206 @@ test "adversarial: compression decoders reject malformed input within bounds" {
         if (brotli.decompressLimited(a, input, 4096)) |out| a.free(out) else |_| {}
         if (zstd.decompressLimited(a, input, 4096)) |out| a.free(out) else |_| {}
     }
+}
+
+fn fuzzHttp1(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buf: [512]u8 = undefined;
+    const len = smith.sliceWithHash(&buf, 0);
+    const input = buf[0..len];
+    var fields: [16]http1.Field = undefined;
+    _ = http1.parseRequestHead(input, .{}) catch {};
+    _ = http1.parseResponseHead(input, .{}) catch {};
+    _ = http1.parseHeaderBlock(input, 0, &fields, .{}) catch {};
+    var dec = http1.ChunkedDecoder.init(.{});
+    _ = dec.decode(buf[0..len]) catch {};
+}
+
+fn fuzzHttp2Frame(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buf: [512]u8 = undefined;
+    const len = smith.sliceWithHash(&buf, 0);
+    const input = buf[0..len];
+    if (input.len < h2Frame.FRAME_HEADER_SIZE) return;
+    const hdr = h2Frame.FrameHeader.parse(input[0..h2Frame.FRAME_HEADER_SIZE]);
+    if (h2Frame.Frame.parse(hdr, input[h2Frame.FRAME_HEADER_SIZE..], std.testing.allocator)) |frame| {
+        if (frame == .settings) std.testing.allocator.free(frame.settings);
+    } else |_| {}
+}
+
+fn fuzzHpackQpack(_: void, smith: *std.testing.Smith) anyerror!void {
+    const a = std.testing.allocator;
+    var buf: [256]u8 = undefined;
+    const len = smith.sliceWithHash(&buf, 0);
+    const input = buf[0..len];
+    var hp = hpack.Decoder.init(a);
+    defer hp.deinit();
+    if (hp.decode(input)) |res| freeHpackResult(a, res) else |_| {}
+    var qp = qpack.Decoder.init(a);
+    defer qp.deinit();
+    qp.setMaxTableCapacity(4096);
+    qp.readEncoderStream(input, true) catch {};
+    var ack = std.ArrayList(u8).empty;
+    defer ack.deinit(a);
+    if (qp.decodeSectionCounted(input, 1, &ack)) |fieldLines| {
+        qp.freeFields(fieldLines);
+    } else |_| {}
+}
+
+fn fuzzQuicPacket(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buf: [256]u8 = undefined;
+    const len = smith.sliceWithHash(&buf, 0);
+    const input = buf[0..len];
+    _ = quicPacket.parseVersionNegotiation(input) catch {};
+    _ = quicPacket.parseLongHeaderCids(input) catch {};
+    _ = quicPacket.parseLongHeader(input) catch {};
+    _ = quicPacket.parseShortHeader(input, 8) catch {};
+    _ = quicPacket.parseRetry(input) catch {};
+}
+
+fn fuzzWebsocket(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buf: [256]u8 = undefined;
+    const len = smith.sliceWithHash(&buf, 0);
+    const input = buf[0..len];
+    _ = wsFrame.parseFrameHeader(input) catch {};
+    _ = wsDeflate.acceptOffer(input);
+    _ = wsDeflate.parseNegotiatedExtension(input);
+}
+
+fn fuzzDns(_: void, smith: *std.testing.Smith) anyerror!void {
+    const a = std.testing.allocator;
+    var buf: [256]u8 = undefined;
+    const len = smith.sliceWithHash(&buf, 0);
+    const input = buf[0..len];
+    if (dns.parseResponse(a, input)) |resp| {
+        var owned = resp;
+        owned.deinit();
+    } else |_| {}
+}
+
+fn fuzzTlsPki(_: void, smith: *std.testing.Smith) anyerror!void {
+    const a = std.testing.allocator;
+    var buf: [1024]u8 = undefined;
+    const len = smith.sliceWithHash(&buf, 0);
+    const input = buf[0..len];
+    if (tlsCert.X509Certificate.parseDer(input)) |cert| {
+        cert.checkCriticalExtensions() catch {};
+    } else |_| {}
+    if (tlsCert.parseCertificateChainPem(a, input)) |chain| {
+        var owned = chain;
+        owned.deinit();
+    } else |_| {}
+    if (tlsOcsp.parseOcspResponse(a, input)) |ocsp| {
+        var owned = ocsp;
+        owned.deinit();
+    } else |_| {}
+    if (tlsCrl.parseCrl(a, input, 4096)) |crl| {
+        var owned = crl;
+        owned.deinit();
+    } else |_| {}
+}
+
+fn fuzzCompression(_: void, smith: *std.testing.Smith) anyerror!void {
+    const a = std.testing.allocator;
+    var buf: [256]u8 = undefined;
+    const len = smith.sliceWithHash(&buf, 0);
+    const input = buf[0..len];
+    if (gzip.decompressLimited(a, input, 4096)) |out| a.free(out) else |_| {}
+    if (zlib.decompressLimited(a, input, 4096)) |out| a.free(out) else |_| {}
+    if (brotli.decompressLimited(a, input, 4096)) |out| a.free(out) else |_| {}
+    if (zstd.decompressLimited(a, input, 4096)) |out| a.free(out) else |_| {}
+}
+
+fn fuzzTemplate(_: void, smith: *std.testing.Smith) anyerror!void {
+    const a = std.testing.allocator;
+    var buf: [256]u8 = undefined;
+    const len = smith.sliceWithHash(&buf, 0);
+    const input = buf[0..len];
+    var p = tplParser.Parser.init(a, "fuzz.html", input);
+    if (p.parse()) |ast| {
+        var owned = ast;
+        defer owned.deinit();
+        var ctx = tplContext.Context.init(a, .{}) catch return;
+        defer ctx.deinit();
+        const r = tplRenderer.Renderer{ .options = .{ .maxOutput = 4096, .maxMacroDepth = 8, .maxRangeItems = 32 } };
+        if (r.renderToString(a, &owned, &ctx, null)) |out| a.free(out) else |_| {}
+    } else |_| {}
+}
+
+test "fuzz: HTTP/1 parser" {
+    try std.testing.fuzz({}, fuzzHttp1, .{
+        .corpus = &.{
+            "GET / HTTP/1.1\r\nHost: x\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        },
+    });
+}
+
+test "fuzz: HTTP/2 frame decoder" {
+    try std.testing.fuzz({}, fuzzHttp2Frame, .{
+        .corpus = &.{
+            &.{ 0, 0, 6, 0x04, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 100 },
+        },
+    });
+}
+
+test "fuzz: HPACK and QPACK decoders" {
+    try std.testing.fuzz({}, fuzzHpackQpack, .{
+        .corpus = &.{
+            &.{ 0x82, 0x84, 0x86, 0x87 },
+            &.{ 0x00, 0x00, 0xd1 },
+        },
+    });
+}
+
+test "fuzz: QUIC packet header parser" {
+    try std.testing.fuzz({}, fuzzQuicPacket, .{
+        .corpus = &.{
+            &.{ 0xc0, 0, 0, 0, 1, 0, 0, 0, 0 },
+            &.{ 0x40, 1, 2, 3, 4, 5, 6, 7, 8, 0 },
+        },
+    });
+}
+
+test "fuzz: WebSocket frame and extension parser" {
+    try std.testing.fuzz({}, fuzzWebsocket, .{
+        .corpus = &.{
+            &.{ 0x81, 0x05, 'h', 'e', 'l', 'l', 'o' },
+            "permessage-deflate; client_no_context_takeover",
+        },
+    });
+}
+
+test "fuzz: DNS response parser" {
+    try std.testing.fuzz({}, fuzzDns, .{
+        .corpus = &.{
+            &.{ 0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0 },
+        },
+    });
+}
+
+test "fuzz: TLS certificate OCSP and CRL parsers" {
+    try std.testing.fuzz({}, fuzzTlsPki, .{
+        .corpus = &.{
+            &.{ 0x30, 0x03, 0x02, 0x01, 0x00 },
+            "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n",
+        },
+    });
+}
+
+test "fuzz: compression decoders" {
+    try std.testing.fuzz({}, fuzzCompression, .{
+        .corpus = &.{
+            &.{ 0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff },
+            &.{ 0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00 },
+            &.{ 0x50, 0x2a, 0x4d, 0x18, 0x00, 0x00, 0x00, 0x00 },
+        },
+    });
+}
+
+test "fuzz: template parser and renderer" {
+    try std.testing.fuzz({}, fuzzTemplate, .{
+        .corpus = &.{
+            "{{ 1 + 2 }}",
+            "{% for x in range(3) %}{{ x }}{% endfor %}",
+        },
+    });
 }

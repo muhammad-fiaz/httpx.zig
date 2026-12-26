@@ -91,8 +91,15 @@ pub const Pool = struct {
     /// Bounded task queue holding submitted jobs.
     queue: BoundedQueue(Job),
     /// Worker thread handles; the slice length is the configured
-    /// worker count.
+    /// base worker count.
     threads: []std.Thread,
+    /// On-demand worker threads spawned when `maxWorkers > threads.len` and
+    /// all current workers are busy (for example, keep-alive connections).
+    extraThreads: std.ArrayList(std.Thread) = .empty,
+    /// Maximum total workers (0 disables growth beyond `threads.len`).
+    maxWorkers: usize = 0,
+    /// Number of workers currently executing a job.
+    activeCount: std.atomic.Value(usize) = .init(0),
     /// Atomic counters for submitted, completed, failed, cancelled,
     /// and rejected tasks.
     stats: Stats = .{},
@@ -210,7 +217,28 @@ pub const Pool = struct {
         self.shutdownDrain();
         self.join();
         self.queue.deinit();
+        self.extraThreads.deinit(self.allocator);
         self.allocator.free(self.threads);
+    }
+
+    /// Ensures the pool has enough worker threads for `needed` concurrent
+    /// tasks, up to `maxWorkers`. Never exceeds `maxWorkers` or spawns after
+    /// shutdown. Reserves list capacity before spawning so OOM cannot leak
+    /// or panic.
+    pub fn tryGrowFor(self: *Pool, needed: usize) void {
+        if (comptime builtin.cpu.arch == .wasm32) return;
+        if (self.maxWorkers == 0 or self.shuttingDown.load(.acquire)) return;
+        self.lifecycleMutex.lockUncancelable(self.io);
+        defer self.lifecycleMutex.unlock(self.io);
+        if (!self.started or self.joining or self.shuttingDown.load(.acquire)) return;
+        const target = @min(needed, self.maxWorkers);
+        var current = self.threads.len + self.extraThreads.items.len;
+        while (current < target) {
+            self.extraThreads.ensureUnusedCapacity(self.allocator, 1) catch return;
+            const th = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerMain, .{ self, @as(u32, @intCast(current)) }) catch return;
+            self.extraThreads.appendAssumeCapacity(th);
+            current += 1;
+        }
     }
 
     /// Blocks until all running worker threads exit.
@@ -228,6 +256,7 @@ pub const Pool = struct {
         self.lifecycleMutex.unlock(self.io);
 
         for (self.threads) |*t| t.join();
+        for (self.extraThreads.items) |*t| t.join();
 
         self.lifecycleMutex.lockUncancelable(self.io);
         self.joining = false;
@@ -315,6 +344,8 @@ pub const Pool = struct {
                     continue;
                 }
             }
+            _ = self.activeCount.fetchAdd(1, .acq_rel);
+            defer _ = self.activeCount.fetchSub(1, .acq_rel);
             job.run(job.ctx, job.cancel orelse noopCancel()) catch {
                 _ = self.stats.failed.fetchAdd(1, .monotonic);
                 continue;

@@ -221,6 +221,168 @@ pub const X509Certificate = struct {
         return inner[bs.contentStart + 1];
     }
 
+    /// Rejects any X.509v3 extension marked `critical = TRUE` that is not
+    /// understood by this verifier (RFC 5280 Section 4.2).
+    pub fn checkCriticalExtensions(self: X509Certificate) TlsError!void {
+        const der = self.derBytes;
+        const cert = readDerTlv(der, 0, der.len) orelse return TlsError.InvalidCertificate;
+        if (cert.tag != 0x30 or cert.contentEnd != der.len) return TlsError.InvalidCertificate;
+        const tbs = readDerTlv(der, cert.contentStart, cert.contentEnd) orelse return TlsError.InvalidCertificate;
+        if (tbs.tag != 0x30) return TlsError.InvalidCertificate;
+        var pos = tbs.contentStart;
+        const tbsEnd = tbs.contentEnd;
+        if (pos < tbsEnd and der[pos] == 0xA0) {
+            const v = readDerTlv(der, pos, tbsEnd) orelse return TlsError.InvalidCertificate;
+            pos = v.contentEnd;
+        }
+        for (0..6) |_| {
+            const f = readDerTlv(der, pos, tbsEnd) orelse return TlsError.InvalidCertificate;
+            pos = f.contentEnd;
+        }
+        while (pos < tbsEnd and (der[pos] == 0x81 or der[pos] == 0x82)) {
+            const opt = readDerTlv(der, pos, tbsEnd) orelse return TlsError.InvalidCertificate;
+            pos = opt.contentEnd;
+        }
+        if (pos >= tbsEnd or der[pos] != 0xA3) return;
+        const extWrap = readDerTlv(der, pos, tbsEnd) orelse return TlsError.InvalidCertificate;
+        const extSeq = readDerTlv(der, extWrap.contentStart, extWrap.contentEnd) orelse return TlsError.InvalidCertificate;
+        if (extSeq.tag != 0x30) return TlsError.InvalidCertificate;
+        var ep = extSeq.contentStart;
+        while (ep < extSeq.contentEnd) {
+            const ext = readDerTlv(der, ep, extSeq.contentEnd) orelse return TlsError.InvalidCertificate;
+            if (ext.tag != 0x30) return TlsError.InvalidCertificate;
+            ep = ext.contentEnd;
+            const oid = readDerTlv(der, ext.contentStart, ext.contentEnd) orelse return TlsError.InvalidCertificate;
+            if (oid.tag != 0x06) return TlsError.InvalidCertificate;
+            if (oid.contentEnd < ext.contentEnd and der[oid.contentEnd] == 0x01) {
+                const crit = readDerTlv(der, oid.contentEnd, ext.contentEnd) orelse return TlsError.InvalidCertificate;
+                if (crit.contentEnd - crit.contentStart != 1) return TlsError.InvalidCertificate;
+                if (der[crit.contentStart] == 0xFF) {
+                    const oidBytes = der[oid.contentStart..oid.contentEnd];
+                    if (!isSupportedCriticalOid(oidBytes)) return TlsError.InvalidCertificate;
+                }
+            }
+        }
+    }
+
+    fn isSupportedCriticalOid(oid: []const u8) bool {
+        if (oid.len != 3 or oid[0] != 0x55 or oid[1] != 0x1D) return false;
+        return switch (oid[2]) {
+            0x0E, // subjectKeyIdentifier
+            0x0F, // keyUsage
+            0x11, // subjectAltName
+            0x13, // basicConstraints
+            0x1E, // nameConstraints
+            0x23, // authorityKeyIdentifier
+            0x25, // extKeyUsage
+            => true,
+            else => false,
+        };
+    }
+
+    fn matchDnsConstraint(constraint: []const u8, name: []const u8) bool {
+        if (constraint.len == 0) return true;
+        if (constraint[0] == '.') {
+            if (name.len <= constraint.len) return false;
+            return std.ascii.endsWithIgnoreCase(name, constraint);
+        }
+        if (std.ascii.eqlIgnoreCase(name, constraint)) return true;
+        if (name.len <= constraint.len + 1) return false;
+        const dotIdx = name.len - constraint.len - 1;
+        return name[dotIdx] == '.' and std.ascii.eqlIgnoreCase(name[dotIdx + 1 ..], constraint);
+    }
+
+    fn matchIpConstraint(constraint: []const u8, ip: []const u8) bool {
+        if (ip.len == 4 and constraint.len == 8) {
+            for (0..4) |i| {
+                if ((ip[i] & constraint[4 + i]) != (constraint[i] & constraint[4 + i])) return false;
+            }
+            return true;
+        }
+        if (ip.len == 16 and constraint.len == 32) {
+            for (0..16) |i| {
+                if ((ip[i] & constraint[16 + i]) != (constraint[i] & constraint[16 + i])) return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /// Validates RFC 5280 Section 4.2.1.10 NameConstraints on this CA
+    /// certificate against `leaf`'s Subject Alternative Names (`dNSName` and
+    /// `iPAddress`).
+    pub fn checkNameConstraints(self: X509Certificate, leaf: X509Certificate) TlsError!void {
+        const inner = self.findExtension(&[_]u8{ 0x55, 0x1D, 0x1E }) orelse return;
+        const seq = readDerTlv(inner, 0, inner.len) orelse return TlsError.InvalidCertificate;
+        if (seq.tag != 0x30 or seq.contentEnd != inner.len) return TlsError.InvalidCertificate;
+
+        const sanExt = leaf.findExtension(&[_]u8{ 0x55, 0x1D, 0x11 }) orelse return;
+        const sanSeq = readDerTlv(sanExt, 0, sanExt.len) orelse return TlsError.InvalidCertificate;
+        if (sanSeq.tag != 0x30 or sanSeq.contentEnd != sanExt.len) return TlsError.InvalidCertificate;
+
+        var permStart: ?usize = null;
+        var permEnd: usize = 0;
+        var exclStart: ?usize = null;
+        var exclEnd: usize = 0;
+        var p = seq.contentStart;
+        while (p < seq.contentEnd) {
+            const sub = readDerTlv(inner, p, seq.contentEnd) orelse return TlsError.InvalidCertificate;
+            if (sub.tag == 0xA0) {
+                permStart = sub.contentStart;
+                permEnd = sub.contentEnd;
+            } else if (sub.tag == 0xA1) {
+                exclStart = sub.contentStart;
+                exclEnd = sub.contentEnd;
+            } else {
+                return TlsError.InvalidCertificate;
+            }
+            p = sub.contentEnd;
+        }
+
+        // Check every DNS/IP SAN in leaf against excluded and permitted subtrees.
+        var sp = sanSeq.contentStart;
+        while (sp < sanSeq.contentEnd) {
+            const gn = readDerTlv(sanExt, sp, sanSeq.contentEnd) orelse return TlsError.InvalidCertificate;
+            sp = gn.contentEnd;
+            if (gn.tag != 0x82 and gn.tag != 0x87) continue;
+            const nameBytes = sanExt[gn.contentStart..gn.contentEnd];
+
+            if (exclStart) |es| {
+                var ep = es;
+                while (ep < exclEnd) {
+                    const st = readDerTlv(inner, ep, exclEnd) orelse return TlsError.InvalidCertificate;
+                    if (st.tag != 0x30) return TlsError.InvalidCertificate;
+                    ep = st.contentEnd;
+                    const base = readDerTlv(inner, st.contentStart, st.contentEnd) orelse return TlsError.InvalidCertificate;
+                    if (base.contentEnd < st.contentEnd) return TlsError.InvalidCertificate;
+                    if (base.tag != gn.tag) continue;
+                    const cBytes = inner[base.contentStart..base.contentEnd];
+                    const matched = if (gn.tag == 0x82) matchDnsConstraint(cBytes, nameBytes) else matchIpConstraint(cBytes, nameBytes);
+                    if (matched) return TlsError.CertificateHostMismatch;
+                }
+            }
+
+            if (permStart) |ps| {
+                var sawSameType = false;
+                var allowed = false;
+                var pp = ps;
+                while (pp < permEnd) {
+                    const st = readDerTlv(inner, pp, permEnd) orelse return TlsError.InvalidCertificate;
+                    if (st.tag != 0x30) return TlsError.InvalidCertificate;
+                    pp = st.contentEnd;
+                    const base = readDerTlv(inner, st.contentStart, st.contentEnd) orelse return TlsError.InvalidCertificate;
+                    if (base.contentEnd < st.contentEnd) return TlsError.InvalidCertificate;
+                    if (base.tag != gn.tag) continue;
+                    sawSameType = true;
+                    const cBytes = inner[base.contentStart..base.contentEnd];
+                    const matched = if (gn.tag == 0x82) matchDnsConstraint(cBytes, nameBytes) else matchIpConstraint(cBytes, nameBytes);
+                    if (matched) allowed = true;
+                }
+                if (sawSameType and !allowed) return TlsError.CertificateHostMismatch;
+            }
+        }
+    }
+
     /// Verifies that this certificate was signed by the given issuer certificate.
     pub fn verifySignature(self: X509Certificate, issuerCert: X509Certificate, nowSec: i64) TlsError!void {
         self.parsed.verify(issuerCert.parsed, nowSec) catch |err| switch (err) {
@@ -417,4 +579,25 @@ test "isCa ignores spoofed basicConstraints OID outside TBSCertificate extension
     const forgedView = X509Certificate{ .derBytes = forged, .parsed = cert.parsed };
     // findExtension parses TBSCertificate rooted at 0 and rejects trailing bytes -> false.
     try std.testing.expect(!forgedView.isCa());
+}
+
+test "NameConstraints matches DNS and IPv4/IPv6 CIDR constraints" {
+    try std.testing.expect(X509Certificate.matchDnsConstraint("example.com", "example.com"));
+    try std.testing.expect(X509Certificate.matchDnsConstraint("example.com", "sub.example.com"));
+    try std.testing.expect(!X509Certificate.matchDnsConstraint("example.com", "notexample.com"));
+    try std.testing.expect(X509Certificate.matchDnsConstraint(".example.com", "a.example.com"));
+    try std.testing.expect(!X509Certificate.matchDnsConstraint(".example.com", "example.com"));
+
+    // 10.0.0.0/8
+    try std.testing.expect(X509Certificate.matchIpConstraint(&.{ 10, 0, 0, 0, 255, 0, 0, 0 }, &.{ 10, 1, 2, 3 }));
+    try std.testing.expect(!X509Certificate.matchIpConstraint(&.{ 10, 0, 0, 0, 255, 0, 0, 0 }, &.{ 192, 168, 1, 1 }));
+}
+
+test "checkCriticalExtensions accepts supported critical extensions on test fixture" {
+    const a = std.testing.allocator;
+    const real = @embedFile("../testdata/localhostCert.pem");
+    const der = try decodePemBlock(a, real, "CERTIFICATE");
+    defer a.free(der);
+    const cert = try X509Certificate.parseDer(der);
+    try cert.checkCriticalExtensions();
 }
