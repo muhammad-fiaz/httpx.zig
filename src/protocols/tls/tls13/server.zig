@@ -118,7 +118,7 @@ fn validateIdentity(allocator: Allocator, certPemOrPath: []const u8, keyPemOrPat
 
 fn mapTls12Err(e: tls12Server.Error) Error {
     return switch (e) {
-        error.TlsHandshakeFailed, error.UnsupportedProtocol, error.UnsupportedCipher, error.PrivateKeyInvalid => error.TlsHandshakeFailed,
+        error.TlsHandshakeFailed, error.UnsupportedProtocol, error.UnsupportedCipher, error.PrivateKeyInvalid, error.RenegotiationRejected => error.TlsHandshakeFailed,
         error.TlsRecordError => error.TlsRecordError,
         error.MissingCertificate => error.MissingCertificate,
         error.ClientCertificateRequired => error.ClientCertificateRequired,

@@ -2789,6 +2789,10 @@ pub const Server = struct {
                     var raw: std.ArrayList(u8) = .empty;
                     raw.appendSlice(arena, headBuf[blk.end..filled]) catch return false;
                     conn.setReadTimeoutMs(self.cfg.timeouts.requestBody);
+                    // Read additional chunked bytes into a separate buffer so
+                    // zero-copy slices in reqHead and headers (backed by headBuf)
+                    // remain valid through routing, dispatch, and logging.
+                    var chunkReadBuf: [8192]u8 = undefined;
                     while (true) {
                         _ = dec.decode(raw.items) catch |e| switch (e) {
                             error.Incomplete => 0,
@@ -2820,9 +2824,9 @@ pub const Server = struct {
                             upgradeInitial = raw.items[0..pending];
                             break;
                         }
-                        const n = conn.read(headBuf[0..]) catch return false;
+                        const n = conn.read(chunkReadBuf[0..]) catch return false;
                         if (n == 0) return false;
-                        raw.appendSlice(arena, headBuf[0..n]) catch return false;
+                        raw.appendSlice(arena, chunkReadBuf[0..n]) catch return false;
                     }
                     body = acc.items;
                 },
@@ -3541,6 +3545,53 @@ test "server decodes chunked request body before dispatch" {
     var client = tcp.connect(ctx.io, "127.0.0.1", srv.localPort()) catch |err| return err;
     defer client.close();
     try client.writeAll("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\nX-Checksum: yes\r\n\r\n");
+
+    var buf: [512]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n = client.read(buf[total..]) catch break;
+        if (n == 0) break;
+        total += n;
+        if (std.mem.indexOf(u8, buf[0..total], "hello") != null) break;
+    }
+    try std.testing.expect(std.mem.startsWith(u8, buf[0..total], "HTTP/1.1 200 OK"));
+    try std.testing.expect(std.mem.endsWith(u8, buf[0..total], "hello"));
+    srv.requestShutdown();
+}
+
+test "server preserves request head during multi-read chunked body" {
+    if (builtin.single_threaded) return;
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    var srv = Server.init(a, ctx.io, .{ .port = 0, .limits = .{ .maxConnections = 1 } }) catch |err| return err;
+    defer srv.deinit();
+    try srv.router.post("/echo", echoRawHandler, .{});
+
+    const Runner = struct {
+        fn run(s: *Server) void {
+            s.run();
+        }
+    };
+    const thread = std.Thread.spawn(.{}, Runner.run, .{&srv}) catch |err| return err;
+    defer thread.join();
+
+    var client = tcp.connect(ctx.io, "127.0.0.1", srv.localPort()) catch |err| return err;
+    defer client.close();
+    try client.writeAll("POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n");
+
+    var contBuf: [128]u8 = undefined;
+    var contTotal: usize = 0;
+    while (contTotal < contBuf.len) {
+        const n = client.read(contBuf[contTotal..]) catch break;
+        if (n == 0) break;
+        contTotal += n;
+        if (std.mem.indexOf(u8, contBuf[0..contTotal], "\r\n\r\n") != null) break;
+    }
+    try std.testing.expect(std.mem.startsWith(u8, contBuf[0..contTotal], "HTTP/1.1 100 Continue\r\n\r\n"));
+
+    try client.writeAll("5\r\nhello\r\n0\r\n\r\n");
 
     var buf: [512]u8 = undefined;
     var total: usize = 0;
