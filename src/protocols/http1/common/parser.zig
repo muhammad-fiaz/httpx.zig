@@ -274,11 +274,11 @@ pub const Field = struct {
 pub fn trailerFieldAllowed(name: []const u8) bool {
     if (name.len == 0 or name[0] == ':') return false;
     const prohibited = [_][]const u8{
-        "transfer-encoding",   "content-length", "host",         "trailer",            "te",
-        "upgrade",             "connection",     "expect",       "authorization",      "proxy-authorization",
-        "cookie",              "set-cookie",     "content-type", "content-encoding",   "content-range",
-        "www-authenticate",    "cache-control",  "max-forwards", "proxy-authenticate", "age",
-        "expires",             "date",           "location",     "vary",
+        "transfer-encoding", "content-length", "host",         "trailer",            "te",
+        "upgrade",           "connection",     "expect",       "authorization",      "proxy-authorization",
+        "cookie",            "set-cookie",     "content-type", "content-encoding",   "content-range",
+        "www-authenticate",  "cache-control",  "max-forwards", "proxy-authenticate", "age",
+        "expires",           "date",           "location",     "vary",
     };
     for (prohibited) |field| {
         if (std.ascii.eqlIgnoreCase(field, name)) return false;
