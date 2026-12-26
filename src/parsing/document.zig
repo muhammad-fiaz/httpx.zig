@@ -372,11 +372,14 @@ pub const Document = struct {
         return null;
     }
 
-    /// Returns element By identifier.
+    /// Returns element By identifier without invoking CSS selector parsing.
     pub fn getElementById(self: *const Document, id: []const u8) !?NodeHandle {
-        var selBuf: [128]u8 = undefined;
-        const selStr = std.fmt.bufPrint(&selBuf, "#{s}", .{id}) catch return null;
-        return self.selectFirst(selStr);
+        const idx = (try self.tree.getElementById(self.arenaAllocator(), 0, id)) orelse return null;
+        return NodeHandle{
+            .tree = &self.tree,
+            .nodeIdx = idx,
+            .arena = @constCast(&self.arena),
+        };
     }
 
     /// Serializes the document (or document fragment) back to canonical HTML.
@@ -524,9 +527,9 @@ pub const Parser = struct {
         var chunkBuf: [4096]u8 = undefined;
         var totalRead: usize = 0;
         while (true) {
-            const n = reader.readSliceShort(&chunkBuf) catch break;
+            const n = reader.readSliceShort(&chunkBuf) catch |err| return err;
             if (n == 0) break;
-            totalRead += n;
+            totalRead = std.math.add(usize, totalRead, n) catch return error.InputTooLarge;
             if (totalRead > maxSize) return error.InputTooLarge;
             try buf.appendSlice(al, chunkBuf[0..n]);
         }
@@ -647,11 +650,11 @@ test "native incremental update reports changed ranges and updates DOM" {
 /// Classifies `source` and optional `contentType` as HTML, XML, or another document kind.
 pub fn detectKind(source: []const u8, contentType: ?[]const u8) ContentKind {
     if (contentType) |ct| {
-        if (std.mem.indexOf(u8, ct, "html") != null) return .html;
-        if (std.mem.indexOf(u8, ct, "rss") != null) return .rss;
-        if (std.mem.indexOf(u8, ct, "atom") != null) return .atom;
+        if (std.ascii.findIgnoreCase(ct, "html") != null) return .html;
+        if (std.ascii.findIgnoreCase(ct, "rss") != null) return .rss;
+        if (std.ascii.findIgnoreCase(ct, "atom") != null) return .atom;
         if (jsonMedia.isJsonMediaType(ct)) return .jsonFeed;
-        if (std.mem.indexOf(u8, ct, "xml") != null) return .xml;
+        if (std.ascii.findIgnoreCase(ct, "xml") != null) return .xml;
     }
     const trimmed = std.mem.trim(u8, source, " \t\r\n");
     if (std.mem.startsWith(u8, trimmed, "<!DOCTYPE html") or std.mem.startsWith(u8, trimmed, "<html") or std.mem.startsWith(u8, trimmed, "<!doctype html")) return .html;

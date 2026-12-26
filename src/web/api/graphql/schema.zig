@@ -647,11 +647,16 @@ pub const Schema = struct {
         };
 
         var rootData: std.json.ObjectMap = .{};
+        var budget: usize = if (self.config.maxComplexity > 0) self.config.maxComplexity else std.math.maxInt(usize);
 
         for (op.selectionSet) |sel| {
             switch (sel) {
                 .field => |f| {
-                    const fieldVal = try self.resolveField(arena, targetObj, f, null, parsedVars, &fragments, userContext);
+                    const fieldVal = self.resolveField(arena, targetObj, f, null, parsedVars, &fragments, userContext, 0, &budget) catch |err| switch (err) {
+                        error.MaxQueryDepthExceeded => return self.formatError(arena, "Query exceeds maximum depth limit"),
+                        error.MaxQueryComplexityExceeded => return self.formatError(arena, "Query exceeds maximum complexity limit"),
+                        else => return err,
+                    };
                     const outputName = f.alias orelse f.name;
                     try rootData.put(arena, outputName, fieldVal);
                 },
@@ -660,7 +665,11 @@ pub const Schema = struct {
                         for (fDef.selectionSet) |fSel| {
                             if (fSel == .field) {
                                 const f = fSel.field;
-                                const fieldVal = try self.resolveField(arena, targetObj, f, null, parsedVars, &fragments, userContext);
+                                const fieldVal = self.resolveField(arena, targetObj, f, null, parsedVars, &fragments, userContext, 1, &budget) catch |err| switch (err) {
+                                    error.MaxQueryDepthExceeded => return self.formatError(arena, "Query exceeds maximum depth limit"),
+                                    error.MaxQueryComplexityExceeded => return self.formatError(arena, "Query exceeds maximum complexity limit"),
+                                    else => return err,
+                                };
                                 const outputName = f.alias orelse f.name;
                                 try rootData.put(arena, outputName, fieldVal);
                             }
@@ -671,7 +680,11 @@ pub const Schema = struct {
                     for (inf.selectionSet) |infSel| {
                         if (infSel == .field) {
                             const f = infSel.field;
-                            const fieldVal = try self.resolveField(arena, targetObj, f, null, parsedVars, &fragments, userContext);
+                            const fieldVal = self.resolveField(arena, targetObj, f, null, parsedVars, &fragments, userContext, 1, &budget) catch |err| switch (err) {
+                                error.MaxQueryDepthExceeded => return self.formatError(arena, "Query exceeds maximum depth limit"),
+                                error.MaxQueryComplexityExceeded => return self.formatError(arena, "Query exceeds maximum complexity limit"),
+                                else => return err,
+                            };
                             const outputName = f.alias orelse f.name;
                             try rootData.put(arena, outputName, fieldVal);
                         }
@@ -697,7 +710,12 @@ pub const Schema = struct {
         variables: std.json.Value,
         fragments: *const std.StringHashMap(ast.FragmentDefinition),
         userCtx: ?*anyopaque,
+        depth: usize,
+        budget: *usize,
     ) !std.json.Value {
+        if (depth > self.config.maxDepth) return error.MaxQueryDepthExceeded;
+        if (budget.* == 0) return error.MaxQueryComplexityExceeded;
+        budget.* -= 1;
         // Introspection handling
         if (self.config.introspection) {
             if (std.mem.eql(u8, field.name, "__typename")) {
@@ -709,7 +727,7 @@ pub const Schema = struct {
             if (std.mem.eql(u8, field.name, "__type")) {
                 for (field.arguments) |arg| {
                     if (!std.mem.eql(u8, arg.name, "name")) continue;
-                    const wanted = self.evaluateValue(arena, arg.value, variables);
+                    const wanted = try self.evaluateValue(arena, arg.value, variables, 0);
                     if (wanted == .string) return self.formatIntrospectionType(arena, wanted.string);
                 }
                 return .null;
@@ -740,7 +758,7 @@ pub const Schema = struct {
         // Evaluate arguments
         var argsObj: std.json.ObjectMap = .{};
         for (field.arguments) |arg| {
-            const argVal = self.evaluateValue(arena, arg.value, variables);
+            const argVal = try self.evaluateValue(arena, arg.value, variables, 0);
             try argsObj.put(arena, arg.name, argVal);
         }
 
@@ -773,7 +791,7 @@ pub const Schema = struct {
                     for (field.selectionSet) |sel| {
                         switch (sel) {
                             .field => |sf| {
-                                const sv = try self.resolveField(arena, nestedType, sf, std.json.Value{ .object = subObj }, variables, fragments, userCtx);
+                                const sv = try self.resolveField(arena, nestedType, sf, std.json.Value{ .object = subObj }, variables, fragments, userCtx, depth + 1, budget);
                                 const outName = sf.alias orelse sf.name;
                                 try outObj.put(arena, outName, sv);
                             },
@@ -782,7 +800,7 @@ pub const Schema = struct {
                                     for (fDef.selectionSet) |fSel| {
                                         if (fSel == .field) {
                                             const sf = fSel.field;
-                                            const sv = try self.resolveField(arena, nestedType, sf, std.json.Value{ .object = subObj }, variables, fragments, userCtx);
+                                            const sv = try self.resolveField(arena, nestedType, sf, std.json.Value{ .object = subObj }, variables, fragments, userCtx, depth + 1, budget);
                                             const outName = sf.alias orelse sf.name;
                                             try outObj.put(arena, outName, sv);
                                         }
@@ -793,7 +811,7 @@ pub const Schema = struct {
                                 for (inf.selectionSet) |infSel| {
                                     if (infSel == .field) {
                                         const sf = infSel.field;
-                                        const sv = try self.resolveField(arena, nestedType, sf, std.json.Value{ .object = subObj }, variables, fragments, userCtx);
+                                        const sv = try self.resolveField(arena, nestedType, sf, std.json.Value{ .object = subObj }, variables, fragments, userCtx, depth + 1, budget);
                                         const outName = sf.alias orelse sf.name;
                                         try outObj.put(arena, outName, sv);
                                     }
@@ -811,7 +829,7 @@ pub const Schema = struct {
                             for (field.selectionSet) |sel| {
                                 if (sel == .field) {
                                     const sf = sel.field;
-                                    const sv = try self.resolveField(arena, nestedType, sf, elem, variables, fragments, userCtx);
+                                    const sv = try self.resolveField(arena, nestedType, sf, elem, variables, fragments, userCtx, depth + 1, budget);
                                     const outName = sf.alias orelse sf.name;
                                     try elemObj.put(arena, outName, sv);
                                 }
@@ -875,7 +893,8 @@ pub const Schema = struct {
         return null;
     }
 
-    fn evaluateValue(self: *const Schema, arena: Allocator, val: ast.Value, variables: std.json.Value) std.json.Value {
+    fn evaluateValue(self: *const Schema, arena: Allocator, val: ast.Value, variables: std.json.Value, depth: usize) anyerror!std.json.Value {
+        if (depth > self.config.maxDepth) return error.MaxQueryDepthExceeded;
         return switch (val) {
             .variable => |vName| {
                 if (variables == .object) {
@@ -892,14 +911,14 @@ pub const Schema = struct {
             .list => |l| {
                 var arr = std.json.Array.init(arena);
                 for (l) |item| {
-                    arr.append(self.evaluateValue(arena, item, variables)) catch {};
+                    try arr.append(try self.evaluateValue(arena, item, variables, depth + 1));
                 }
                 return .{ .array = arr };
             },
             .object => |o| {
                 var map: std.json.ObjectMap = .{};
                 for (o) |field| {
-                    map.put(arena, field.name, self.evaluateValue(arena, field.value, variables)) catch {};
+                    try map.put(arena, field.name, try self.evaluateValue(arena, field.value, variables, depth + 1));
                 }
                 return .{ .object = map };
             },
@@ -1343,4 +1362,19 @@ test "graphql enums, inputs, interfaces, unions, and typed introspection" {
     try std.testing.expect(std.mem.indexOf(u8, intro, "\"INPUT_OBJECT\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, intro, "\"INTERFACE\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, intro, "\"UNION\"") != null);
+}
+
+test "graphql enforces maxComplexity against aliased field bombs" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const schema = Schema.init(a, io, .{
+        .query = Fixtures.UserQuery,
+        .types = &.{Fixtures.UserType},
+        .maxComplexity = 2,
+    });
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+
+    const res = try schema.execute(arena.allocator(), "{ a: serverName b: serverName c: serverName }", null, null);
+    try std.testing.expect(std.mem.indexOf(u8, res, "complexity") != null);
 }

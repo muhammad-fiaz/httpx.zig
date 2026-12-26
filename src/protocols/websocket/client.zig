@@ -329,7 +329,10 @@ fn handshake(
     const buffer = allocator.alloc(u8, cap) catch return Error.OutOfMemory;
     defer allocator.free(buffer);
 
-    stream.setReadTimeoutMs(config.connectMs);
+    if (config.connectMs > 0) {
+        stream.setReadTimeoutMs(config.connectMs);
+        stream.setWriteTimeoutMs(config.connectMs);
+    }
     var filled: usize = 0;
     var headEnd: usize = 0;
     while (filled < buffer.len) {
@@ -348,6 +351,7 @@ fn handshake(
     const head = buffer[0..headEnd];
     if (!handshakeMod.validateUpgradeResponse(head, &expected)) return Error.HandshakeFailed;
 
+    if (handshakeMod.headerCount(head, "sec-websocket-protocol") > 1) return Error.HandshakeFailed;
     const selected = headerValue(head, "sec-websocket-protocol");
     if (selected) |protocolValue| {
         const protocol = std.mem.trim(u8, protocolValue, " \t");

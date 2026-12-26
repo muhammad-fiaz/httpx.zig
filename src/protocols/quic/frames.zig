@@ -215,8 +215,8 @@ pub fn decode(data: []const u8, pos: *usize) Error!Frame {
             // Validate: first range must not underflow below zero pn space.
             if (firstRange > largest) return Error.InvalidFrame;
 
+            if (rangeCountRaw > 64) return Error.InvalidFrame;
             const rangeCount: usize = @intCast(rangeCountRaw);
-            if (rangeCount > 64) return Error.InvalidFrame;
 
             var rangesBuf: [64]AckRange = undefined;
             var prevLow: u64 = largest - firstRange;
@@ -327,14 +327,11 @@ pub fn decode(data: []const u8, pos: *usize) Error!Frame {
             if (pos.* >= data.len) return Error.Truncated;
             const cidLen: usize = data[pos.*];
             pos.* += 1;
-            if (cidLen > 20) return Error.InvalidFrame;
-            if (pos.* + cidLen > data.len) return Error.Truncated;
-            const cid = data[pos.*..][0..cidLen];
-            pos.* += cidLen;
-            if (pos.* + 16 > data.len) return Error.Truncated;
+            if (cidLen == 0 or cidLen > 20) return Error.InvalidFrame;
+            const cid = try take(data, pos, cidLen);
+            const tokenSlice = try take(data, pos, 16);
             var token: [16]u8 = undefined;
-            @memcpy(&token, data[pos.*..][0..16]);
-            pos.* += 16;
+            @memcpy(&token, tokenSlice);
             return .{ .newConnectionId = .{
                 .sequence = seq,
                 .retirePriorTo = rpt,
@@ -348,10 +345,9 @@ pub fn decode(data: []const u8, pos: *usize) Error!Frame {
         },
         0x1A, 0x1B => {
             pos.* += 1;
-            if (pos.* + 8 > data.len) return Error.Truncated;
+            const slice = try take(data, pos, 8);
             var d: [8]u8 = undefined;
-            @memcpy(&d, data[pos.*..][0..8]);
-            pos.* += 8;
+            @memcpy(&d, slice);
             return if (raw == 0x1A)
                 Frame{ .pathChallenge = .{ .data = d } }
             else

@@ -152,21 +152,35 @@ pub fn buildRequest(
 
     const targetForm = @import("semantics.zig").classifyTarget(method, target) orelse
         return Error.InvalidTarget;
-    _ = targetForm;
 
     // HTTP/1.1 requires exactly one Host field. `opts.host` is a shorthand
     // that emits that field; accepting another Host in `headers` would
     // serialize an ambiguous authority. When callers provide headers
     // directly, permit that single Host as the required authority.
     var hostHeaders: usize = 0;
+    var hostValue: []const u8 = opts.host;
     for (opts.headers) |h| {
         if (!std.ascii.eqlIgnoreCase(h.name, "host")) continue;
         hostHeaders += 1;
+        hostValue = h.value;
         if (!semantics.validAuthority(h.value)) return Error.InvalidHeader;
     }
     if (hostHeaders > 1 or (opts.host.len > 0 and hostHeaders != 0)) return Error.InvalidHeader;
     if (opts.minorVersion == 1 and opts.host.len == 0 and hostHeaders != 1) return Error.InvalidHeader;
     if (opts.host.len > 0 and !semantics.validAuthority(opts.host)) return Error.InvalidHeader;
+    if (targetForm == .absolute) {
+        const uriMod = @import("../../../common/http/root.zig").uri;
+        const parseMod = @import("../../../common/root.zig").parse;
+        const uri = uriMod.parse(target) catch return Error.InvalidTarget;
+        if (uri.userinfo.len != 0) return Error.InvalidTarget;
+        if (hostValue.len > 0) {
+            const hostAuth = parseMod.parseAuthority(hostValue) orelse return Error.InvalidHeader;
+            if (!std.ascii.eqlIgnoreCase(hostAuth.host, uri.host)) return Error.InvalidHeader;
+            const uriPort = uriMod.effectivePort(&uri);
+            const hostPort = hostAuth.port orelse uriMod.defaultPort(uri.scheme);
+            if (uriPort != hostPort) return Error.InvalidHeader;
+        }
+    }
 
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
@@ -360,6 +374,9 @@ pub fn buildConnectTunnelHead(
     headers: []const Header,
 ) Error![]u8 {
     if (statusCode < 200 or statusCode >= 300) return Error.InvalidStatus;
+    if (containsHeader(headers, "content-length") or containsHeader(headers, "transfer-encoding")) {
+        return Error.InvalidHeader;
+    }
     var lineBuf: [64]u8 = undefined;
     const line = try fmtStatusLine(lineBuf[0..], minorVersion, statusCode, "");
     var out = std.ArrayList(u8).empty;

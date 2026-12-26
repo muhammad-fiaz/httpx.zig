@@ -78,13 +78,22 @@ pub fn emit(
 ) void {
     if (filePath == null and cb == null) return;
     var lineBuf: [256]u8 = undefined;
+    defer std.crypto.secureZero(u8, &lineBuf);
     const line = formatLine(&lineBuf, label, clientRandom, secret) catch return;
     if (cb) |callback| {
         callback.write(callback.ctx, line);
     }
     if (filePath) |path| {
         if (comptime builtin.cpu.arch == .wasm32 or builtin.cpu.arch == .wasm64) return;
-        const file = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false }) catch return;
+        const perms: std.Io.File.Permissions = if (comptime builtin.os.tag != .windows and std.posix.mode_t != u0)
+            std.Io.File.Permissions.fromMode(0o600)
+        else
+            .default_file;
+        const file = std.Io.Dir.cwd().createFile(io, path, .{
+            .truncate = false,
+            .lock = .exclusive,
+            .permissions = perms,
+        }) catch return;
         defer file.close(io);
         const st = file.stat(io) catch return;
         file.writePositionalAll(io, line, st.size) catch {};

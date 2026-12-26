@@ -89,10 +89,14 @@ pub const RateLimitResult = struct {
     /// Formats an HTTP 429 Too Many Requests response with standard rate-limit headers.
     pub fn toResponse(self: RateLimitResult, allocator: Allocator) !Response {
         const retryStr = try std.fmt.allocPrint(allocator, "{d}", .{self.retryAfterSeconds});
+        errdefer allocator.free(retryStr);
         const limitStr = try std.fmt.allocPrint(allocator, "{d}", .{self.limit});
+        errdefer allocator.free(limitStr);
         const resetStr = try std.fmt.allocPrint(allocator, "{d}", .{self.resetSeconds});
+        errdefer allocator.free(resetStr);
 
         const headers = try allocator.alloc(Header, 5);
+        errdefer allocator.free(headers);
         headers[0] = .{ .name = "Retry-After", .value = retryStr };
         headers[1] = .{ .name = "X-RateLimit-Limit", .value = limitStr };
         headers[2] = .{ .name = "X-RateLimit-Remaining", .value = "0" };
@@ -206,7 +210,7 @@ pub const RateLimiter = struct {
         defer self.mutex.unlock();
 
         // Opportunistic sweep every 30 seconds or when reaching 90% capacity
-        if (nowMs - self.lastSweepMs > 30_000 or self.buckets.count() >= (self.maxEntries * 9) / 10) {
+        if (nowMs -| self.lastSweepMs > 30_000 or self.buckets.count() >= (self.maxEntries * 9) / 10) {
             self.sweepExpiredLocked(nowMs, policy.ttlMs);
             self.lastSweepMs = nowMs;
         }
@@ -228,7 +232,7 @@ pub const RateLimiter = struct {
         bucket.lastAccessMs = nowMs;
 
         // Refill tokens according to elapsed time
-        const elapsedMs: f64 = @floatFromInt(@max(0, nowMs - bucket.lastUpdateMs));
+        const elapsedMs: f64 = @floatFromInt(@max(0, nowMs -| bucket.lastUpdateMs));
         bucket.tokens = @min(capacity, bucket.tokens + elapsedMs * fillRatePerMs);
         bucket.lastUpdateMs = nowMs;
 
@@ -291,7 +295,7 @@ pub const RateLimiter = struct {
 
         var it = self.buckets.iterator();
         while (it.next()) |entry| {
-            if (nowMs - entry.value_ptr.lastAccessMs > ttlMs) {
+            if (nowMs -| entry.value_ptr.lastAccessMs > ttlMs) {
                 toRemove.append(self.allocator, entry.key_ptr.*) catch break;
             }
         }

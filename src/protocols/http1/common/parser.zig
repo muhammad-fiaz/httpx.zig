@@ -135,8 +135,9 @@ pub fn parseRequestHead(buf: []const u8, opts: Options) ParseError!HeadResult {
     var r = HeadResult{};
     var pos: usize = 0;
 
-    // Skip leading empty line(s) (clients sometimes send CRLF after POST).
-    // Always tolerate both CRLF and LF here per RFC 9112 Section 2.2.
+    // Skip bounded leading empty line(s) (clients sometimes send CRLF after POST).
+    const maxLeadingEmptyLines: usize = 8;
+    var emptyLines: usize = 0;
     while (pos < buf.len) {
         if (buf[pos] == '\r') {
             if (pos + 1 >= buf.len) return ParseError.Incomplete;
@@ -145,6 +146,8 @@ pub fn parseRequestHead(buf: []const u8, opts: Options) ParseError!HeadResult {
         } else if (buf[pos] == '\n') {
             pos += 1;
         } else break;
+        emptyLines += 1;
+        if (emptyLines > maxLeadingEmptyLines) return ParseError.MalformedRequestLine;
     }
     if (pos >= buf.len) return ParseError.Incomplete;
 
@@ -271,8 +274,11 @@ pub const Field = struct {
 pub fn trailerFieldAllowed(name: []const u8) bool {
     if (name.len == 0 or name[0] == ':') return false;
     const prohibited = [_][]const u8{
-        "transfer-encoding", "content-length", "host",   "trailer", "te",
-        "upgrade",           "connection",     "expect",
+        "transfer-encoding",   "content-length", "host",         "trailer",            "te",
+        "upgrade",             "connection",     "expect",       "authorization",      "proxy-authorization",
+        "cookie",              "set-cookie",     "content-type", "content-encoding",   "content-range",
+        "www-authenticate",    "cache-control",  "max-forwards", "proxy-authenticate", "age",
+        "expires",             "date",           "location",     "vary",
     };
     for (prohibited) |field| {
         if (std.ascii.eqlIgnoreCase(field, name)) return false;

@@ -70,11 +70,15 @@ pub fn generate(router: *const Router, info: Info) GenerateError![]u8 {
             try g.entryIdx.append(allocator, ei);
         } else {
             var methods: std.ArrayList(Method) = .empty;
+            errdefer methods.deinit(allocator);
             try methods.append(allocator, entry.method);
             var idx: std.ArrayList(usize) = .empty;
+            errdefer idx.deinit(allocator);
             try idx.append(allocator, ei);
+            const pathCopy = try allocator.dupe(u8, pathStr);
+            errdefer allocator.free(pathCopy);
             try groups.append(allocator, .{
-                .openapiPath = try allocator.dupe(u8, pathStr),
+                .openapiPath = pathCopy,
                 .methods = methods,
                 .entryIdx = idx,
             });
@@ -462,10 +466,9 @@ fn uniqueOperationId(
 
     var candidate: []u8 = try allocator.dupe(u8, sanitized);
     errdefer allocator.free(candidate);
-    while (containsId(used.items, candidate)) {
-        const n = used.items.len + 1;
-        const grown = std.fmt.allocPrint(allocator, "{s}_{d}", .{ sanitized, n }) catch |e| {
-            allocator.free(candidate);
+    var suffix: usize = 2;
+    while (containsId(used.items, candidate)) : (suffix += 1) {
+        const grown = std.fmt.allocPrint(allocator, "{s}_{d}", .{ sanitized, suffix }) catch |e| {
             return e;
         };
         allocator.free(candidate);

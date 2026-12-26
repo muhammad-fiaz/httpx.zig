@@ -263,8 +263,8 @@ pub const Handshake = struct {
     /// Drains queued CRYPTO bytes into packet(s) on the given space.
     fn sendQueued(conn: *Connection, kind: SpaceKind, nowMs: u64) connMod.Error!void {
         const B = struct {
-            var target: ?*Connection = null;
-            var skind: SpaceKind = .initial;
+            threadlocal var target: ?*Connection = null;
+            threadlocal var skind: SpaceKind = .initial;
             pub fn build(gpa: Allocator, payload: *std.ArrayList(u8)) connMod.Error!void {
                 const c = target orelse return;
                 while (c.takeCrypto(skind, 1200)) |chunk| {
@@ -280,10 +280,14 @@ pub const Handshake = struct {
         try conn.sendFrames(kind, B.build, nowMs);
     }
 
+    const maxHandshakeMsgBytes: usize = 256 * 1024;
+    const maxHandshakeBufBytes: usize = 512 * 1024;
+
     /// Consumes one complete handshake record from the front of `buf`.
-    fn takeRecord(buf: *std.ArrayList(u8)) ?struct { kind: u8, msg: []const u8 } {
+    fn takeRecord(buf: *std.ArrayList(u8)) !?struct { kind: u8, msg: []const u8 } {
         if (buf.items.len < 4) return null;
         const bodyLen: usize = (@as(usize, buf.items[1]) << 16) | (@as(usize, buf.items[2]) << 8) | buf.items[3];
+        if (bodyLen > maxHandshakeMsgBytes) return connMod.Error.ProtocolViolation;
         if (buf.items.len < 4 + bodyLen) return null;
         return .{ .kind = buf.items[0], .msg = buf.items[0 .. 4 + bodyLen] };
     }
@@ -319,7 +323,7 @@ pub const Handshake = struct {
                     // keep PSK resumption but omit the early_data offer.
                     earlySession.maxEarlyData = 0;
                 }
-                break :blk d.engine.produceClientHelloResumption(&.{"h3"}, &.{}, sniFor(d.host), &earlySession, @intCast(clockMod.millisNow(d.engine.io)), tp) catch
+                break :blk d.engine.produceClientHelloResumption(&.{"h3"}, &.{}, sniFor(d.host), &earlySession, @intCast(@max(clockMod.millisNow(d.engine.io), 0)), tp) catch
                     return connMod.Error.TlsDriverFailed;
             } else {
                 break :blk d.engine.produceClientHello(&.{"h3"}, &.{}, sniFor(d.host), tp) catch
@@ -361,9 +365,9 @@ pub const Handshake = struct {
 
     fn clientOnData(d: *Handshake, conn: *Connection, data: []const u8, nowMs: u64) connMod.Error!void {
         const a = conn.allocator;
+        if (data.len > maxHandshakeBufBytes -| d.incoming.items.len) return connMod.Error.ProtocolViolation;
         d.incoming.appendSlice(a, data) catch return connMod.Error.OutOfMemory;
-        d.peerFlight.appendSlice(a, data) catch return connMod.Error.OutOfMemory;
-        while (takeRecord(&d.incoming)) |rec| {
+        while (try takeRecord(&d.incoming)) |rec| {
             switch (rec.kind) {
                 @backingInt(ths.HandshakeType.server_hello) => {
                     d.engine.processServerHello(rec.msg) catch return connMod.Error.TlsDriverFailed;
@@ -431,7 +435,7 @@ pub const Handshake = struct {
                     // Chain verification BEFORE installing application
                     // keys: never encrypt to an untrusted peer (omitted on PSK resumption).
                     if (d.engine.resumptionPsk == null) {
-                        verifyMod.verifyServerChain(a, connIo(conn), d.verify, d.caPem, d.host, d.certDers.items) catch {
+                        verifyMod.verifyServerChain(a, d.engine.io, d.verify, d.caPem, d.host, d.certDers.items) catch {
                             d.detail = .certFailed;
                             return connMod.Error.TlsDriverFailed;
                         };
@@ -453,7 +457,7 @@ pub const Handshake = struct {
                 },
                 @backingInt(ths.HandshakeType.new_session_ticket) => {
                     if (d.engine.deriveResumptionMaster()) |rm| {
-                        var session = d.engine.processNewSessionTicket(rec.msg, rm[0..], d.host, @intCast(clockMod.millisNow(d.engine.io))) catch null;
+                        var session = d.engine.processNewSessionTicket(rec.msg, rm[0..], d.host, @intCast(@max(clockMod.millisNow(d.engine.io), 0))) catch null;
                         if (session) |*sess| {
                             if (conn.peerParams) |p| {
                                 sess.quicTransportLimits = .{
@@ -483,8 +487,9 @@ pub const Handshake = struct {
         const a = conn.allocator;
         if (d.flightDone) {
             // Post-flight: only the client's Finished is expected.
+            if (data.len > maxHandshakeBufBytes -| d.incoming.items.len) return connMod.Error.ProtocolViolation;
             d.incoming.appendSlice(a, data) catch return connMod.Error.OutOfMemory;
-            while (takeRecord(&d.incoming)) |rec| {
+            while (try takeRecord(&d.incoming)) |rec| {
                 if (rec.kind != @backingInt(ths.HandshakeType.finished)) {
                     return connMod.Error.ProtocolViolation;
                 }
@@ -503,7 +508,7 @@ pub const Handshake = struct {
                 // If ticket keys configured, produce NewSessionTicket for client
                 if (d.engine.ticketKeys != null) {
                     if (d.engine.deriveResumptionMaster()) |rm| {
-                        if (d.engine.produceNewSessionTicket(rm[0..], d.engine.selectedSuite, 86400, @intCast(clockMod.millisNow(d.engine.io)))) |nstMsg| {
+                        if (d.engine.produceNewSessionTicket(rm[0..], d.engine.selectedSuite, 86400, @intCast(@max(clockMod.millisNow(d.engine.io), 0)))) |nstMsg| {
                             defer a.free(nstMsg);
                             _ = conn.queueCrypto(.application, nstMsg) catch {};
                         } else |_| {}
@@ -512,7 +517,7 @@ pub const Handshake = struct {
 
                 // Handshake confirmed: tell the client to open 1-RTT (and deliver any queued NewSessionTicket).
                 const DoneB = struct {
-                    var target: ?*Connection = null;
+                    threadlocal var target: ?*Connection = null;
                     pub fn build(gpa: Allocator, payload: *std.ArrayList(u8)) connMod.Error!void {
                         frames.encode(payload, gpa, .handshakeDone) catch
                             return connMod.Error.OutOfMemory;
@@ -530,8 +535,9 @@ pub const Handshake = struct {
             }
             return;
         }
+        if (data.len > maxHandshakeBufBytes -| d.incoming.items.len) return connMod.Error.ProtocolViolation;
         d.incoming.appendSlice(a, data) catch return connMod.Error.OutOfMemory;
-        const rec = takeRecord(&d.incoming) orelse return;
+        const rec = (try takeRecord(&d.incoming)) orelse return;
         if (rec.kind != @backingInt(ths.HandshakeType.client_hello)) return connMod.Error.ProtocolViolation;
         const chMsg = rec.msg;
         d.engine.processClientHello(chMsg) catch return connMod.Error.TlsDriverFailed;
@@ -578,7 +584,7 @@ pub const Handshake = struct {
         defer a.free(localTp);
 
         if (d.engine.ticketKeys != null) {
-            _ = d.engine.selectPsk(chMsg, @intCast(clockMod.millisNow(d.engine.io)));
+            _ = d.engine.selectPsk(chMsg, @intCast(@max(clockMod.millisNow(d.engine.io), 0)));
             if (d.engine.earlyDataAccepted) {
                 if (d.engine.clientEarlyTrafficSecret) |secret| {
                     conn.earlyDataAccepted = true;
@@ -655,13 +661,13 @@ fn parseOfferedAlpn(a: Allocator, body: []const u8) ![][]const u8 {
     pos += 1 + body[pos];
     if (pos + 2 > body.len) return out.toOwnedSlice(a);
     const csLen: usize = (@as(usize, body[pos]) << 8) | body[pos + 1];
-    pos += 2 + csLen;
+    pos = std.math.add(usize, pos + 2, csLen) catch return out.toOwnedSlice(a);
     if (pos + 1 > body.len) return out.toOwnedSlice(a);
-    pos += 1 + body[pos];
+    pos = std.math.add(usize, pos + 1, body[pos]) catch return out.toOwnedSlice(a);
     if (pos + 2 > body.len) return out.toOwnedSlice(a);
     const extLen: usize = (@as(usize, body[pos]) << 8) | body[pos + 1];
     pos += 2;
-    const extEnd = @min(body.len, pos + extLen);
+    const extEnd = @min(body.len, std.math.add(usize, pos, extLen) catch body.len);
     const alpnType: u16 = 16; // applicationLayerProtocolNegotiation
     while (pos + 4 <= extEnd) {
         const t = std.mem.readInt(u16, body[pos..][0..2], .big);

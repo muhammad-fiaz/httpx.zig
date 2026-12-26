@@ -749,7 +749,12 @@ pub const Watcher = struct {
         defer gone.deinit(self.allocator);
         var it = self.entries.iterator();
         while (it.next()) |entry| {
-            if (!std.mem.startsWith(u8, entry.key_ptr.*, dir)) continue;
+            const k = entry.key_ptr.*;
+            if (!std.mem.startsWith(u8, k, dir)) continue;
+            const atBoundary = k.len == dir.len or
+                (dir.len > 0 and (dir[dir.len - 1] == '/' or dir[dir.len - 1] == '\\')) or
+                k[dir.len] == '/' or k[dir.len] == '\\';
+            if (!atBoundary) continue;
             var found = false;
             for (seen.items) |*f| {
                 if (std.mem.eql(u8, f.path, entry.key_ptr.*)) {

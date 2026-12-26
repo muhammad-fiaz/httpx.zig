@@ -320,7 +320,14 @@ fn parseSequence(al: Allocator, src: []const u8) SelectorError!Sequence {
     };
 }
 
+const maxSelectorDepth: usize = 32;
+
 fn parseCompound(al: Allocator, src: []const u8, pos: *usize) SelectorError!Compound {
+    return parseCompoundDepth(al, src, pos, 0);
+}
+
+fn parseCompoundDepth(al: Allocator, src: []const u8, pos: *usize, depth: usize) SelectorError!Compound {
+    if (depth >= maxSelectorDepth) return SelectorError.InvalidSelector;
     var parts: std.ArrayList(Simple) = .empty;
     var simple = Simple{};
     var classes: std.ArrayList([]const u8) = .empty;
@@ -349,7 +356,7 @@ fn parseCompound(al: Allocator, src: []const u8, pos: *usize) SelectorError!Comp
         } else if (c == ':') {
             pos.* += 1;
             if (pos.* < src.len and src[pos.*] == ':') pos.* += 1;
-            const pseudo = try parsePseudo(al, src, pos, &simple);
+            const pseudo = try parsePseudo(al, src, pos, &simple, depth);
             simple.pseudo = pseudo;
         } else if (std.ascii.isAlphabetic(c) or c == '_' or c == '-') {
             const start = pos.*;
@@ -427,7 +434,7 @@ fn parseAttrSel(src: []const u8, pos: *usize) SelectorError!AttrSel {
     return .{ .name = name, .op = op, .value = value };
 }
 
-fn parsePseudo(al: Allocator, src: []const u8, pos: *usize, simple: *Simple) SelectorError!Pseudo {
+fn parsePseudo(al: Allocator, src: []const u8, pos: *usize, simple: *Simple, depth: usize) SelectorError!Pseudo {
     const start = pos.*;
     while (pos.* < src.len and src[pos.*] != '(' and !isSelectorStop(src[pos.*])) : (pos.* += 1) {}
     const name = src[start..pos.*];
@@ -448,20 +455,21 @@ fn parsePseudo(al: Allocator, src: []const u8, pos: *usize, simple: *Simple) Sel
         return .{ .kind = .nthChild, .nthN = 1, .nthOf = 0 };
     }
     if (std.ascii.eqlIgnoreCase(name, "not")) {
-        if (pos.* < src.len and src[pos.*] == '(') {
-            pos.* += 1;
-            const nstart = pos.*;
-            var depth: usize = 1;
-            while (pos.* < src.len and depth > 0) : (pos.* += 1) {
-                if (src[pos.*] == '(') depth += 1;
-                if (src[pos.*] == ')') depth -= 1;
-            }
-            const inner = src[nstart .. pos.* - 1];
-            const notCmp = try al.create(Compound);
-            var innerPos: usize = 0;
-            notCmp.* = try parseCompound(al, inner, &innerPos);
-            simple.notSel = notCmp;
+        if (pos.* >= src.len or src[pos.*] != '(') return SelectorError.InvalidSelector;
+        pos.* += 1;
+        const nstart = pos.*;
+        var parenDepth: usize = 1;
+        while (pos.* < src.len and parenDepth > 0) : (pos.* += 1) {
+            if (src[pos.*] == '(') parenDepth += 1;
+            if (src[pos.*] == ')') parenDepth -= 1;
         }
+        if (parenDepth != 0 or pos.* <= nstart) return SelectorError.InvalidSelector;
+        const inner = std.mem.trim(u8, src[nstart .. pos.* - 1], " \t\r\n");
+        if (inner.len == 0) return SelectorError.InvalidSelector;
+        const notCmp = try al.create(Compound);
+        var innerPos: usize = 0;
+        notCmp.* = try parseCompoundDepth(al, inner, &innerPos, depth + 1);
+        simple.notSel = notCmp;
         return .{ .kind = .not };
     }
     return .{ .kind = .none };
@@ -510,4 +518,17 @@ test "selectors query native parser dom" {
 
 fn isSelectorStop(c: u8) bool {
     return c == ' ' or c == '\t' or c == ',' or c == '>' or c == '+' or c == '~';
+}
+
+test "selector rejects unclosed and deeply nested :not()" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(SelectorError.InvalidSelector, parseSelector(a, ":not("));
+    try std.testing.expectError(SelectorError.InvalidSelector, parseSelector(a, ":not(div"));
+    try std.testing.expectError(SelectorError.InvalidSelector, parseSelector(a, ":not()"));
+    var deep = std.ArrayList(u8).empty;
+    defer deep.deinit(a);
+    for (0..40) |_| try deep.appendSlice(a, ":not(");
+    try deep.appendSlice(a, "div");
+    for (0..40) |_| try deep.append(a, ')');
+    try std.testing.expectError(SelectorError.InvalidSelector, parseSelector(a, deep.items));
 }

@@ -223,12 +223,11 @@ fn cloneContext(allocator: Allocator, ctx: *const common.Context, config: Captur
         headerList.deinit(allocator);
     }
     for (ctx.headers) |h| {
-        const cost = h.name.len + h.value.len;
-        if (cost > headerBudget) {
+        if (h.name.len > headerBudget or h.value.len > headerBudget - h.name.len) {
             headersTruncated = true;
             break;
         }
-        headerBudget -= cost;
+        headerBudget -= h.name.len + h.value.len;
         const name = try allocator.dupe(u8, h.name);
         errdefer allocator.free(name);
         const value = try allocator.dupe(u8, h.value);

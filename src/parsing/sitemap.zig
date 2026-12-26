@@ -71,6 +71,10 @@ pub fn parse(allocator: Allocator, src: []const u8) !Sitemap {
 
     if (sitemapIndexNodes.items.len > 0) {
         var smList: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (smList.items) |location| allocator.free(location);
+            smList.deinit(allocator);
+        }
         var sitemaps: std.ArrayList(u32) = .empty;
         try tree.getElementsByTag(al, 0, "sitemap", &sitemaps);
         for (sitemaps.items) |sIdx| {
@@ -78,12 +82,14 @@ pub fn parse(allocator: Allocator, src: []const u8) !Sitemap {
             try tree.getElementsByTag(al, sIdx, "loc", &locNodes);
             if (locNodes.items.len > 0) {
                 const locText = getText(&tree, locNodes.items[0]);
-                if (locText.len > 0) try smList.append(allocator, try allocator.dupe(u8, locText));
+                if (locText.len > 0) {
+                    const duped = try allocator.dupe(u8, locText);
+                    smList.append(allocator, duped) catch |err| {
+                        allocator.free(duped);
+                        return err;
+                    };
+                }
             }
-        }
-        errdefer {
-            for (smList.items) |location| allocator.free(location);
-            smList.deinit(allocator);
         }
         return Sitemap{
             .allocator = allocator,

@@ -483,7 +483,9 @@ pub const Connection = struct {
                 else => {},
             }
         }
-        self.qenc.setMaxTableCapacity(std.math.cast(usize, self.peerSettings.qpackMaxTableCapacity) orelse return Error.InvalidSettings);
+        const maxLocalEncoderTable: usize = 64 * 1024;
+        const peerCap = std.math.cast(usize, self.peerSettings.qpackMaxTableCapacity) orelse maxLocalEncoderTable;
+        self.qenc.setMaxTableCapacity(@min(peerCap, maxLocalEncoderTable));
         self.qenc.setMaxBlockedStreams(self.peerSettings.qpackBlockedStreams);
         self.settingsReceived = true;
     }
@@ -597,17 +599,15 @@ pub const Connection = struct {
                     self.controlError = .frameUnexpected;
                     return Error.ProtocolViolation;
                 }
-                if (frameType == 0xF0700) {
-                    var off: usize = 0;
-                    const priElemId = varint.decode(payload, &off) catch {
-                        self.controlError = .frameError;
-                        return Error.ProtocolViolation;
-                    };
-                    // RFC 9218 Section 7.1: Must identify a client-initiated bidirectional stream
-                    if ((priElemId & 0x03) != 0) {
-                        self.controlError = .frameUnexpected;
-                        return Error.ProtocolViolation;
-                    }
+                var off: usize = 0;
+                const priElemId = varint.decode(payload, &off) catch {
+                    self.controlError = .frameError;
+                    return Error.ProtocolViolation;
+                };
+                // RFC 9218 Section 7.1: 0xF0700 must identify a client-initiated bidirectional stream.
+                if (frameType == 0xF0700 and (priElemId & 0x03) != 0) {
+                    self.controlError = .frameUnexpected;
+                    return Error.ProtocolViolation;
                 }
             },
             else => {}, // Unknown control frames are ignored per RFC 9114.

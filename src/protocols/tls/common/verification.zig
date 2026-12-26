@@ -80,19 +80,20 @@ pub fn extractSpkiDer(certDer: []const u8) TlsError![]const u8 {
     if (pos >= certDer.len or certDer[pos] != 0x30) return TlsError.InvalidCertificate;
     pos += 1;
     const certLen = derLen(certDer, &pos) orelse return TlsError.InvalidCertificate;
-    if (pos + certLen > certDer.len) return TlsError.InvalidCertificate;
+    if (certLen > certDer.len - pos) return TlsError.InvalidCertificate;
 
     // TBSCertificate ::= SEQUENCE { [0] version OPTIONAL, serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo, ... }
     if (pos >= certDer.len or certDer[pos] != 0x30) return TlsError.InvalidCertificate;
     pos += 1;
     const tbsLen = derLen(certDer, &pos) orelse return TlsError.InvalidCertificate;
+    if (tbsLen > certDer.len - pos) return TlsError.InvalidCertificate;
     const tbsEnd = pos + tbsLen;
-    if (tbsEnd > certDer.len) return TlsError.InvalidCertificate;
 
     // Optional [0] EXPLICIT version (tag 0xA0)
     if (pos < tbsEnd and certDer[pos] == 0xA0) {
         pos += 1;
         const vLen = derLen(certDer, &pos) orelse return TlsError.InvalidCertificate;
+        if (vLen > tbsEnd - pos) return TlsError.InvalidCertificate;
         pos += vLen;
     }
 
@@ -101,7 +102,7 @@ pub fn extractSpkiDer(certDer: []const u8) TlsError![]const u8 {
         if (pos >= tbsEnd) return TlsError.InvalidCertificate;
         pos += 1; // tag
         const flen = derLen(certDer, &pos) orelse return TlsError.InvalidCertificate;
-        if (pos + flen > tbsEnd) return TlsError.InvalidCertificate;
+        if (flen > tbsEnd - pos) return TlsError.InvalidCertificate;
         pos += flen;
     }
 
@@ -110,8 +111,8 @@ pub fn extractSpkiDer(certDer: []const u8) TlsError![]const u8 {
     if (pos >= tbsEnd or certDer[pos] != 0x30) return TlsError.InvalidCertificate;
     pos += 1;
     const spkiLen = derLen(certDer, &pos) orelse return TlsError.InvalidCertificate;
+    if (spkiLen > tbsEnd - pos) return TlsError.InvalidCertificate;
     const spkiEnd = pos + spkiLen;
-    if (spkiEnd > tbsEnd) return TlsError.InvalidCertificate;
     return certDer[spkiStart..spkiEnd];
 }
 
@@ -242,7 +243,7 @@ fn sanHasIp(parsed: Certificate.Parsed, ip: ParsedIp) bool {
     if (san.len >= 2 and san[0] == 0x30) {
         pos += 1;
         const seqLen = derLen(san, &pos) orelse return false;
-        if (pos + seqLen > san.len) return false;
+        if (seqLen > san.len - pos) return false;
         end = pos + seqLen;
     }
     while (pos + 2 <= end) {
@@ -250,7 +251,7 @@ fn sanHasIp(parsed: Certificate.Parsed, ip: ParsedIp) bool {
         const isIp = (tag & 0x1F) == 7 and (tag & 0xC0) == 0x80;
         pos += 1;
         const fieldLen = derLen(san, &pos) orelse return false;
-        if (pos + fieldLen > end) return false;
+        if (fieldLen > end - pos) return false;
         if (isIp) {
             const val = san[pos..][0..fieldLen];
             switch (ip) {
@@ -265,16 +266,52 @@ fn sanHasIp(parsed: Certificate.Parsed, ip: ParsedIp) bool {
 
 /// Reads a DER length at `pos` (short or long form), advancing past it.
 fn derLen(data: []const u8, pos: *usize) ?usize {
-    if (pos.* + 1 > data.len) return null;
+    if (pos.* >= data.len) return null;
     const first = data[pos.*];
     pos.* += 1;
     if (first & 0x80 == 0) return first;
     const n: usize = first & 0x7F;
-    if (n == 0 or n > 2 or pos.* + n > data.len) return null;
+    if (n == 0 or n > 4 or data.len - pos.* < n) return null;
+    if (data[pos.*] == 0) return null;
     var len: usize = 0;
     for (data[pos.*..][0..n]) |b| len = (len << 8) | b;
+    if (len < 128) return null;
     pos.* += n;
     return len;
+}
+
+const maxChainDepth: usize = 16;
+
+/// Verifies a presented server chain against a caller-owned `Certificate.Bundle`.
+/// Acquires `bundleLock` in shared mode when provided.
+pub fn verifyServerChainWithBundle(
+    allocator: Allocator,
+    io: std.Io,
+    bundle: *std.crypto.Certificate.Bundle,
+    bundleLock: ?*std.Io.RwLock,
+    host: []const u8,
+    ders: []const []const u8,
+) !void {
+    if (ders.len == 0) return error.MissingCertificate;
+    const chain = certMod.CertificateChain{ .certs = ders, .allocator = allocator };
+    const nowSec: i64 = @divFloor(clockMod.millisNow(io), 1000);
+    if (bundleLock) |lock| {
+        lock.lockShared(io) catch return error.TlsHandshakeFailed;
+        defer lock.unlockShared(io);
+        verifyCertificateChainWithBundle(chain, bundle, host, nowSec) catch |e| switch (e) {
+            error.CertificateExpired => return error.CertificateExpired,
+            error.CertificateHostMismatch, error.HostnameMismatch => return error.CertificateHostMismatch,
+            error.CertificateUntrusted => return error.CertificateUntrusted,
+            else => return error.TlsHandshakeFailed,
+        };
+        return;
+    }
+    verifyCertificateChainWithBundle(chain, bundle, host, nowSec) catch |e| switch (e) {
+        error.CertificateExpired => return error.CertificateExpired,
+        error.CertificateHostMismatch, error.HostnameMismatch => return error.CertificateHostMismatch,
+        error.CertificateUntrusted => return error.CertificateUntrusted,
+        else => return error.TlsHandshakeFailed,
+    };
 }
 
 /// Verifies a complete certificate chain against a trust store and hostname.
@@ -284,7 +321,35 @@ pub fn verifyCertificateChain(
     targetHost: ?[]const u8,
     nowSec: i64,
 ) TlsError!void {
-    if (chain.count() == 0) return TlsError.InvalidCertificateChain;
+    const current = try verifyChainLinks(chain, targetHost, nowSec, trustStore.mode == .none, trustStore.mode == .selfSigned) orelse return;
+    try trustStore.verify(current.parsed, nowSec);
+}
+
+/// Verifies a complete certificate chain against a `std.crypto.Certificate.Bundle` and hostname.
+pub fn verifyCertificateChainWithBundle(
+    chain: certMod.CertificateChain,
+    bundle: *const crypto.Certificate.Bundle,
+    targetHost: ?[]const u8,
+    nowSec: i64,
+) TlsError!void {
+    const current = try verifyChainLinks(chain, targetHost, nowSec, false, false) orelse return;
+    bundle.verify(current.parsed, nowSec) catch |err| switch (err) {
+        error.CertificateExpired => return TlsError.CertificateExpired,
+        error.CertificateNotYetValid => return TlsError.CertificateNotYetValid,
+        error.CertificateIssuerNotFound => return TlsError.CertificateUntrusted,
+        error.CertificateSignatureInvalid => return TlsError.CertificateSignatureInvalid,
+        else => return TlsError.InvalidCertificateChain,
+    };
+}
+
+fn verifyChainLinks(
+    chain: certMod.CertificateChain,
+    targetHost: ?[]const u8,
+    nowSec: i64,
+    skipTrust: bool,
+    allowSelfSigned: bool,
+) TlsError!?certMod.X509Certificate {
+    if (chain.count() == 0 or chain.count() > maxChainDepth) return TlsError.InvalidCertificateChain;
 
     // 1. Verify leaf certificate
     const leaf = chain.leaf() orelse return TlsError.InvalidCertificate;
@@ -299,22 +364,30 @@ pub fn verifyCertificateChain(
     }
 
     // If trust store mode is none, skip root anchor verification
-    if (trustStore.mode == .none) return;
+    if (skipTrust) return null;
 
-    // If self-signed mode and single certificate
-    if (trustStore.mode == .selfSigned and chain.count() == 1 and leaf.isSelfSigned()) {
-        return;
+    // If self-signed mode and single certificate, verify its self-signature.
+    if (allowSelfSigned and chain.count() == 1 and leaf.isSelfSigned()) {
+        try leaf.verifySignature(leaf, nowSec);
+        return null;
     }
 
     // Verify chain signatures up to trust anchor
     var current = leaf;
+    var nonSelfIssuedIntermediates: usize = 0;
     var i: usize = 1;
     while (i < chain.count()) : (i += 1) {
         const issuerCert = chain.get(i) orelse return TlsError.InvalidCertificateChain;
 
-        // Intermediate certificate must be a CA
-        if (!issuerCert.isCa()) {
-            return TlsError.InvalidCertificateChain;
+        // Intermediate certificate must be a CA with pathLenConstraint respected.
+        const bc = issuerCert.basicConstraints() orelse return TlsError.InvalidCertificateChain;
+        if (!bc.isCa) return TlsError.InvalidCertificateChain;
+        if (bc.pathLen) |limit| {
+            if (nonSelfIssuedIntermediates > limit) return TlsError.InvalidCertificateChain;
+        }
+        // RFC 5280 §4.2.1.3: if KeyUsage is present on a CA cert, keyCertSign (bit 5, 0x04) must be set.
+        if (issuerCert.keyUsageBits()) |ku| {
+            if ((ku & 0x04) == 0) return TlsError.InvalidCertificateChain;
         }
 
         // Verify validity of intermediate
@@ -323,11 +396,11 @@ pub fn verifyCertificateChain(
 
         // Verify signature
         try current.verifySignature(issuerCert, nowSec);
+        if (!issuerCert.isSelfSigned()) nonSelfIssuedIntermediates += 1;
         current = issuerCert;
     }
 
-    // Verify top certificate against the trust store
-    try trustStore.verify(current.parsed, nowSec);
+    return current;
 }
 
 test "matchDnsPattern exact and wildcard" {
@@ -453,4 +526,25 @@ test "SPKI SHA-256 pinning matches valid pin and rejects mismatch" {
     var wrongPin = pin;
     wrongPin[0] ^= 0xff;
     try std.testing.expectError(TlsError.CertificateUntrusted, verifySpkiPin(chain.certs, &.{wrongPin}));
+}
+
+test "selfSigned mode rejects forged signature and extractSpkiDer rejects truncated version" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const baseDer = try certMod.decodePemBlock(a, localhostCertPem, "CERTIFICATE");
+    defer a.free(baseDer);
+
+    var tampered = try a.dupe(u8, baseDer);
+    defer a.free(tampered);
+    // Flip last byte of signature.
+    tampered[tampered.len - 1] ^= 0x01;
+    const chain = certMod.CertificateChain{ .certs = &.{tampered}, .allocator = a };
+    var permissive = trustStoreMod.TrustStore.init(a, io);
+    defer permissive.deinit();
+    permissive.mode = .selfSigned;
+    try std.testing.expectError(TlsError.CertificateSignatureInvalid, verifyCertificateChain(chain, &permissive, "127.0.0.1", 1800000000));
+
+    // Malformed version length exceeding tbsEnd.
+    const badVer = [_]u8{ 0x30, 0x06, 0x30, 0x04, 0xA0, 0x0A, 0x00, 0x00 };
+    try std.testing.expectError(TlsError.InvalidCertificate, extractSpkiDer(&badVer));
 }

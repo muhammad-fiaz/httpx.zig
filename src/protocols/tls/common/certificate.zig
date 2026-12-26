@@ -84,36 +84,141 @@ pub const X509Certificate = struct {
         return self.parsed.validity.not_after;
     }
 
-    /// Returns true if the BasicConstraints extension indicates this is a CA certificate.
-    /// Minimal DER scan for OID 2.5.29.19; fail-closed (false) on any anomaly.
-    pub fn isCa(self: X509Certificate) bool {
-        const der = self.derBytes;
-        // OID 2.5.29.19 (basicConstraints) DER encoding.
-        const oid = [_]u8{ 0x06, 0x03, 0x55, 0x1D, 0x13 };
-        var search: usize = 0;
-        while (std.mem.indexOfPos(u8, der, search, &oid)) |idx| {
-            var pos = idx + oid.len;
-            // Optional critical BOOLEAN.
-            if (pos + 3 <= der.len and der[pos] == 0x01 and der[pos + 1] == 0x01) pos += 3;
-            // OCTET STRING wrapping the extension value.
-            if (pos + 2 > der.len or der[pos] != 0x04) {
-                search = idx + 1;
-                continue;
-            }
-            const octLen: usize = der[pos + 1];
-            if (octLen & 0x80 != 0 or pos + 2 + octLen > der.len) {
-                search = idx + 1;
-                continue;
-            }
-            const inner = der[pos + 2 ..][0..octLen];
-            // Expect SEQUENCE, then optional cA BOOLEAN TRUE.
-            if (inner.len >= 2 and inner[0] == 0x30 and inner[1] + 2 <= inner.len) {
-                const seq = inner[2..][0..inner[1]];
-                if (seq.len >= 3 and seq[0] == 0x01 and seq[1] == 0x01 and seq[2] == 0xFF) return true;
-            }
-            search = idx + 1;
+    /// Parsed RFC 5280 BasicConstraints extension.
+    pub const BasicConstraints = struct {
+        isCa: bool,
+        pathLen: ?usize,
+    };
+
+    /// Reads an ASN.1 DER TLV header inside `buf[pos..end]` without overflow.
+    fn readDerTlv(buf: []const u8, pos: usize, end: usize) ?struct { tag: u8, contentStart: usize, contentEnd: usize } {
+        if (pos >= end or end - pos < 2 or end > buf.len) return null;
+        const tag = buf[pos];
+        const first = buf[pos + 1];
+        var len: usize = 0;
+        var hdr: usize = 2;
+        if (first & 0x80 == 0) {
+            len = first;
+        } else {
+            const n: usize = first & 0x7F;
+            if (n == 0 or n > 4 or end - pos - 2 < n) return null;
+            if (buf[pos + 2] == 0) return null;
+            for (buf[pos + 2 ..][0..n]) |b| len = (len << 8) | b;
+            if (len < 128) return null;
+            hdr = 2 + n;
         }
-        return false;
+        if (len > end - pos - hdr) return null;
+        return .{ .tag = tag, .contentStart = pos + hdr, .contentEnd = pos + hdr + len };
+    }
+
+    /// Returns the raw serialNumber INTEGER value bytes inside TBSCertificate (without tag/length).
+    pub fn serialNumber(self: X509Certificate) ?[]const u8 {
+        const der = self.derBytes;
+        const cert = readDerTlv(der, 0, der.len) orelse return null;
+        if (cert.tag != 0x30 or cert.contentEnd != der.len) return null;
+        const tbs = readDerTlv(der, cert.contentStart, cert.contentEnd) orelse return null;
+        if (tbs.tag != 0x30) return null;
+        var pos = tbs.contentStart;
+        const tbsEnd = tbs.contentEnd;
+        if (pos < tbsEnd and der[pos] == 0xA0) {
+            const v = readDerTlv(der, pos, tbsEnd) orelse return null;
+            pos = v.contentEnd;
+        }
+        const sn = readDerTlv(der, pos, tbsEnd) orelse return null;
+        if (sn.tag != 0x02 or sn.contentEnd <= sn.contentStart) return null;
+        return der[sn.contentStart..sn.contentEnd];
+    }
+
+    /// Finds the OCTET STRING value bytes of an X.509v3 extension inside TBSCertificate.
+    pub fn findExtension(self: X509Certificate, targetOid: []const u8) ?[]const u8 {
+        const der = self.derBytes;
+        const cert = readDerTlv(der, 0, der.len) orelse return null;
+        if (cert.tag != 0x30 or cert.contentEnd != der.len) return null;
+        const tbs = readDerTlv(der, cert.contentStart, cert.contentEnd) orelse return null;
+        if (tbs.tag != 0x30) return null;
+        var pos = tbs.contentStart;
+        const tbsEnd = tbs.contentEnd;
+
+        // Optional [0] version.
+        if (pos < tbsEnd and der[pos] == 0xA0) {
+            const v = readDerTlv(der, pos, tbsEnd) orelse return null;
+            pos = v.contentEnd;
+        }
+        // Skip 6 required fields: serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo.
+        for (0..6) |_| {
+            const f = readDerTlv(der, pos, tbsEnd) orelse return null;
+            pos = f.contentEnd;
+        }
+        // Skip optional [1] issuerUniqueID and [2] subjectUniqueID.
+        while (pos < tbsEnd and (der[pos] == 0x81 or der[pos] == 0x82)) {
+            const opt = readDerTlv(der, pos, tbsEnd) orelse return null;
+            pos = opt.contentEnd;
+        }
+        if (pos >= tbsEnd or der[pos] != 0xA3) return null;
+        const extWrap = readDerTlv(der, pos, tbsEnd) orelse return null;
+        const extSeq = readDerTlv(der, extWrap.contentStart, extWrap.contentEnd) orelse return null;
+        if (extSeq.tag != 0x30) return null;
+        var ep = extSeq.contentStart;
+        while (ep < extSeq.contentEnd) {
+            const ext = readDerTlv(der, ep, extSeq.contentEnd) orelse return null;
+            if (ext.tag != 0x30) return null;
+            ep = ext.contentEnd;
+            const oid = readDerTlv(der, ext.contentStart, ext.contentEnd) orelse return null;
+            if (oid.tag != 0x06) return null;
+            var fp = oid.contentEnd;
+            if (fp < ext.contentEnd and der[fp] == 0x01) {
+                const crit = readDerTlv(der, fp, ext.contentEnd) orelse return null;
+                fp = crit.contentEnd;
+            }
+            const val = readDerTlv(der, fp, ext.contentEnd) orelse return null;
+            if (val.tag != 0x04) return null;
+            if (std.mem.eql(u8, der[oid.contentStart..oid.contentEnd], targetOid)) {
+                return der[val.contentStart..val.contentEnd];
+            }
+        }
+        return null;
+    }
+
+    /// Parses the RFC 5280 BasicConstraints extension (OID 2.5.29.19) inside TBSCertificate.
+    pub fn basicConstraints(self: X509Certificate) ?BasicConstraints {
+        const inner = self.findExtension(&[_]u8{ 0x55, 0x1D, 0x13 }) orelse return null;
+        const seq = readDerTlv(inner, 0, inner.len) orelse return null;
+        if (seq.tag != 0x30 or seq.contentEnd != inner.len) return null;
+        var p = seq.contentStart;
+        var ca = false;
+        if (p < seq.contentEnd and inner[p] == 0x01) {
+            const b = readDerTlv(inner, p, seq.contentEnd) orelse return null;
+            if (b.contentEnd - b.contentStart != 1) return null;
+            ca = inner[b.contentStart] == 0xFF;
+            p = b.contentEnd;
+        }
+        var pathLen: ?usize = null;
+        if (p < seq.contentEnd and inner[p] == 0x02) {
+            const pl = readDerTlv(inner, p, seq.contentEnd) orelse return null;
+            const bytes = inner[pl.contentStart..pl.contentEnd];
+            if (bytes.len == 0 or bytes.len > 4 or (bytes[0] & 0x80 != 0)) return null;
+            var v: usize = 0;
+            for (bytes) |byte| v = (v << 8) | byte;
+            pathLen = v;
+        }
+        return .{ .isCa = ca, .pathLen = pathLen };
+    }
+
+    /// Returns true if the BasicConstraints extension inside TBSCertificate sets `cA = TRUE`.
+    pub fn isCa(self: X509Certificate) bool {
+        const bc = self.basicConstraints() orelse return false;
+        return bc.isCa;
+    }
+
+    /// Returns the first byte of the RFC 5280 KeyUsage BIT STRING (MSB-first, e.g. `0x04` is `keyCertSign`).
+    pub fn keyUsageBits(self: X509Certificate) ?u8 {
+        const inner = self.findExtension(&[_]u8{ 0x55, 0x1D, 0x0F }) orelse return null;
+        const bs = readDerTlv(inner, 0, inner.len) orelse return null;
+        if (bs.tag != 0x03 or bs.contentEnd != inner.len) return null;
+        const len = bs.contentEnd - bs.contentStart;
+        if (len < 2) return null;
+        if (inner[bs.contentStart] > 7) return null;
+        return inner[bs.contentStart + 1];
     }
 
     /// Verifies that this certificate was signed by the given issuer certificate.
@@ -159,44 +264,48 @@ pub const CertificateChain = struct {
     }
 };
 
-/// Structural DER validation: walks every TLV header and verifies all
-/// lengths stay within bounds (bounded depth, checked arithmetic).
-/// Rejects truncated inputs that could otherwise index out of bounds in
-/// downstream parsers. Semantic validity is NOT checked here; malformed
-/// but well-framed inputs still fail later with clean errors.
+/// Structural DER validation: verifies a single top-level TLV covers the
+/// entire buffer and every nested TLV length stays within bounds and uses
+/// canonical DER length encoding (bounded depth, checked arithmetic).
 pub fn checkDerStructure(der: []const u8) bool {
     if (der.len < 2 or der.len > 16 * 1024 * 1024) return false;
     var stack: [33]usize = @splat(0);
     var depth: usize = 0;
-    stack[0] = der.len;
     var end: usize = der.len;
     var pos: usize = 0;
+    var rootSeen = false;
     while (true) {
         if (pos >= end) {
             if (pos != end) return false;
-            if (depth == 0) return true;
+            if (depth == 0) return rootSeen;
             depth -= 1;
             end = stack[depth];
             continue;
         }
-        if (pos + 2 > end) return false;
+        if (depth == 0 and rootSeen) return false;
+        if (end - pos < 2) return false;
         const tag = der[pos];
         var len: usize = der[pos + 1];
         var hdr: usize = 2;
         if (len & 0x80 != 0) {
-            // DER forbids indefinite form; cap long-form headers at 4 bytes.
+            // DER forbids indefinite form and non-minimal long-form lengths.
             const n: usize = len & 0x7F;
-            if (n == 0 or n > 4 or pos + 2 + n > end) return false;
+            if (n == 0 or n > 4 or end - pos - 2 < n) return false;
+            if (der[pos + 2] == 0) return false;
             len = 0;
             for (der[pos + 2 ..][0..n]) |b| len = (len << 8) | b;
+            if (len < 128) return false;
             hdr = 2 + n;
         }
-        if (pos + hdr > end) return false;
-        if (len > end - (pos + hdr)) return false;
+        if (len > end - pos - hdr) return false;
+        if (depth == 0) {
+            rootSeen = true;
+            if (pos + hdr + len != der.len) return false;
+        }
         if (tag & 0x20 != 0) {
             if (depth + 1 >= stack.len) return false;
+            stack[depth] = end;
             depth += 1;
-            stack[depth] = pos + hdr + len;
             end = pos + hdr + len;
             pos = pos + hdr;
         } else {
@@ -219,7 +328,10 @@ pub fn decodePemBlock(allocator: Allocator, pem: []const u8, label: []const u8) 
 
     // Strip whitespace and newlines
     var clean = std.ArrayList(u8).empty;
-    defer clean.deinit(allocator);
+    defer {
+        crypto.secureZero(u8, clean.items);
+        clean.deinit(allocator);
+    }
     for (body) |c| {
         if (c != '\n' and c != '\r' and c != ' ' and c != '\t') {
             clean.append(allocator, c) catch return TlsError.OutOfMemory;
@@ -229,7 +341,10 @@ pub fn decodePemBlock(allocator: Allocator, pem: []const u8, label: []const u8) 
     const decoder = std.base64.standard.Decoder;
     const decodedLen = decoder.calcSizeForSlice(clean.items) catch return TlsError.InvalidCertificate;
     const out = allocator.alloc(u8, decodedLen) catch return TlsError.OutOfMemory;
-    errdefer allocator.free(out);
+    errdefer {
+        crypto.secureZero(u8, out);
+        allocator.free(out);
+    }
     decoder.decode(out, clean.items) catch return TlsError.InvalidCertificate;
     return out;
 }
@@ -282,4 +397,24 @@ test "checkDerStructure rejects truncation without panicking" {
     try std.testing.expect(checkDerStructure(der));
     try std.testing.expect(!checkDerStructure(der[0 .. der.len / 2]));
     try std.testing.expect(!checkDerStructure(der[0..10]));
+    // Concatenated top-level TLVs and non-minimal long-form lengths must fail.
+    try std.testing.expect(!checkDerStructure(&[_]u8{ 0x30, 0x01, 0x00, 0x30, 0x01, 0x00 }));
+    try std.testing.expect(!checkDerStructure(&[_]u8{ 0x30, 0x81, 0x01, 0x00 }));
+}
+
+test "isCa ignores spoofed basicConstraints OID outside TBSCertificate extensions" {
+    const real = @embedFile("../testdata/localhostCert.pem");
+    const alloc = std.testing.allocator;
+    const baseDer = try decodePemBlock(alloc, real, "CERTIFICATE");
+    defer alloc.free(baseDer);
+    const cert = try X509Certificate.parseDer(baseDer);
+    const spoofPattern = [_]u8{ 0x06, 0x03, 0x55, 0x1D, 0x13, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xFF };
+    // Append spoofed bytes to buffer without changing valid parsed structure.
+    var forged = try alloc.alloc(u8, baseDer.len + spoofPattern.len);
+    defer alloc.free(forged);
+    @memcpy(forged[0..baseDer.len], baseDer);
+    @memcpy(forged[baseDer.len..], &spoofPattern);
+    const forgedView = X509Certificate{ .derBytes = forged, .parsed = cert.parsed };
+    // findExtension parses TBSCertificate rooted at 0 and rejects trailing bytes -> false.
+    try std.testing.expect(!forgedView.isCa());
 }

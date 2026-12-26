@@ -68,7 +68,8 @@ pub const StreamParser = struct {
     /// Feeds an arbitrary chunk of HTML/XML bytes and emits all complete tokens.
     pub fn feed(self: *StreamParser, chunk: []const u8) anyerror!void {
         if (chunk.len == 0) return;
-        if (self.buf.items.len + chunk.len > self.options.maxTokenBytes * 2) {
+        const limit = self.options.maxTokenBytes *| 2;
+        if (chunk.len > limit -| self.buf.items.len) {
             return Error.TokenTooLarge;
         }
         try self.buf.appendSlice(self.allocator, chunk);

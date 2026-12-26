@@ -382,9 +382,15 @@ pub const Engine = struct {
         // Strip template directory prefix if present
         var relName = path;
         if (std.mem.startsWith(u8, path, self.config.directory)) {
-            relName = path[self.config.directory.len..];
-            if (relName.len > 0 and (relName[0] == '/' or relName[0] == '\\')) {
-                relName = relName[1..];
+            const dir = self.config.directory;
+            const atBoundary = path.len == dir.len or
+                (dir.len > 0 and (dir[dir.len - 1] == '/' or dir[dir.len - 1] == '\\')) or
+                path[dir.len] == '/' or path[dir.len] == '\\';
+            if (atBoundary) {
+                relName = path[dir.len..];
+                if (relName.len > 0 and (relName[0] == '/' or relName[0] == '\\')) {
+                    relName = relName[1..];
+                }
             }
         }
 

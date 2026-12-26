@@ -217,6 +217,8 @@ pub fn parseLongHeader(data: []const u8) HeaderError!ParseResult {
     if (scidLen > 20) return HeaderError.InvalidPacket;
     h.scid = try take(data, &offset, scidLen);
 
+    if (pktType == .retry) return HeaderError.InvalidPacket;
+
     if (pktType == .initial) {
         const tokLenRaw = try varint.decode(data, &offset);
         h.token = try take(data, &offset, tokLenRaw);
@@ -227,9 +229,6 @@ pub fn parseLongHeader(data: []const u8) HeaderError!ParseResult {
 
     // Packet number sits AFTER the Length varint.
     h.pnOffset = offset;
-
-    // Retry/VN have no Length/PN; this parser handles Initial/0RTT/Handshake.
-    if (pktType == .retry) return HeaderError.InvalidPacket;
 
     return .{ .header = h, .payloadOffset = offset };
 }

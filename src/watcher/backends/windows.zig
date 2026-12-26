@@ -266,7 +266,8 @@ pub const Backend = struct {
             const action: u32 = std.mem.readInt(u32, buf[off + 4 ..][0..4], .little);
             const nameLen: u32 = std.mem.readInt(u32, buf[off + 8 ..][0..4], .little);
             const nameOff = off + 12;
-            if (nameOff + nameLen > valid) break;
+            if (nameLen > valid - nameOff) break;
+            if ((nameOff & 1) != 0) break;
             const wlen = nameLen / 2;
             const wname: []const u16 = @ptrCast(@alignCast(buf[nameOff..][0 .. wlen * 2]));
             const utf8 = std.unicode.utf16LeToUtf8Alloc(allocator, wname) catch null;
@@ -325,7 +326,7 @@ pub const Backend = struct {
                 },
                 else => {},
             }
-            if (next == 0) break;
+            if (next == 0 or next < 12 or next > valid - off or (next & 3) != 0) break;
             off += next;
         }
         try self.flushPendingOld(allocator, out, &pendingOld, .deleted);

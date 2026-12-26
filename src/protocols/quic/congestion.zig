@@ -19,9 +19,12 @@ pub const NewReno = struct {
 
     /// Creates a new `NewReno` from `mss`.
     pub fn init(mss: usize) NewReno {
+        const safeMss: usize = @max(mss, 1);
+        const initTen = std.math.mul(usize, 10, safeMss) catch std.math.maxInt(usize);
+        const initTwo = std.math.mul(usize, 2, safeMss) catch std.math.maxInt(usize);
         return .{
-            .mss = mss,
-            .cwnd = @min(10 * mss, @max(2 * mss, 14720)),
+            .mss = safeMss,
+            .cwnd = @min(initTen, @max(initTwo, 14720)),
         };
     }
 
@@ -43,12 +46,12 @@ pub const NewReno = struct {
 
         if (self.cwnd < self.ssthresh) {
             const grow = @min(ackedBytes, self.mss);
-            self.cwnd += grow;
+            self.cwnd +|= grow;
         } else if (ackedBytes > 0) {
-            self.caPending += ackedBytes;
+            self.caPending +|= ackedBytes;
             if (self.caPending >= self.cwnd) {
                 self.caPending -= self.cwnd;
-                self.cwnd += self.mss;
+                self.cwnd +|= self.mss;
             }
         }
         self.cwnd = @min(self.cwnd, maxCwndCap);
@@ -93,9 +96,12 @@ pub const Cubic = struct {
 
     /// Creates a new `Cubic` from `mss`.
     pub fn init(mss: usize) Cubic {
+        const safeMss: usize = @max(mss, 1);
+        const initTen = std.math.mul(usize, 10, safeMss) catch std.math.maxInt(usize);
+        const initTwo = std.math.mul(usize, 2, safeMss) catch std.math.maxInt(usize);
         return .{
-            .mss = mss,
-            .cwnd = @min(10 * mss, @max(2 * mss, 14720)),
+            .mss = safeMss,
+            .cwnd = @min(initTen, @max(initTwo, 14720)),
         };
     }
 
@@ -117,7 +123,7 @@ pub const Cubic = struct {
         if (self.cwnd < self.ssthresh) {
             // Slow start
             const grow = @min(ackedBytes, self.mss);
-            self.cwnd += grow;
+            self.cwnd +|= grow;
         } else if (ackedBytes > 0) {
             // Congestion avoidance using CUBIC growth function (RFC 8312)
             const tSec = if (nowMs >= self.epochStartTsMs)
@@ -125,22 +131,32 @@ pub const Cubic = struct {
             else
                 0.0;
             const delta = tSec - self.kSec;
-            const wMaxPkt = @as(f64, @floatFromInt(self.wMax)) / @as(f64, @floatFromInt(self.mss));
+            const mssF: f64 = @floatFromInt(self.mss);
+            const maxCapF: f64 = @floatFromInt(maxCwndCap);
+            const wMaxPkt = @as(f64, @floatFromInt(self.wMax)) / mssF;
             const wCubicPkt = c * delta * delta * delta + wMaxPkt;
-            const wCubic = @max(@as(usize, @intFromFloat(@max(0.0, wCubicPkt) * @as(f64, @floatFromInt(self.mss)))), 2 * self.mss);
+            const wCubicRaw = @max(0.0, wCubicPkt) * mssF;
+            const wCubic = if (std.math.isFinite(wCubicRaw) and wCubicRaw < maxCapF)
+                @max(@as(usize, @intFromFloat(wCubicRaw)), 2 *| self.mss)
+            else
+                maxCwndCap;
 
             // TCP-friendly region
             const rttSec = @max(0.001, @as(f64, @floatFromInt(rttMs)) / 1000.0);
             const wTcpPkt = wMaxPkt * beta + ((3.0 * (1.0 - beta)) / (1.0 + beta)) * (tSec / rttSec);
-            const wTcp = @max(@as(usize, @intFromFloat(@max(0.0, wTcpPkt) * @as(f64, @floatFromInt(self.mss)))), 2 * self.mss);
+            const wTcpRaw = @max(0.0, wTcpPkt) * mssF;
+            const wTcp = if (std.math.isFinite(wTcpRaw) and wTcpRaw < maxCapF)
+                @max(@as(usize, @intFromFloat(wTcpRaw)), 2 *| self.mss)
+            else
+                maxCwndCap;
 
             const targetCwnd = @max(wCubic, wTcp);
 
             if (targetCwnd > self.cwnd) {
-                self.caPending += ackedBytes;
+                self.caPending +|= ackedBytes;
                 if (self.caPending >= self.cwnd) {
                     self.caPending -= self.cwnd;
-                    self.cwnd += self.mss;
+                    self.cwnd +|= self.mss;
                 }
             }
         }
@@ -296,4 +312,14 @@ test "congestion controller polymorphism" {
     try std.testing.expectEqual(@as(usize, 10000), cc.bytesInFlightLimit());
     cc.onCongestionEvent(500);
     try std.testing.expectEqual(@as(usize, 7000), cc.bytesInFlightLimit());
+}
+
+test "NewReno.init and Cubic.init stay exact when evaluated at comptime" {
+    const DefaultHolder = struct {
+        nr: NewReno = NewReno.init(1200),
+        cb: Cubic = Cubic.init(1200),
+    };
+    const h = DefaultHolder{};
+    try std.testing.expectEqual(@as(usize, 12000), h.nr.cwnd);
+    try std.testing.expectEqual(@as(usize, 12000), h.cb.cwnd);
 }

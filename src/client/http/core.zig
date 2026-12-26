@@ -1481,7 +1481,14 @@ pub const Client = struct {
             if (r.body) |b| {
                 if (b.len > 0) {
                     var sent: usize = 0;
-                    _ = pc.client.sendRequestBody(sid, b, &sent) catch {};
+                    _ = pc.client.sendRequestBody(sid, b, &sent) catch |e| {
+                        sids[i] = null;
+                        results[i] = .{ .err = switch (e) {
+                            error.OutOfMemory => Error.OutOfMemory,
+                            else => Error.WriteFailed,
+                        } };
+                        continue;
+                    };
                 }
             }
             sids[i] = sid;

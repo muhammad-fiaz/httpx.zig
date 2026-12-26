@@ -124,11 +124,12 @@ pub const ReconnectingClient = struct {
     }
 
     /// Receives the next message, reconnecting automatically if the transport fails.
-    pub fn recv(self: *ReconnectingClient) !sessionMod.Message {
+    /// Returns `null` after a completed close handshake.
+    pub fn recv(self: *ReconnectingClient) !?sessionMod.Message {
         if (self.active == null) try self.connect();
-        return self.active.?.recv() catch {
+        return self.active.?.receive() catch {
             try self.reconnect();
-            return self.active.?.recv();
+            return self.active.?.receive();
         };
     }
 };
@@ -154,4 +155,7 @@ test "ReconnectingClient validates zigantic config and owns URL cleanly" {
     defer rc.deinit();
     try std.testing.expectEqual(@as(u64, 0), rc.reconnectCount);
     try std.testing.expectError(error.InvalidConfig, ReconnectingClient.init(a, io, "ws://127.0.0.1:1/ws", .{}, .{ .initialDelayMs = 0 }));
+    // Reference recv so it is always type-checked against Session.receive().
+    const recvFn: *const fn (*ReconnectingClient) anyerror!?sessionMod.Message = &ReconnectingClient.recv;
+    try std.testing.expect(@intFromPtr(recvFn) != 0);
 }

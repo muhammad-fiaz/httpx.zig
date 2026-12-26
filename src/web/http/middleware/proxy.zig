@@ -75,9 +75,15 @@ pub fn buildUpstreamUrl(
     const base = std.mem.trimEnd(u8, upstream, "/");
     var forwardPath = path;
     if (stripPrefix) |prefix| {
-        if (prefix.len > 0 and std.mem.startsWith(u8, forwardPath, prefix)) {
-            const rest = forwardPath[prefix.len..];
-            forwardPath = if (rest.len == 0) "/" else rest;
+        const cleanPrefix = std.mem.trimEnd(u8, prefix, "/");
+        if (cleanPrefix.len > 0 and std.mem.startsWith(u8, forwardPath, cleanPrefix)) {
+            const rest = forwardPath[cleanPrefix.len..];
+            // Only strip on a path segment boundary so "/api" never matches "/apiv2".
+            if (rest.len == 0) {
+                forwardPath = "/";
+            } else if (rest[0] == '/') {
+                forwardPath = rest;
+            }
         }
     }
     if (forwardPath.len == 0 or forwardPath[0] != '/') {
@@ -188,7 +194,7 @@ pub const ReverseProxy = struct {
                 contentType = try ctx.allocator.dupe(u8, h.value);
                 continue;
             }
-            if (isHopByHopHeader(h.name) or std.ascii.eqlIgnoreCase(h.name, "content-length")) continue;
+            if (isHopByHopHeader(h.name) or listedInConnectionHeader(upstreamRes.headers, h.name) or std.ascii.eqlIgnoreCase(h.name, "content-length")) continue;
             try respHeaders.append(ctx.allocator, .{
                 .name = try ctx.allocator.dupe(u8, h.name),
                 .value = try ctx.allocator.dupe(u8, h.value),
@@ -217,6 +223,11 @@ test "buildUpstreamUrl handles trailing slash, stripPrefix, and query" {
     const url3 = try buildUpstreamUrl(a, "http://127.0.0.1:9000", "/health", "", null);
     defer a.free(url3);
     try std.testing.expectEqualStrings("http://127.0.0.1:9000/health", url3);
+
+    // Must not strip a partial segment prefix ("/api" must not match "/apiv2/users").
+    const url4 = try buildUpstreamUrl(a, "http://127.0.0.1:9000", "/apiv2/users", "", "/api");
+    defer a.free(url4);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9000/apiv2/users", url4);
 }
 
 test "isHopByHopHeader identifies RFC 9110 hop-by-hop fields" {

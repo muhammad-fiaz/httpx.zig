@@ -239,7 +239,7 @@ const RequestState = struct {
     fn onData(self: *RequestState, data: []const u8) !void {
         if (data.len > self.maxBytes -| self.body.items.len) {
             self.tooLarge = true;
-            return;
+            return error.ResponseTooLarge;
         }
         try self.body.appendSlice(self.allocator, data);
     }
@@ -297,6 +297,9 @@ pub const Client = struct {
     }
 
     fn connectStream(allocator: Allocator, stream: Stream) !*Client {
+        var ownedStream = stream;
+        errdefer ownedStream.close();
+
         const c = try allocator.create(Client);
         errdefer allocator.destroy(c);
 
@@ -307,7 +310,7 @@ pub const Client = struct {
 
         c.* = .{
             .allocator = allocator,
-            .stream = stream,
+            .stream = ownedStream,
             .session = sess,
             .pending = std.AutoHashMap(u31, *RequestState).init(allocator),
         };

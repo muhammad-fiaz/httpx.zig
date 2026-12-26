@@ -33,6 +33,7 @@ const alpnMod = @import("../common/alpn.zig");
 const sessionMod = @import("session.zig");
 const certMod = @import("../common/certificate.zig");
 const keyMod = @import("../common/key.zig");
+const keylogMod = @import("../common/keylog.zig");
 const verifyMod = @import("../common/verification.zig");
 const trustStoreMod = @import("../common/trust.zig");
 const fsMod = @import("../../../common/root.zig").fs;
@@ -252,6 +253,10 @@ pub const Server = struct {
         .ocspResponseDer = z.optional(z.string(.{ .min = 1 })),
         // Optional serialized RFC 6962 SignedCertificateTimestampList attached to the leaf certificate when requested.
         .sctListBytes = z.optional(z.string(.{ .min = 1 })),
+        // Optional NSS SSLKEYLOGFILE path for TLS 1.2/1.3 secret logging.
+        .keyLogFile = z.optional(z.string(.{ .min = 1 })),
+        // Optional callback receiving NSS SSLKEYLOGFILE lines.
+        .keyLogCallback = z.optional(typedSchema(keylogMod.KeyLogCallback)),
     }, .{});
     /// Configuration for the TLS server.
     pub const Config = ConfigSchema.Value;
@@ -312,6 +317,7 @@ pub const Server = struct {
                 return;
             }
             self.appKeys.zero();
+            std.crypto.secureZero(u8, &self.leftoverBuf);
             self.postHandshake.deinit();
             self.allocator.free(self.writeBuf);
             self.allocator.free(self.readBuf);
@@ -386,7 +392,7 @@ pub const Server = struct {
                 const recordLen: usize = (@as(usize, hdrBuf[3]) << 8) | hdrBuf[4];
                 const tagLen = self.appKeys.cipher.tagLen();
                 if (recordLen == 0 or
-                    recordLen > recordMod.maxRecordPlaintext + 1 + tagLen)
+                    recordLen > recordMod.maxRecordPlaintext + recordMod.maxRecordExpansion + tagLen)
                 {
                     return error.TlsRecordError;
                 }
@@ -414,7 +420,7 @@ pub const Server = struct {
                 }
 
                 // Decrypt with the current client-application traffic key.
-                var decryptBuf: [recordMod.maxRecordPlaintext + 1]u8 = undefined;
+                var decryptBuf: [recordMod.maxRecordPlaintext + recordMod.maxRecordExpansion]u8 = undefined;
                 const result = recordMod.decodeRecord(
                     wireBuf[0..][0 .. 5 + recordLen],
                     &decryptBuf,
@@ -516,6 +522,9 @@ pub const Server = struct {
             if (@backingInt(config.minVersion) > @backingInt(config.maxVersion)) {
                 return error.UnsupportedProtocol;
             }
+            if (config.ticketKeys != null and config.ticketLifetimeSecs == 0) {
+                return error.InvalidConfig;
+            }
         }
         var self = Server{
             .allocator = allocator,
@@ -601,9 +610,17 @@ pub const Server = struct {
                     .required => .required,
                 },
                 .clientCaPem = self.config.clientCaPem,
-                .ticketKeys = if (self.config.ticketKeys) |tk| .{ .current = tk.current, .previous = tk.previous } else null,
+                .ticketKeys = if (self.config.ticketKeys) |tk| .{
+                    .current = tk.current,
+                    .previous = tk.previous,
+                    .additionalKeys = tk.additionalKeys,
+                } else null,
                 .ticketLifetimeSecs = self.config.ticketLifetimeSecs,
                 .tls13Enabled = self.config.maxVersion == .tls13,
+                .ocspResponseDer = self.config.ocspResponseDer,
+                .sctListBytes = self.config.sctListBytes,
+                .keyLogFile = self.config.keyLogFile,
+                .keyLogCallback = self.config.keyLogCallback,
             }, fullCh12) catch |e| return mapTls12Err(e);
             errdefer c12.deinit();
             return .{
@@ -644,7 +661,7 @@ pub const Server = struct {
         // Skipped under mutual TLS: an abbreviated flight carries no
         // CertificateRequest, so resumed connections would bypass client
         // certificate authentication entirely.
-        const nowMs: u64 = @intCast(clockMod.millisNow(self.io));
+        const nowMs: u64 = @intCast(@max(clockMod.millisNow(self.io), 0));
         const fullCh = readBuf[hello.offset..][0 .. 4 + hello.bodyLen];
         if (self.config.clientAuth == .disabled) {
             if (self.config.maxEarlyData > 0) {
@@ -710,6 +727,23 @@ pub const Server = struct {
         // Derive application keys
         // Application keys were derived at the end of produceServerFlight
         const apKeys = engine.apKeys orelse return error.TlsHandshakeFailed;
+        if ((self.config.keyLogFile != null or self.config.keyLogCallback != null) and chBody.len >= 34) {
+            const clientRandom: [32]u8 = chBody[2..34].*;
+            const hlen = engine.hashLen();
+            if (engine.earlyDataAccepted) {
+                if (engine.clientEarlyTrafficSecret) |es| {
+                    keylogMod.emit(self.io, self.config.keyLogFile, self.config.keyLogCallback, .CLIENT_EARLY_TRAFFIC_SECRET, clientRandom, es[0..hlen]);
+                }
+            }
+            if (engine.clientHsTrafficSecret) |chs| {
+                keylogMod.emit(self.io, self.config.keyLogFile, self.config.keyLogCallback, .CLIENT_HANDSHAKE_TRAFFIC_SECRET, clientRandom, chs[0..hlen]);
+            }
+            if (engine.serverHsTrafficSecret) |shs| {
+                keylogMod.emit(self.io, self.config.keyLogFile, self.config.keyLogCallback, .SERVER_HANDSHAKE_TRAFFIC_SECRET, clientRandom, shs[0..hlen]);
+            }
+            keylogMod.emit(self.io, self.config.keyLogFile, self.config.keyLogCallback, .CLIENT_TRAFFIC_SECRET_0, clientRandom, apKeys.clientTrafficSecret[0..apKeys.secretLen]);
+            keylogMod.emit(self.io, self.config.keyLogFile, self.config.keyLogCallback, .SERVER_TRAFFIC_SECRET_0, clientRandom, apKeys.serverTrafficSecret[0..apKeys.secretLen]);
+        }
 
         // Consume the client's Finished (plus any middlebox-compat CCS
         // records): the first client handshake record, verified against the
@@ -724,6 +758,7 @@ pub const Server = struct {
                 try self.verifyClientFlight(socket, &engine, finKeys);
             } else {
                 var finishedOk = false;
+                var ccsCount: u8 = 0;
                 while (!finishedOk) {
                     var hdr: [5]u8 = undefined;
                     var have: usize = 0;
@@ -732,16 +767,15 @@ pub const Server = struct {
                         if (n == 0) return error.TlsHandshakeFailed;
                         have += n;
                     }
+                    if (hdr[1] != 0x03 or hdr[2] != 0x03) return error.TlsHandshakeFailed;
                     if (hdr[0] == @backingInt(recordMod.ContentType.change_cipher_spec)) {
+                        ccsCount += 1;
+                        if (ccsCount > 2) return error.TlsHandshakeFailed;
                         const skipLen: usize = (@as(usize, hdr[3]) << 8) | hdr[4];
-                        var skipped: usize = 0;
-                        var tmp: [64]u8 = undefined;
-                        while (skipped < skipLen) {
-                            const want = @min(tmp.len, skipLen - skipped);
-                            const n = socket.read(tmp[0..want]) catch return error.IoError;
-                            if (n == 0) return error.TlsHandshakeFailed;
-                            skipped += n;
-                        }
+                        if (skipLen != 1) return error.TlsHandshakeFailed;
+                        var b: [1]u8 = undefined;
+                        const n = socket.read(&b) catch return error.IoError;
+                        if (n != 1 or b[0] != 0x01) return error.TlsHandshakeFailed;
                         continue;
                     }
                     if (hdr[0] != @backingInt(recordMod.ContentType.application_data)) {
@@ -749,7 +783,7 @@ pub const Server = struct {
                     }
                     const recLen: usize = (@as(usize, hdr[3]) << 8) | hdr[4];
                     if (recLen < finKeys.cipher.tagLen() or
-                        recLen > recordMod.maxRecordPlaintext + 1 + finKeys.cipher.tagLen())
+                        recLen > recordMod.maxRecordPlaintext + recordMod.maxRecordExpansion + finKeys.cipher.tagLen())
                     {
                         return error.TlsHandshakeFailed;
                     }
@@ -761,7 +795,8 @@ pub const Server = struct {
                         if (n == 0) return error.TlsHandshakeFailed;
                         got += n;
                     }
-                    var plainBuf: [recordMod.maxRecordPlaintext + 1]u8 = undefined;
+                    var plainBuf: [recordMod.maxRecordPlaintext + recordMod.maxRecordExpansion]u8 = undefined;
+                    defer std.crypto.secureZero(u8, &plainBuf);
                     const dec = recordMod.decodeRecord(
                         wire[0..][0 .. 5 + recLen],
                         &plainBuf,
@@ -856,6 +891,7 @@ pub const Server = struct {
             split = splitClientFlight(hsBuf.items);
         }
         const sp = split.?;
+        if (sp.finEnd != hsBuf.items.len) return error.TlsHandshakeFailed;
 
         var presented = try engine.processClientCertificate(hsBuf.items[sp.certOff..sp.certEnd]);
         defer presented.deinit();
@@ -933,6 +969,7 @@ pub const Server = struct {
         out: *std.ArrayList(u8),
         a: Allocator,
     ) !void {
+        var ccsCount: u8 = 0;
         while (true) {
             var hdr: [5]u8 = undefined;
             var have: usize = 0;
@@ -941,16 +978,15 @@ pub const Server = struct {
                 if (n == 0) return error.TlsHandshakeFailed;
                 have += n;
             }
+            if (hdr[1] != 0x03 or hdr[2] != 0x03) return error.TlsHandshakeFailed;
             if (hdr[0] == @backingInt(recordMod.ContentType.change_cipher_spec)) {
+                ccsCount += 1;
+                if (ccsCount > 2) return error.TlsHandshakeFailed;
                 const skipLen: usize = (@as(usize, hdr[3]) << 8) | hdr[4];
-                var skipped: usize = 0;
-                var tmp: [64]u8 = undefined;
-                while (skipped < skipLen) {
-                    const want = @min(tmp.len, skipLen - skipped);
-                    const n = socket.read(tmp[0..want]) catch return error.IoError;
-                    if (n == 0) return error.TlsHandshakeFailed;
-                    skipped += n;
-                }
+                if (skipLen != 1) return error.TlsHandshakeFailed;
+                var b: [1]u8 = undefined;
+                const n = socket.read(&b) catch return error.IoError;
+                if (n != 1 or b[0] != 0x01) return error.TlsHandshakeFailed;
                 continue;
             }
             if (hdr[0] != @backingInt(recordMod.ContentType.application_data)) {
@@ -958,7 +994,7 @@ pub const Server = struct {
             }
             const recLen: usize = (@as(usize, hdr[3]) << 8) | hdr[4];
             if (recLen < hsKeys.cipher.tagLen() or
-                recLen > recordMod.maxRecordPlaintext + 1 + hsKeys.cipher.tagLen())
+                recLen > recordMod.maxRecordPlaintext + recordMod.maxRecordExpansion + hsKeys.cipher.tagLen())
             {
                 return error.TlsHandshakeFailed;
             }
@@ -970,7 +1006,7 @@ pub const Server = struct {
                 if (n == 0) return error.TlsHandshakeFailed;
                 got += n;
             }
-            var plainBuf: [recordMod.maxRecordPlaintext + 1]u8 = undefined;
+            var plainBuf: [recordMod.maxRecordPlaintext + recordMod.maxRecordExpansion]u8 = undefined;
             const dec = recordMod.decodeRecord(
                 wire[0..][0 .. 5 + recLen],
                 &plainBuf,
@@ -1016,9 +1052,9 @@ pub const Server = struct {
     fn readHelloFrame(socket: *tcp.Socket, buf: []u8, initial: []const u8) !struct { offset: usize, bodyLen: u24 } {
         var totalRead: usize = 0;
         if (initial.len > 0) {
-            const take = @min(initial.len, buf.len);
-            @memcpy(buf[0..take], initial[0..take]);
-            totalRead = take;
+            if (initial.len > buf.len) return error.TlsHandshakeFailed;
+            @memcpy(buf[0..initial.len], initial);
+            totalRead = initial.len;
         }
         while (totalRead < 5) {
             const n = socket.read(buf[totalRead..]) catch return error.IoError;
@@ -1026,8 +1062,9 @@ pub const Server = struct {
             totalRead += n;
         }
         if (buf[0] == @backingInt(recordMod.ContentType.handshake)) {
-            // Standard framed TLS Record: [0]=0x16, [1..2]=version,
+            // Standard framed TLS Record: [0]=0x16, [1..2]=version (0x03xx),
             // [3..4]=recordLen, [5..]=handshake.
+            if (buf[1] != 0x03) return error.TlsHandshakeFailed;
             const recordLen = std.mem.readInt(u16, buf[3..5], .big);
             const totalNeeded = 5 + @as(usize, recordLen);
             if (totalNeeded > buf.len) return error.TlsHandshakeFailed;
@@ -1102,12 +1139,11 @@ fn parseClientHelloExtensions(allocator: Allocator, body: []const u8) !ParsedCli
 
     if (pos + 2 > body.len) return error.TlsHandshakeFailed;
     const csLen: usize = (@as(usize, body[pos]) << 8) | body[pos + 1];
-    pos += 2 + csLen;
+    pos = std.math.add(usize, pos + 2, csLen) catch return error.TlsHandshakeFailed;
+    if (pos >= body.len) return error.TlsHandshakeFailed;
 
-    if (pos + 1 > body.len) return error.TlsHandshakeFailed;
     const compLen = body[pos];
-    pos += 1 + compLen;
-
+    pos = std.math.add(usize, pos + 1, compLen) catch return error.TlsHandshakeFailed;
     if (pos + 2 > body.len) return error.TlsHandshakeFailed;
     const extLen: usize = (@as(usize, body[pos]) << 8) | body[pos + 1];
     pos += 2;
@@ -1118,6 +1154,8 @@ fn parseClientHelloExtensions(allocator: Allocator, body: []const u8) !ParsedCli
         .alpnProtocols = std.ArrayList([]const u8).empty,
     };
     errdefer result.alpnProtocols.deinit(allocator);
+    var seenSni = false;
+    var seenAlpn = false;
 
     while (pos + 4 <= extEnd) {
         const extType = std.mem.readInt(u16, body[pos..][0..2], .big);
@@ -1127,8 +1165,12 @@ fn parseClientHelloExtensions(allocator: Allocator, body: []const u8) !ParsedCli
         if (dataEnd > extEnd) return error.TlsHandshakeFailed;
 
         if (extType == @backingInt(handshakeMod.ExtensionType.server_name)) {
+            if (seenSni) return error.TlsHandshakeFailed;
+            seenSni = true;
             result.sni = try parseSniExtension(body[pos..][0..extDataLen]);
         } else if (extType == @backingInt(handshakeMod.ExtensionType.application_layer_protocol_negotiation)) {
+            if (seenAlpn) return error.TlsHandshakeFailed;
+            seenAlpn = true;
             result.alpnProtocols = try parseAlpnExtension(allocator, body[pos..][0..extDataLen]);
         }
 

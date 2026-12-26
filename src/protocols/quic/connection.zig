@@ -1090,6 +1090,9 @@ pub const Connection = struct {
             }) catch return Error.BufferTooSmall;
 
         const aadLen = hdrLen + pnLen;
+        if (payload.items.len > MAX_DATAGRAM or 16 > MAX_DATAGRAM - payload.items.len or aadLen > MAX_DATAGRAM or payload.items.len + 16 > MAX_DATAGRAM - aadLen) {
+            return Error.BufferTooSmall;
+        }
         @memcpy(buf[hdrLen..][0..pnLen], pnBytes[4 - pnLen ..]);
 
         var ct: [MAX_DATAGRAM]u8 = undefined;
@@ -1130,9 +1133,13 @@ pub const Connection = struct {
             .handshake => .handshake,
             .application => .application,
         };
+        if (self.role == .server and !self.addressValidated) {
+            const budget = self.bytesReceived *| 3;
+            if (self.bytesSent +| wireLen > budget) return Error.AmplificationBlocked;
+        }
         const ackEliciting = payloadHasAckEliciting(payload.items);
         try self.queueOutPacket(buf[0..wireLen], kind != .application or isZeroRtt, queued_kind);
-        self.bytesSent += wireLen;
+        self.bytesSent +|= wireLen;
         if (ackEliciting) {
             // RFC 9000 Section 10.1: sending an ACK-eliciting packet
             // restarts the idle timer only when no such packet has been
@@ -1595,9 +1602,9 @@ pub const Connection = struct {
         var buf: [128]u8 = undefined;
         const versions = [_]u32{ 0x00000001, 0x6B3343CF };
         const n = packetMod.writeVersionNegotiation(buf[0..], cids.scid, cids.dcid, &versions) catch return;
-        if (self.bytesSent + n > self.bytesReceived *| 3) return;
+        if (self.bytesSent +| n > self.bytesReceived *| 3) return;
         try self.queueOutPacket(buf[0..n], false, .other);
-        self.bytesSent += n;
+        self.bytesSent +|= n;
         self.vnSent = true;
     }
 
@@ -1689,9 +1696,9 @@ pub const Connection = struct {
         const tag = crypto.retryIntegrityTag(header.version, header.dcid, buf[0..n]);
         @memcpy(buf[n..][0..16], &tag);
         const total = n + 16;
-        if (self.bytesSent + total > self.bytesReceived *| 3) return;
+        if (self.bytesSent +| total > self.bytesReceived *| 3) return;
         try self.queueOutPacket(buf[0..total], false, .other);
-        self.bytesSent += total;
+        self.bytesSent +|= total;
         self.retryPending = true;
         @memcpy(self.retryOdcid[0..header.dcid.len], header.dcid);
         self.retryOdcidLen = @intCast(header.dcid.len);
@@ -1750,7 +1757,7 @@ pub const Connection = struct {
             if (self.role != .server) return; // 0-RTT is client -> server only
             const zk = self.zeroRttKeysRx orelse {
                 const payloadLen = std.math.cast(usize, parsed.header.length) orelse return;
-                self.rxConsumed = parsed.header.pnOffset + payloadLen;
+                self.rxConsumed = @min(dgram.len, std.math.add(usize, parsed.header.pnOffset, payloadLen) catch dgram.len);
                 return;
             };
             break :blk zk;
@@ -1761,7 +1768,7 @@ pub const Connection = struct {
             // that follows still parses.
             if (sp.discarded) {
                 const payloadLen = std.math.cast(usize, parsed.header.length) orelse return;
-                self.rxConsumed = parsed.header.pnOffset + payloadLen;
+                self.rxConsumed = @min(dgram.len, std.math.add(usize, parsed.header.pnOffset, payloadLen) catch dgram.len);
                 return;
             }
             return Error.TlsDriverFailed;

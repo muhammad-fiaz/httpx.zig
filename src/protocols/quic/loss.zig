@@ -128,7 +128,7 @@ pub const Recovery = struct {
 
         const largest = self.largestAckedPn orelse return;
         const srtt: u64 = if (self.rtt.firstSampleTsMs == null) self.rtt.initialRttMs else self.rtt.smoothedRttMs;
-        const lossDelay = @max(srtt * TT_NUM / TT_DEN, GranularityMs);
+        const lossDelay = @max((srtt *| TT_NUM) / TT_DEN, GranularityMs);
 
         for (packets) |p| {
             if (p.pn >= largest) continue; // not yet beyond threshold
@@ -154,10 +154,11 @@ pub const Recovery = struct {
     }
 
     fn noteLostForPc(self: *Recovery, tsMs: u64) void {
-        if (self.pcStartTsMs == null) {
-            self.pcStartTsMs = tsMs;
-            self.pcLatestTsMs = tsMs;
+        if (self.pcStartTsMs) |s| {
+            self.pcStartTsMs = @min(s, tsMs);
+            self.pcLatestTsMs = @max(self.pcLatestTsMs orelse tsMs, tsMs);
         } else {
+            self.pcStartTsMs = tsMs;
             self.pcLatestTsMs = tsMs;
         }
     }
@@ -168,9 +169,9 @@ pub const Recovery = struct {
         const start = self.pcStartTsMs orelse return false;
         const latest = self.pcLatestTsMs.?; // set together
         const duration = (self.rtt.smoothedRttMs +|
-            @max(4 * self.rtt.rttvarMs, GranularityMs) +|
+            @max(4 *| self.rtt.rttvarMs, GranularityMs) +|
             self.cfg.maxAckMs) *| 3;
-        return (latest - start) >= duration;
+        return (latest -| start) >= duration;
     }
 
     /// Clears pc window.

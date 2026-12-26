@@ -29,6 +29,18 @@ pub const marker = "httpx-live-reload";
 
 /// The client script, subscribed to `sseUrl`.
 pub fn liveReloadScript(allocator: std.mem.Allocator, sseUrl: []const u8) ![]u8 {
+    var escaped = std.ArrayList(u8).empty;
+    defer escaped.deinit(allocator);
+    for (sseUrl) |c| {
+        switch (c) {
+            '\\' => try escaped.appendSlice(allocator, "\\\\"),
+            '"' => try escaped.appendSlice(allocator, "\\\""),
+            '<' => try escaped.appendSlice(allocator, "\\u003c"),
+            '\r' => try escaped.appendSlice(allocator, "\\r"),
+            '\n' => try escaped.appendSlice(allocator, "\\n"),
+            else => try escaped.append(allocator, c),
+        }
+    }
     return std.fmt.allocPrint(allocator,
         \\<script id="{s}">(function() {{
         \\  var lastId = null;
@@ -51,7 +63,7 @@ pub fn liveReloadScript(allocator: std.mem.Allocator, sseUrl: []const u8) ![]u8 
         \\    }}
         \\  }};
         \\}})();</script>
-    , .{ marker, sseUrl });
+    , .{ marker, escaped.items });
 }
 
 /// True when `body` already carries the client script.

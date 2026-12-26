@@ -81,6 +81,11 @@ pub const AssetStore = struct {
         customContentType: ?[]const u8,
     ) !void {
         var normBuf: [512]u8 = undefined;
+        var trimmed = rawPath;
+        while (trimmed.len > 0 and (trimmed[0] == '/' or trimmed[0] == '\\')) {
+            trimmed = trimmed[1..];
+        }
+        if (trimmed.len > normBuf.len) return error.PathTooLong;
         const normPath = normalizePath(&normBuf, rawPath);
 
         const ownedKey = try self.allocator.dupe(u8, normPath);
@@ -116,6 +121,11 @@ pub const AssetStore = struct {
     /// Removes a previously registered embedded asset. No-op if absent.
     pub fn unregister(self: *AssetStore, rawPath: []const u8) void {
         var normBuf: [512]u8 = undefined;
+        var trimmed = rawPath;
+        while (trimmed.len > 0 and (trimmed[0] == '/' or trimmed[0] == '\\')) {
+            trimmed = trimmed[1..];
+        }
+        if (trimmed.len > normBuf.len) return;
         const normPath = normalizePath(&normBuf, rawPath);
 
         self.lock.lock();
@@ -129,6 +139,11 @@ pub const AssetStore = struct {
     /// Looks up an asset by logical path.
     pub fn get(self: *AssetStore, rawPath: []const u8) ?Asset {
         var normBuf: [512]u8 = undefined;
+        var trimmed = rawPath;
+        while (trimmed.len > 0 and (trimmed[0] == '/' or trimmed[0] == '\\')) {
+            trimmed = trimmed[1..];
+        }
+        if (trimmed.len > normBuf.len) return null;
         const normPath = normalizePath(&normBuf, rawPath);
 
         self.lock.lock();

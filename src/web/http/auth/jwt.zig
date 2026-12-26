@@ -218,6 +218,8 @@ pub fn verify(
     var headerParsed = std.json.parseFromSlice(std.json.Value, allocator, headerJson, .{}) catch return Error.InvalidHeader;
     defer headerParsed.deinit();
     if (headerParsed.value != .object) return Error.InvalidHeader;
+    // RFC 7515 §4.1.11: reject JWS tokens specifying unsupported critical parameters.
+    if (headerParsed.value.object.get("crit") != null) return Error.InvalidHeader;
     const algStr = extractStringClaim(headerParsed.value.object, "alg") orelse return Error.InvalidHeader;
     const tokenAlg = Algorithm.fromName(algStr) orelse return Error.AlgorithmMismatch;
     if (tokenAlg != expectedAlg) return Error.AlgorithmMismatch;
@@ -344,4 +346,15 @@ test "JWT verification rejects tampered signature, alg=none, expiry, nbf, issuer
     // Issuer / audience mismatch
     try std.testing.expectError(Error.InvalidIssuer, verify(a, io, tok, .hs256, secret, .{ .nowSec = 75, .expectedIssuer = "other" }));
     try std.testing.expectError(Error.InvalidAudience, verify(a, io, tok, .hs256, secret, .{ .nowSec = 75, .expectedAudience = "z" }));
+
+    // RFC 7515 §4.1.11: unsupported `crit` header parameter must be rejected.
+    const critHdr = "eyJhbGciOiJIUzI1NiIsImNyaXQiOlsiZXhwIl19";
+    const critBody = "eyJzdWIiOiJhIn0";
+    var mac: [32]u8 = undefined;
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, critHdr ++ "." ++ critBody, secret);
+    var macB64: [43]u8 = undefined;
+    _ = b64url.Encoder.encode(&macB64, &mac);
+    const critTok = try std.fmt.allocPrint(a, "{s}.{s}.{s}", .{ critHdr, critBody, &macB64 });
+    defer a.free(critTok);
+    try std.testing.expectError(Error.InvalidHeader, verify(a, io, critTok, .hs256, secret, .{ .nowSec = 75 }));
 }

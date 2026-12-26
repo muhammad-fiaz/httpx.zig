@@ -291,6 +291,9 @@ pub const Decoder = struct {
             return .{ .data = @constCast(raw), .owned = false };
         }
         const cap = huff.maxDecodedLen(rawLen);
+        const maxAllowed = @max(self.maxHeaderList, self.dyn.maxSize) +| 256;
+        const hardMax = @min(maxAllowed, 1 << 20);
+        if (rawLen > hardMax or cap > hardMax) return Error.HeaderTooLarge;
         // Short strings decode on the stack and are copied out at their
         // exact size, so the result can be freed with a plain free().
         if (cap <= huffman_stack_size) {
@@ -353,6 +356,7 @@ pub const Decoder = struct {
         var tooLarge = false;
         var offset: usize = 0;
         var atStart = true;
+        var sizeUpdateCount: u8 = 0;
 
         while (offset < block.len) {
             const b = block[offset];
@@ -393,8 +397,9 @@ pub const Decoder = struct {
                 }
                 atStart = false;
             } else if (b & 0xE0 == 0x20) {
-                // 001xxxxx: dynamic table size update.
-                if (!atStart) return Error.UnexpectedTableSizeUpdate;
+                // 001xxxxx: dynamic table size update (RFC 7541 §4.2: at most two at block start).
+                if (!atStart or sizeUpdateCount >= 2) return Error.UnexpectedTableSizeUpdate;
+                sizeUpdateCount += 1;
                 const sz = try pint.decode(block, &offset, 5);
                 // The first update of a block is bounded by the smallest
                 // size the peer advertised; later ones by the final one.
@@ -461,7 +466,9 @@ pub const Decoder = struct {
     }
 
     fn addSize(total: usize, name: []const u8, value: []const u8) !usize {
-        return std.math.add(usize, total, ENTRY_OVERHEAD + name.len + value.len);
+        const pair = try std.math.add(usize, name.len, value.len);
+        const entry = try std.math.add(usize, ENTRY_OVERHEAD, pair);
+        return std.math.add(usize, total, entry);
     }
 
     /// Reads a literal header field. The name may be borrowed from the
@@ -1287,7 +1294,7 @@ test "huffman encoded strings decode to the exact bytes" {
     try std.testing.expectEqualStrings("www.example.com", res.fields[0].value);
 }
 
-test "nghttp2 reference multi-block sequential deflate and inflate sequence" {
+test "multi-block sequential deflate and inflate sequence" {
     const a = std.testing.allocator;
     var enc = Encoder.init(a);
     defer enc.deinit();
@@ -1319,7 +1326,7 @@ test "nghttp2 reference multi-block sequential deflate and inflate sequence" {
     };
     const b5 = [_]HeaderField{
         .{ .name = ":path", .value = "/style.css" },
-        .{ .name = "x-nghttp2", .value = "" },
+        .{ .name = "x-custom-ext", .value = "" },
     };
 
     const blocks = [_]Block{
@@ -1353,4 +1360,19 @@ test "nghttp2 reference multi-block sequential deflate and inflate sequence" {
             try std.testing.expectEqualStrings(expected.value, res.fields[i].value);
         }
     }
+}
+
+test "decoder rejects more than two consecutive dynamic table size updates" {
+    const a = std.testing.allocator;
+    var d = Decoder.init(a);
+    defer d.deinit();
+    // Three 0x20 (table size = 0) updates in a row violate RFC 7541 Section 4.2.
+    const three = [_]u8{ 0x20, 0x20, 0x20 };
+    try std.testing.expectError(Error.UnexpectedTableSizeUpdate, d.decode(&three));
+    // Two consecutive updates are valid.
+    var d2 = Decoder.init(a);
+    defer d2.deinit();
+    const two = [_]u8{ 0x20, 0x20 };
+    const ok = try d2.decode(&two);
+    a.free(ok.fields);
 }

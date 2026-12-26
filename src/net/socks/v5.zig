@@ -161,6 +161,7 @@ fn connectInternal(
         if (u.len > 255 or p.len > 255) return Error.AuthFailed;
 
         var authBuf: [515]u8 = undefined;
+        defer std.crypto.secureZero(u8, &authBuf);
         var pos: usize = 0;
         authBuf[pos] = 0x01; // auth version
         pos += 1;
@@ -413,6 +414,7 @@ pub fn udpAssociate(
         const p = password orelse return Error.AuthFailed;
         if (u.len > 255 or p.len > 255) return Error.AuthFailed;
         var authBuf: [515]u8 = undefined;
+        defer std.crypto.secureZero(u8, &authBuf);
         var pos: usize = 0;
         authBuf[pos] = 0x01;
         pos += 1;
@@ -457,7 +459,7 @@ pub fn udpAssociate(
             _ = try readExact(&sock, &lBuf);
             var domBuf: [255]u8 = undefined;
             _ = try readExact(&sock, domBuf[0..lBuf[0]]);
-            relay = addressMod.Address.parseIp(domBuf[0..lBuf[0]]) catch addressMod.Address.loopback4(0);
+            relay = addressMod.Address.parseIp(domBuf[0..lBuf[0]]) catch return Error.AddressTypeUnsupported;
         },
         else => return Error.ProtocolViolation,
     }

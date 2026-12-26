@@ -581,6 +581,7 @@ pub fn writePriority(out: *std.ArrayList(u8), gpa: Allocator, sid: u31, p: Prior
 
 /// Writes priority Update.
 pub fn writePriorityUpdate(out: *std.ArrayList(u8), gpa: Allocator, prioritizedStreamId: u31, priorityFieldValue: []const u8) !void {
+    if (priorityFieldValue.len > MAX_ALLOWED_FRAME_SIZE - 4) return Error.FrameTooLarge;
     const len = 4 + priorityFieldValue.len;
     try writeHeader(out, gpa, len, .priorityUpdate, 0, 0);
     var streamBuf: [4]u8 = undefined;

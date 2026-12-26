@@ -52,11 +52,18 @@ pub const TokenResponse = struct {
 
     /// Releases all owned token strings.
     pub fn deinit(self: *TokenResponse) void {
+        std.crypto.secureZero(u8, self.accessToken);
         self.allocator.free(self.accessToken);
         self.allocator.free(self.tokenType);
-        if (self.refreshToken) |rt| self.allocator.free(rt);
+        if (self.refreshToken) |rt| {
+            std.crypto.secureZero(u8, rt);
+            self.allocator.free(rt);
+        }
         if (self.scope) |sc| self.allocator.free(sc);
-        if (self.idToken) |it| self.allocator.free(it);
+        if (self.idToken) |it| {
+            std.crypto.secureZero(u8, it);
+            self.allocator.free(it);
+        }
     }
 
     /// Returns true if the token has expired (or will expire within `leewaySec`).
@@ -209,7 +216,10 @@ fn postTokenForm(client: *clientMod.Client, cfg: Config, formBody: []const u8) E
 /// Executes an OAuth 2.0 `client_credentials` grant.
 pub fn clientCredentials(client: *clientMod.Client, cfg: Config) Error!TokenResponse {
     var form = std.ArrayList(u8).empty;
-    defer form.deinit(client.allocator);
+    defer {
+        std.crypto.secureZero(u8, form.items);
+        form.deinit(client.allocator);
+    }
     try appendParam(&form, client.allocator, "grant_type", "client_credentials");
     try appendParam(&form, client.allocator, "client_id", cfg.clientId);
     if (cfg.clientSecret) |sec| try appendParam(&form, client.allocator, "client_secret", sec);
@@ -225,7 +235,10 @@ pub fn exchangeCode(
     codeVerifier: ?[]const u8,
 ) Error!TokenResponse {
     var form = std.ArrayList(u8).empty;
-    defer form.deinit(client.allocator);
+    defer {
+        std.crypto.secureZero(u8, form.items);
+        form.deinit(client.allocator);
+    }
     try appendParam(&form, client.allocator, "grant_type", "authorization_code");
     try appendParam(&form, client.allocator, "code", code);
     try appendParam(&form, client.allocator, "client_id", cfg.clientId);
@@ -238,7 +251,10 @@ pub fn exchangeCode(
 /// Refreshes an access token using a `refresh_token` grant (RFC 6749 Section 6).
 pub fn refreshAccessToken(client: *clientMod.Client, cfg: Config, refreshToken: []const u8) Error!TokenResponse {
     var form = std.ArrayList(u8).empty;
-    defer form.deinit(client.allocator);
+    defer {
+        std.crypto.secureZero(u8, form.items);
+        form.deinit(client.allocator);
+    }
     try appendParam(&form, client.allocator, "grant_type", "refresh_token");
     try appendParam(&form, client.allocator, "refresh_token", refreshToken);
     try appendParam(&form, client.allocator, "client_id", cfg.clientId);

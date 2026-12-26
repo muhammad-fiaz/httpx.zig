@@ -234,6 +234,7 @@ const NativeConnection = struct {
             }
 
             var decryptBuf: [recordMod.maxRecordPlaintext + 1]u8 = undefined;
+            defer std.crypto.secureZero(u8, &decryptBuf);
             const result = recordMod.decodeRecord(
                 wireBuf[0..][0 .. 5 + recordLen],
                 &decryptBuf,
@@ -309,7 +310,7 @@ const NativeConnection = struct {
         const master = self.resumptionMaster orelse return error.TlsRecordError;
         const host = self.sessionHost orelse return error.TlsRecordError;
         const nst = handshakeMod.NewSessionTicket.decode(body) catch return error.TlsRecordError;
-        const nowMs: u64 = @intCast(clockMod.millisNow(self.io));
+        const nowMs: u64 = @intCast(@max(clockMod.millisNow(self.io), 0));
         var fresh = sessionMod.clientSessionFromTicketWithAlpn(
             self.allocator,
             nst,
@@ -668,6 +669,8 @@ pub const Client = struct {
             var c12 = try tls12Client.connect(a, self.io, socket, host, .{
                 .verify = verify,
                 .caPem = caPem,
+                .caBundle = opts.caBundle,
+                .caBundleLock = opts.caBundleLock,
                 .clientCertPem = effCertPem,
                 .clientKeyPem = effKeyPem,
                 .alpn = alpnList,
@@ -676,6 +679,9 @@ pub const Client = struct {
                 .resumeSession = opts.tls12Session,
                 .rejectDowngrade = false,
                 .allowTruncation = opts.allowTruncation,
+                .requestOcspStaple = opts.requestOcspStaple orelse self.config.requestOcspStaple,
+                .requireOcspStaple = opts.requireOcspStaple orelse self.config.requireOcspStaple,
+                .requestSct = opts.requestSct orelse self.config.requestSct,
             });
             errdefer c12.deinit();
             return .{ .allocator = a, .socket = socket, .backend = .{ .tls12 = c12 }, .captureTls12Session = opts.captureSession };
@@ -706,7 +712,7 @@ pub const Client = struct {
         }
 
         const allowTls12 = minVersion == .tls12 and maxVersion == .tls13;
-        var backend = try self.connectNativeOrTls12(socket, host, verify, caPem, alpnList, opts.session, opts.tls12Session, opts.captureSession, idChain, idKeyDer, allowTls12, opts.tls13CipherSuites orelse self.config.tls13CipherSuites, opts.tls12CipherSuites orelse self.config.tls12CipherSuites, effCertPem, effKeyPem, opts.allowTruncation, opts.requestOcspStaple orelse self.config.requestOcspStaple, opts.requireOcspStaple orelse self.config.requireOcspStaple, opts.requestSct orelse self.config.requestSct);
+        var backend = try self.connectNativeOrTls12(socket, host, verify, caPem, opts.caBundle, opts.caBundleLock, alpnList, opts.session, opts.tls12Session, opts.captureSession, idChain, idKeyDer, allowTls12, opts.tls13CipherSuites orelse self.config.tls13CipherSuites, opts.tls12CipherSuites orelse self.config.tls12CipherSuites, effCertPem, effKeyPem, opts.allowTruncation, opts.requestOcspStaple orelse self.config.requestOcspStaple, opts.requireOcspStaple orelse self.config.requireOcspStaple, opts.requestSct orelse self.config.requestSct);
         errdefer switch (backend) {
             .native => |*t| t.deinit(),
             .tls12 => |*t| t.deinit(),
@@ -769,6 +775,8 @@ pub const Client = struct {
         host: []const u8,
         verify: transportMod.VerifyMode,
         caPem: ?[]const u8,
+        caBundle: ?*std.crypto.Certificate.Bundle,
+        caBundleLock: ?*std.Io.RwLock,
         alpnList: []const alpnMod.Protocol,
         session: ?*const sessionMod.ClientSession,
         tls12Session: ?*const tls12Client.ClientSession,
@@ -793,13 +801,13 @@ pub const Client = struct {
         engine.requestOcspStaple = requestOcspStaple;
         engine.requestSct = requestSct;
         if (tls13Suites.len > 0) engine.tls13CipherSuites = tls13Suites;
-        var tls12WireBuf: [16]u16 = undefined;
+        var tls12WireBuf: [64]u16 = undefined;
         if (allowTls12 and tls12Suites.len > 0) {
-            const count = @min(tls12Suites.len, tls12WireBuf.len);
-            for (tls12Suites[0..count], 0..) |s, idx| {
+            if (tls12Suites.len > tls12WireBuf.len) return error.InvalidConfig;
+            for (tls12Suites, 0..) |s, idx| {
                 tls12WireBuf[idx] = @backingInt(s);
             }
-            engine.tls12FallbackSuites = tls12WireBuf[0..count];
+            engine.tls12FallbackSuites = tls12WireBuf[0..tls12Suites.len];
         }
 
         // SNI only for DNS names; IP literals carry none.
@@ -862,6 +870,8 @@ pub const Client = struct {
             var c12 = try tls12Client.continueFromServerHello(a, self.io, socket, host, .{
                 .verify = verify,
                 .caPem = caPem,
+                .caBundle = caBundle,
+                .caBundleLock = caBundleLock,
                 .clientCertPem = effCertPem,
                 .clientKeyPem = effKeyPem,
                 .alpn = alpnList,
@@ -869,6 +879,9 @@ pub const Client = struct {
                 .resumeSession = if (tls12TicketOffered) tls12Session else null,
                 .rejectDowngrade = true,
                 .allowTruncation = allowTruncation,
+                .requestOcspStaple = requestOcspStaple,
+                .requireOcspStaple = requireOcspStaple,
+                .requestSct = requestSct,
             }, clientRandom, ch, shMsg, shRest);
             errdefer c12.deinit();
             return .{ .tls12 = c12 };
@@ -899,14 +912,19 @@ pub const Client = struct {
         }
         var hsRx: u64 = 0;
         var hsTx: u64 = 0;
-        var sawFin = false;
+        var sawEe = false;
         var sawCr = false;
+        var sawCert = false;
+        var sawCv = false;
+        var sawFin = false;
         while (!sawFin) {
             try readHandshakeRecord(socket, engine.hsKeys orelse return error.TlsHandshakeFailed, &hsRx, &hsBuf, a);
+            if (hsBuf.items.len > 1 << 20) return error.TlsHandshakeFailed;
             while (true) {
                 if (hsBuf.items.len < 4) break;
                 const t = hsBuf.items[0];
                 const blen: usize = (@as(usize, hsBuf.items[1]) << 16) | (@as(usize, hsBuf.items[2]) << 8) | hsBuf.items[3];
+                if (blen > (1 << 20) - 4) return error.TlsHandshakeFailed;
                 if (hsBuf.items.len < 4 + blen) break;
                 const msg = hsBuf.items[0 .. 4 + blen];
                 const ee = @backingInt(handshakeMod.HandshakeType.encrypted_extensions);
@@ -915,11 +933,15 @@ pub const Client = struct {
                 const cv = @backingInt(handshakeMod.HandshakeType.certificate_verify);
                 const fin = @backingInt(handshakeMod.HandshakeType.finished);
                 if (t == ee) {
+                    if (sawEe or sawCr or sawCert or sawCv or sawFin) return error.TlsHandshakeFailed;
                     try engine.processEncryptedExtensions(msg);
+                    sawEe = true;
                 } else if (t == cr) {
+                    if (!sawEe or sawCr or sawCert or sawCv or sawFin) return error.TlsHandshakeFailed;
                     try engine.processCertificateRequest(msg);
                     sawCr = true;
                 } else if (t == cert) {
+                    if (!sawEe or sawCert or sawCv or sawFin) return error.TlsHandshakeFailed;
                     // Feeds the transcript AND returns the DERs (single
                     // parse); chain verification happens below.
                     var presented = try engine.processClientCertificate(msg);
@@ -927,13 +949,16 @@ pub const Client = struct {
                     for (presented.ders) |d| {
                         try certDers.append(a, try a.dupe(u8, d));
                     }
+                    sawCert = true;
                 } else if (t == cv) {
-                    // Full verification (decode + leaf signature + feed):
-                    // the decode-only path would leave the transcript
-                    // unbound to the server key.
+                    if (!sawCert or sawCv or sawFin) return error.TlsHandshakeFailed;
                     if (certDers.items.len == 0) return error.TlsHandshakeFailed;
                     try engine.processServerCertificateVerify(msg, certDers.items[0]);
+                    sawCv = true;
                 } else if (t == fin) {
+                    if (!sawEe or sawFin) return error.TlsHandshakeFailed;
+                    if (engine.resumptionPsk == null and !sawCv) return error.TlsHandshakeFailed;
+                    if (engine.resumptionPsk != null and (sawCr or sawCert or sawCv)) return error.TlsHandshakeFailed;
                     try engine.processFinished(msg);
                     sawFin = true;
                 } else return error.TlsHandshakeFailed;
@@ -949,15 +974,11 @@ pub const Client = struct {
         // PSK. Anything else without a certificate fails loudly below.
         const resumed = engine.resumptionPsk != null;
         if (!resumed) {
-            try self.verifyServerChain(verify, caPem, host, certDers.items);
+            try self.verifyServerChain(verify, caPem, caBundle, caBundleLock, host, certDers.items);
             if (verify != .none) {
                 if (engine.stapledOcspDer) |ocspDer| {
-                    var parsedOcsp = ocspMod.parseOcspResponse(a, ocspDer) catch return error.TlsHandshakeFailed;
-                    defer parsedOcsp.deinit();
                     const nowSec: i64 = @divFloor(clockMod.millisNow(self.io), 1000);
-                    if (!parsedOcsp.isAllGood() or !parsedOcsp.isFresh(nowSec)) {
-                        return error.TlsHandshakeFailed;
-                    }
+                    ocspMod.verifyStapledOcsp(a, ocspDer, certDers.items, nowSec) catch return error.TlsHandshakeFailed;
                 } else if (requireOcspStaple) {
                     return error.TlsHandshakeFailed;
                 }
@@ -1036,10 +1057,21 @@ pub const Client = struct {
     /// matches what was configured, otherwise a per-handshake store built
     /// with exactly the historical policy (shared with the QUIC native
     /// client — see verify.zig).
-    fn verifyServerChain(self: *Client, verify: transportMod.VerifyMode, caPem: ?[]const u8, host: []const u8, ders: []const []const u8) !void {
+    fn verifyServerChain(
+        self: *Client,
+        verify: transportMod.VerifyMode,
+        caPem: ?[]const u8,
+        caBundle: ?*std.crypto.Certificate.Bundle,
+        caBundleLock: ?*std.Io.RwLock,
+        host: []const u8,
+        ders: []const []const u8,
+    ) !void {
         const a = self.allocator;
         if (verify == .none) return;
         if (ders.len == 0) return error.MissingCertificate;
+        if (verify == .caBundle and caPem == null and caBundle != null) {
+            return verifyMod.verifyServerChainWithBundle(a, self.io, caBundle.?, caBundleLock, host, ders);
+        }
         if (pemEqual(caPem, self.config.caPem) and verify == self.config.verify) {
             if (self.trust) |*store| {
                 return self.verifyChainWith(store, host, ders);
@@ -1080,20 +1112,15 @@ pub const Client = struct {
             have += n;
         }
         if (hdr[0] != @backingInt(recordMod.ContentType.handshake)) return error.TlsHandshakeFailed;
+        if (hdr[1] != 0x03 or hdr[2] != 0x03) return error.TlsHandshakeFailed;
         const len: usize = (@as(usize, hdr[3]) << 8) | hdr[4];
         if (len > recordMod.maxRecordPlaintext + 16) return error.TlsHandshakeFailed;
         const body = try a.alloc(u8, len);
         errdefer a.free(body);
         var got: usize = 0;
         while (got < len) {
-            const n = socket.read(body[got..]) catch {
-                a.free(body);
-                return error.IoError;
-            };
-            if (n == 0) {
-                a.free(body);
-                return error.TlsHandshakeFailed;
-            }
+            const n = socket.read(body[got..]) catch return error.IoError;
+            if (n == 0) return error.TlsHandshakeFailed;
             got += n;
         }
         return body;
@@ -1119,6 +1146,7 @@ pub const Client = struct {
         out: *std.ArrayList(u8),
         a: Allocator,
     ) !void {
+        var ccsCount: u8 = 0;
         while (true) {
             var hdr: [5]u8 = undefined;
             var have: usize = 0;
@@ -1127,16 +1155,15 @@ pub const Client = struct {
                 if (n == 0) return error.TlsHandshakeFailed;
                 have += n;
             }
+            if (hdr[1] != 0x03 or hdr[2] != 0x03) return error.TlsHandshakeFailed;
             if (hdr[0] == @backingInt(recordMod.ContentType.change_cipher_spec)) {
+                ccsCount += 1;
+                if (ccsCount > 2) return error.TlsHandshakeFailed;
                 const skipLen: usize = (@as(usize, hdr[3]) << 8) | hdr[4];
-                var skipped: usize = 0;
-                var tmp: [64]u8 = undefined;
-                while (skipped < skipLen) {
-                    const want = @min(tmp.len, skipLen - skipped);
-                    const n = socket.read(tmp[0..want]) catch return error.IoError;
-                    if (n == 0) return error.TlsHandshakeFailed;
-                    skipped += n;
-                }
+                if (skipLen != 1) return error.TlsHandshakeFailed;
+                var b: [1]u8 = undefined;
+                const n = socket.read(&b) catch return error.IoError;
+                if (n != 1 or b[0] != 0x01) return error.TlsHandshakeFailed;
                 continue;
             }
             if (hdr[0] != @backingInt(recordMod.ContentType.application_data)) {
@@ -1144,7 +1171,7 @@ pub const Client = struct {
             }
             const recLen: usize = (@as(usize, hdr[3]) << 8) | hdr[4];
             if (recLen < hsKeys.cipher.tagLen() or
-                recLen > recordMod.maxRecordPlaintext + 1 + hsKeys.cipher.tagLen())
+                recLen > recordMod.maxRecordPlaintext + recordMod.maxRecordExpansion + hsKeys.cipher.tagLen())
             {
                 return error.TlsHandshakeFailed;
             }
@@ -1156,7 +1183,7 @@ pub const Client = struct {
                 if (n == 0) return error.TlsHandshakeFailed;
                 got += n;
             }
-            var plainBuf: [recordMod.maxRecordPlaintext + 1]u8 = undefined;
+            var plainBuf: [recordMod.maxRecordPlaintext + recordMod.maxRecordExpansion]u8 = undefined;
             const dec = recordMod.decodeRecord(
                 wire[0..][0 .. 5 + recLen],
                 &plainBuf,
@@ -2557,53 +2584,118 @@ test "tls.Client validates stapled OCSP response and SCT list over loopback" {
     var ctx = try tcp.IoContext.init(a);
     defer ctx.deinit();
 
-    // Minimal valid DER OCSPResponse (status=good, thisUpdate=2026-01-01, no nextUpdate)
-    const goodOcsp = [_]u8{
-        0x30, 0x51,
-        0x0A, 0x01,
-        0x00, 0xA0,
-        0x4C, 0x30,
-        0x4A, 0x06,
-        0x08, 0x2B,
-        0x06, 0x01,
-        0x05, 0x05,
-        0x07, 0x30,
-        0x01, 0x04,
-        0x3E, 0x30,
-        0x3C, 0x30,
-        0x3A, 0x82,
-        0x04, 0x01,
-        0x02, 0x03,
-        0x04, 0x18,
-        0x0F, '2',
-        '0',  '2',
-        '6',  '0',
-        '1',  '0',
-        '1',  '0',
-        '0',  '0',
-        '0',  '0',
-        '0',  'Z',
-        0x30, 0x21,
-        0x30, 0x1F,
-        0x30, 0x0A,
-        0x06, 0x01,
-        0x00, 0x04,
-        0x00, 0x04,
-        0x00, 0x02,
-        0x01, 0x42,
-        0x80, 0x00,
-        0x18, 0x0F,
-        '2',  '0',
-        '2',  '6',
-        '0',  '1',
-        '0',  '1',
-        '0',  '0',
-        '0',  '0',
-        '0',  '0',
-        'Z',
+    const Helper = struct {
+        fn appendTlv(out: *std.ArrayList(u8), alloc: Allocator, tag: u8, payload: []const u8) !void {
+            try out.append(alloc, tag);
+            if (payload.len < 128) {
+                try out.append(alloc, @intCast(payload.len));
+            } else if (payload.len < 256) {
+                try out.appendSlice(alloc, &.{ 0x81, @intCast(payload.len) });
+            } else {
+                try out.appendSlice(alloc, &.{ 0x82, @intCast(payload.len >> 8), @intCast(payload.len & 0xFF) });
+            }
+            try out.appendSlice(alloc, payload);
+        }
+
+        fn buildSignedOcsp(alloc: Allocator, serial: []const u8, statusTag: u8, keyPem: []const u8) ![]u8 {
+            const parsedKey = try keyMod.parsePrivateKeyPem(alloc, keyPem);
+            defer {
+                std.crypto.secureZero(u8, parsedKey.der);
+                alloc.free(parsedKey.der);
+            }
+            const scalar = try keyMod.parseEcPrivateScalar(alloc, parsedKey.der);
+            const EcdsaP256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+            const P256 = std.crypto.ecc.P256;
+            const kp = EcdsaP256.KeyPair{
+                .secret_key = try EcdsaP256.SecretKey.fromBytes(scalar),
+                .public_key = .{ .p = try P256.basePoint.mul(scalar, .big) },
+            };
+
+            var certIdInner: std.ArrayList(u8) = .empty;
+            defer certIdInner.deinit(alloc);
+            try appendTlv(&certIdInner, alloc, 0x06, &.{0x00});
+            try appendTlv(&certIdInner, alloc, 0x04, &.{});
+            try appendTlv(&certIdInner, alloc, 0x04, &.{});
+            try appendTlv(&certIdInner, alloc, 0x02, serial);
+            var certId: std.ArrayList(u8) = .empty;
+            defer certId.deinit(alloc);
+            try appendTlv(&certId, alloc, 0x30, certIdInner.items);
+
+            var singleInner: std.ArrayList(u8) = .empty;
+            defer singleInner.deinit(alloc);
+            try singleInner.appendSlice(alloc, certId.items);
+            try appendTlv(&singleInner, alloc, statusTag, &.{});
+            try appendTlv(&singleInner, alloc, 0x18, "20260101000000Z");
+            var single: std.ArrayList(u8) = .empty;
+            defer single.deinit(alloc);
+            try appendTlv(&single, alloc, 0x30, singleInner.items);
+
+            var responses: std.ArrayList(u8) = .empty;
+            defer responses.deinit(alloc);
+            try appendTlv(&responses, alloc, 0x30, single.items);
+
+            var tbsInner: std.ArrayList(u8) = .empty;
+            defer tbsInner.deinit(alloc);
+            try appendTlv(&tbsInner, alloc, 0x82, &.{ 1, 2, 3, 4 });
+            try appendTlv(&tbsInner, alloc, 0x18, "20260101000000Z");
+            try tbsInner.appendSlice(alloc, responses.items);
+            var tbs: std.ArrayList(u8) = .empty;
+            defer tbs.deinit(alloc);
+            try appendTlv(&tbs, alloc, 0x30, tbsInner.items);
+
+            const sig = try kp.sign(tbs.items, null);
+            var sigDerBuf: [EcdsaP256.Signature.der_encoded_length_max]u8 = undefined;
+            const sigDer = sig.toDer(&sigDerBuf);
+            var bitStrPayload: std.ArrayList(u8) = .empty;
+            defer bitStrPayload.deinit(alloc);
+            try bitStrPayload.append(alloc, 0x00);
+            try bitStrPayload.appendSlice(alloc, sigDer);
+
+            var sigAlgInner: std.ArrayList(u8) = .empty;
+            defer sigAlgInner.deinit(alloc);
+            try appendTlv(&sigAlgInner, alloc, 0x06, &.{ 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02 });
+
+            var basicInner: std.ArrayList(u8) = .empty;
+            defer basicInner.deinit(alloc);
+            try basicInner.appendSlice(alloc, tbs.items);
+            try appendTlv(&basicInner, alloc, 0x30, sigAlgInner.items);
+            try appendTlv(&basicInner, alloc, 0x03, bitStrPayload.items);
+            var basic: std.ArrayList(u8) = .empty;
+            defer basic.deinit(alloc);
+            try appendTlv(&basic, alloc, 0x30, basicInner.items);
+
+            var rbSeqInner: std.ArrayList(u8) = .empty;
+            defer rbSeqInner.deinit(alloc);
+            try appendTlv(&rbSeqInner, alloc, 0x06, &ocspMod.OID_ID_PKIX_OCSP_BASIC);
+            try appendTlv(&rbSeqInner, alloc, 0x04, basic.items);
+            var rbSeq: std.ArrayList(u8) = .empty;
+            defer rbSeq.deinit(alloc);
+            try appendTlv(&rbSeq, alloc, 0x30, rbSeqInner.items);
+
+            var respInner: std.ArrayList(u8) = .empty;
+            defer respInner.deinit(alloc);
+            try appendTlv(&respInner, alloc, 0x0A, &.{0x00});
+            try appendTlv(&respInner, alloc, 0xA0, rbSeq.items);
+            var out: std.ArrayList(u8) = .empty;
+            errdefer out.deinit(alloc);
+            try appendTlv(&out, alloc, 0x30, respInner.items);
+            return out.toOwnedSlice(alloc);
+        }
     };
-    var revokedOcsp = goodOcsp;
-    revokedOcsp[64] = 0x81; // [1] IMPLICIT -> revoked
+
+    var chain = try certMod.parseCertificateChainPem(a, testCertPem);
+    defer chain.deinit();
+    const leafSerial = chain.leaf().?.serialNumber().?;
+
+    const goodOcsp = try Helper.buildSignedOcsp(a, leafSerial, 0x80, testKeyPem);
+    defer a.free(goodOcsp);
+    const revokedOcsp = try Helper.buildSignedOcsp(a, leafSerial, 0x81, testKeyPem);
+    defer a.free(revokedOcsp);
+    const wrongSerialOcsp = try Helper.buildSignedOcsp(a, &.{0x42}, 0x80, testKeyPem);
+    defer a.free(wrongSerialOcsp);
+    const forgedOcsp = try a.dupe(u8, goodOcsp);
+    defer a.free(forgedOcsp);
+    forgedOcsp[forgedOcsp.len - 1] ^= 0xFF;
 
     // Valid RFC 6962 SCT list containing 1 SCT
     var sctList: [53]u8 = @splat(0);
@@ -2631,14 +2723,14 @@ test "tls.Client validates stapled OCSP response and SCT list over loopback" {
         }
     };
 
-    // 1. Valid OCSP staple + SCT accepted with requireOcspStaple = true
+    // 1. Valid signed OCSP staple + SCT accepted with requireOcspStaple = true
     {
         var listener = try tcp.Listener.bind(ctx.io, 0);
         defer listener.close(ctx.io);
         var srv = try serverMod.Server.init(a, ctx.io, .{
             .certificatePem = testCertPem,
             .privateKeyPem = testKeyPem,
-            .ocspResponseDer = &goodOcsp,
+            .ocspResponseDer = goodOcsp,
             .sctListBytes = &sctList,
         });
         defer srv.deinit();
@@ -2663,14 +2755,15 @@ test "tls.Client validates stapled OCSP response and SCT list over loopback" {
         try std.testing.expectEqualStrings("ok", reply[0..n]);
     }
 
-    // 2. Revoked OCSP staple rejected by client
-    {
+    // 2. Revoked, wrong-serial, and forged-signature OCSP staples rejected by client
+    const badSamples = [_][]const u8{ revokedOcsp, wrongSerialOcsp, forgedOcsp };
+    for (badSamples) |bad| {
         var listener = try tcp.Listener.bind(ctx.io, 0);
         defer listener.close(ctx.io);
         var srv = try serverMod.Server.init(a, ctx.io, .{
             .certificatePem = testCertPem,
             .privateKeyPem = testKeyPem,
-            .ocspResponseDer = &revokedOcsp,
+            .ocspResponseDer = bad,
         });
         defer srv.deinit();
         const th = try std.Thread.spawn(.{}, Acceptor.run, .{ &listener, ctx.io, &srv });

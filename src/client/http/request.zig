@@ -670,7 +670,10 @@ fn headerLinesWithAuth(
     defaultAcceptEncoding: ?[]const u8,
 ) ![][]const u8 {
     var lines: std.ArrayList([]const u8) = .empty;
-    errdefer lines.deinit(a);
+    errdefer {
+        for (lines.items) |l| a.free(l);
+        lines.deinit(a);
+    }
     var hasAcceptEncoding = false;
     var hasAuthorization = false;
     var hasCookie = false;
@@ -683,36 +686,46 @@ fn headerLinesWithAuth(
         if (std.ascii.eqlIgnoreCase(h.name, "user-agent")) hasUserAgent = true;
         if (std.ascii.eqlIgnoreCase(h.name, "content-type")) hasContentType = true;
         const l = try std.fmt.allocPrint(a, "{s}: {s}", .{ h.name, h.value });
+        errdefer a.free(l);
         try lines.append(a, l);
     }
     if (!hasUserAgent) {
         const l = try std.fmt.allocPrint(a, "User-Agent: httpx/{s}", .{versionInfo.defaultInfo.version});
+        errdefer a.free(l);
         try lines.append(a, l);
     }
     if (contentType) |ct| if (!hasContentType) {
         const l = try std.fmt.allocPrint(a, "Content-Type: {s}", .{ct});
+        errdefer a.free(l);
         try lines.append(a, l);
     };
     if (cookie) |c| if (!hasCookie) {
         const l = try std.fmt.allocPrint(a, "Cookie: {s}", .{c});
+        errdefer a.free(l);
         try lines.append(a, l);
     };
     if (!hasAuthorization) {
         if (bearerAuth) |tok| {
             const l = try std.fmt.allocPrint(a, "Authorization: Bearer {s}", .{tok});
+            errdefer a.free(l);
             try lines.append(a, l);
         } else if (basicAuth) |up| {
             const encLen = std.base64.standard.Encoder.calcSize(up.len);
             const b64 = try a.alloc(u8, encLen);
-            defer a.free(b64);
+            defer {
+                std.crypto.secureZero(u8, b64);
+                a.free(b64);
+            }
             _ = std.base64.standard.Encoder.encode(b64, up);
             const l = try std.fmt.allocPrint(a, "Authorization: Basic {s}", .{b64});
+            errdefer a.free(l);
             try lines.append(a, l);
         }
     }
     if (!hasAcceptEncoding) {
         const acceptEncoding = defaultAcceptEncoding orelse contentNegotiation.acceptEncodingValue();
         const l = try std.fmt.allocPrint(a, "Accept-Encoding: {s}", .{acceptEncoding});
+        errdefer a.free(l);
         try lines.append(a, l);
     }
     return lines.toOwnedSlice(a);
@@ -919,7 +932,7 @@ fn h3DoRequest(
 
     const t = tlsOpts orelse TlsOptions{};
 
-    const nowMs: u64 = @intCast(clockMod.millisNow(io));
+    const nowMs: u64 = @intCast(@max(0, clockMod.millisNow(io)));
     var sessionToResume: ?tlsSession.ClientSession = null;
     defer if (sessionToResume) |*s| s.deinit(a);
     const sessionPolicy = sessionPolicyFingerprint(t);
@@ -1084,10 +1097,10 @@ const BufferedStreamState = struct {
         self.allocator.destroy(self);
     }
 
-    fn getTrailers(ctx: *anyopaque, _: Allocator) anyerror!?[]const Header {
+    fn getTrailers(ctx: *anyopaque, a: Allocator) anyerror!?[]const Header {
         const self: *BufferedStreamState = @ptrCast(@alignCast(ctx));
         if (self.pos < self.data.len or self.trailers.len == 0) return null;
-        return self.trailers;
+        return try a.dupe(Header, self.trailers);
     }
 
     /// Builds a body source view over this buffered stream state.
@@ -1190,10 +1203,10 @@ const Http1StreamState = struct {
         }
     }
 
-    fn getTrailers(ctx: *anyopaque, _: Allocator) anyerror!?[]const Header {
+    fn getTrailers(ctx: *anyopaque, a: Allocator) anyerror!?[]const Header {
         const self: *Http1StreamState = @ptrCast(@alignCast(ctx));
         if (!self.done or self.trailers.items.len == 0) return null;
-        return self.trailers.items;
+        return try a.dupe(Header, self.trailers.items);
     }
 
     fn read(ctx: *anyopaque, buf: []u8) anyerror!usize {
@@ -1402,6 +1415,29 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
         activeTunnels.deinit(a);
     }
 
+    // Redirects replace the URL at most `maxRedirects` times. The original
+    // URL stays borrowed for the common single-request path so a plain GET
+    // performs no per-request URL allocation.
+    var currentUrlOwned: ?[]u8 = null;
+    defer if (currentUrlOwned) |owned| a.free(owned);
+    var currentUrl: []const u8 = req.url;
+
+    var redirects: u8 = 0;
+    var method = req.method;
+    var credentialsStripped = false;
+    var bodyStripped = false;
+    var redirectedHeaders: ?[]Header = null;
+    defer if (redirectedHeaders) |headers| a.free(headers);
+    var redirectState = RedirectState{
+        .currentUrl = &currentUrl,
+        .ownedUrl = &currentUrlOwned,
+        .redirects = &redirects,
+        .method = &method,
+        .credentialsStripped = &credentialsStripped,
+        .bodyStripped = &bodyStripped,
+        .redirectedHeaders = &redirectedHeaders,
+    };
+
     if (comptime !streaming) {
         const fastVer: HttpVersion = if (req.httpVersion == .auto) .http11 else req.httpVersion;
         if (fastVer == .http11 and !hasProxy and req.query.len == 0 and
@@ -1505,22 +1541,38 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                                     fTransport.writeAll(fastRaw) catch {
                                         fHandled = false;
                                     };
+                                    const canRetryStale = switch (req.method) {
+                                        .GET, .HEAD, .OPTIONS, .TRACE, .PUT, .DELETE => true,
+                                        .POST, .PATCH, .CONNECT => false,
+                                    };
                                     if (fHandled) {
                                         const responseLimit = @min(req.maxResponseSize orelse maxResponseBodySize, maxResponseBodySize);
                                         if (readFullResponseWithOptions(a, fTransport, req.method == .HEAD, .{ .allowLfLineEndings = req.allowLfLineEndings }, responseLimit, req.cancel)) |full| {
-                                            if (!(req.followRedirects and isRedirect(full.resp.status))) {
-                                                ingestSetCookies(req.cookieJar, fu.host, full.resp.headers);
-                                                var noTls: ?*tlsClientMod.Client.PooledTlsConn = null;
-                                                return finishPlain(req.pool, false, false, fu.host, fport, @splat(0), full, &fPooledOut, &noTls, fTransport, full.resp);
-                                            }
+                                            ingestSetCookies(req.cookieJar, fu.host, full.resp.headers);
                                             var tmpResp = full.resp;
-                                            tmpResp.deinit();
-                                            fHandled = false;
-                                        } else |_| {
-                                            // Fall through to full engine if stale pooled socket failed
+                                            var noTls: ?*tlsClientMod.Client.PooledTlsConn = null;
+                                            if (req.followRedirects and isRedirect(tmpResp.status)) {
+                                                if (full.reusable and semanticsMod.shouldKeepAlive(if (tmpResp.version == .http10) .http10 else .http11, tmpResp.headers)) {
+                                                    p.release(fu.host, fport, sock);
+                                                } else {
+                                                    var cSock = sock;
+                                                    cSock.close();
+                                                }
+                                                fPooledOut = true;
+                                                if (!(try applyRedirect(a, req, &fu, &tmpResp, &redirectState))) {
+                                                    return tmpResp;
+                                                }
+                                            } else {
+                                                return finishPlain(req.pool, false, false, fu.host, fport, @splat(0), full, &fPooledOut, &noTls, fTransport, tmpResp);
+                                            }
+                                        } else |readErr| {
                                             fPooledOut = true;
                                             var cSock = sock;
                                             cSock.close();
+                                            switch (readErr) {
+                                                Error.ReadFailed, Error.MalformedResponse => if (!canRetryStale) return readErr,
+                                                else => return readErr,
+                                            }
                                             fHandled = false;
                                         }
                                     }
@@ -1537,29 +1589,6 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
             }
         }
     }
-
-    // Redirects replace the URL at most `maxRedirects` times. The original
-    // URL stays borrowed for the common single-request path so a plain GET
-    // performs no per-request URL allocation.
-    var currentUrlOwned: ?[]u8 = null;
-    defer if (currentUrlOwned) |owned| a.free(owned);
-    var currentUrl: []const u8 = req.url;
-
-    var redirects: u8 = 0;
-    var method = req.method;
-    var credentialsStripped = false;
-    var bodyStripped = false;
-    var redirectedHeaders: ?[]Header = null;
-    defer if (redirectedHeaders) |headers| a.free(headers);
-    var redirectState = RedirectState{
-        .currentUrl = &currentUrl,
-        .ownedUrl = &currentUrlOwned,
-        .redirects = &redirects,
-        .method = &method,
-        .credentialsStripped = &credentialsStripped,
-        .bodyStripped = &bodyStripped,
-        .redirectedHeaders = &redirectedHeaders,
-    };
 
     while (true) {
         const u = uriMod.parse(currentUrl) catch return Error.InvalidUrl;
@@ -2052,13 +2081,18 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                         if (pInfo.username) |user| {
                             const pass = pInfo.password orelse "";
                             const creds = try std.fmt.allocPrint(a, "{s}:{s}", .{ user, pass });
-                            defer a.free(creds);
+                            defer {
+                                std.crypto.secureZero(u8, creds);
+                                a.free(creds);
+                            }
                             const encLen = std.base64.standard.Encoder.calcSize(creds.len);
                             const enc = try a.alloc(u8, encLen);
-                            errdefer a.free(enc);
+                            defer {
+                                std.crypto.secureZero(u8, enc);
+                                a.free(enc);
+                            }
                             _ = std.base64.standard.Encoder.encode(enc, creds);
                             authHeader = try std.fmt.allocPrint(a, "Proxy-Authorization: Basic {s}\r\n", .{enc});
-                            a.free(enc);
                         }
                         const connectReq = if (authHeader) |ah|
                             try std.fmt.allocPrint(a, "CONNECT {s}:{d} HTTP/1.1\r\nHost: {s}:{d}\r\n{s}\r\n", .{ connectHost, port, connectHost, port, ah })
@@ -2066,14 +2100,19 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                             try std.fmt.allocPrint(a, "CONNECT {s}:{d} HTTP/1.1\r\nHost: {s}:{d}\r\n\r\n", .{ connectHost, port, connectHost, port });
                         defer a.free(connectReq);
                         s.writeAll(connectReq) catch return Error.WriteFailed;
-                        var connectResp: [512]u8 = undefined;
+                        var connectResp: [4096]u8 = undefined;
                         var readLen: usize = 0;
+                        var hdrEnd: ?usize = null;
                         while (readLen < connectResp.len) {
                             const n = s.read(connectResp[readLen..]) catch return Error.ReadFailed;
                             if (n == 0) return Error.ConnectFailed;
                             readLen += n;
-                            if (std.mem.indexOf(u8, connectResp[0..readLen], "\r\n\r\n")) |_| break;
+                            if (std.mem.indexOf(u8, connectResp[0..readLen], "\r\n\r\n")) |idx| {
+                                hdrEnd = idx + 4;
+                                break;
+                            }
                         }
+                        if (hdrEnd == null or readLen != hdrEnd.?) return Error.ConnectFailed;
                         if (readLen < 12 or !std.mem.startsWith(u8, connectResp[0..readLen], "HTTP/1.") or !std.mem.eql(u8, connectResp[9..12], "200")) {
                             if (readLen >= 12 and std.mem.startsWith(u8, connectResp[0..readLen], "HTTP/1.") and std.mem.eql(u8, connectResp[9..12], "407")) {
                                 return Error.ProxyAuthRequired;
@@ -2178,7 +2217,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
             // Resumption offer from the client's session cache (origin
             // lane). The cache hands out an owned duplicate; it is freed
             // once the handshake consumed it.
-            const nowMs: u64 = @intCast(clockMod.millisNow(io));
+            const nowMs: u64 = @intCast(@max(0, clockMod.millisNow(io)));
             const sessionPolicy = sessionPolicyFingerprint(tlsOptsH2);
             var offered: ?tlsSession.ClientSession = if (req.sessionCache) |sc|
                 sc.getWithAlpnPolicy(hostCopy[0..hl], port, nowMs, "h2", sessionPolicy)
@@ -2218,7 +2257,6 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
             };
             if (box.conn.alpn() != .h2) {
                 box.conn.deinit();
-                box.sock.close();
                 a.destroy(box);
                 return Error.AlpnNegotiationFailed;
             }
@@ -2328,14 +2366,22 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                 .createdAtMs = clockMod.millisNow(io),
             };
             pooledOut = true; // pt.sock now owns tcpSock
-            errdefer {
+            var ptTransferred = false;
+            errdefer if (!ptTransferred) {
                 pt.sock.close();
                 a.destroy(pt);
-            }
+            };
             const wantNative = resolvedVer != .http2;
             const h1Alpn = [_]alpnMod.Protocol{if (resolvedVer == .http10) .@"http/1.0" else .@"http/1.1"};
             const h1SessionPolicy = sessionPolicyFingerprint(opts);
             const h1NowMs: i64 = clockMod.millisNow(io);
+            const h1NowU64: u64 = @intCast(@max(0, h1NowMs));
+            const h1AlpnWire: []const u8 = if (resolvedVer == .http10) "http/1.0" else "http/1.1";
+            var offered13: ?tlsSession.ClientSession = if (req.sessionCache) |sc|
+                sc.getWithAlpnPolicy(hostCopy[0..hl], port, h1NowU64, h1AlpnWire, h1SessionPolicy)
+            else
+                null;
+            defer if (offered13) |*s| s.deinit(a);
             var offered12: ?tls12Client.ClientSession = if (req.tls12SessionCache) |sc12|
                 sc12.getWithPolicy(hostCopy[0..hl], port, h1NowMs, h1SessionPolicy)
             else
@@ -2348,12 +2394,20 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                 .clientCertPem = opts.clientCertPem,
                 .clientKeyPem = opts.clientKeyPem,
                 .alpn = if (wantNative) &h1Alpn else null,
+                .session = if (offered13) |*s| s else null,
                 .tls12Session = if (offered12) |*s| s else null,
-                .captureSession = req.tls12SessionCache != null,
+                .captureSession = req.sessionCache != null or req.tls12SessionCache != null,
                 .allowTruncation = opts.allowTruncation,
             }) catch |err| {
                 return mapNativeTlsError(err);
             };
+            if (req.sessionCache) |sc| {
+                if (pt.conn.takeCapturedSession()) |captured13| {
+                    var owned13 = captured13;
+                    defer owned13.deinit(a);
+                    sc.putWithPolicy(hostCopy[0..hl], port, &owned13, h1SessionPolicy);
+                }
+            }
             if (req.tls12SessionCache) |sc12| {
                 if (pt.conn.takeCapturedTls12Session()) |captured12| {
                     var owned12 = captured12;
@@ -2361,6 +2415,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                     sc12.putWithPolicy(hostCopy[0..hl], port, &owned12, h1SessionPolicy);
                 }
             }
+            ptTransferred = true;
             pooledTlsBox = pt;
             transport = .{ .tls = &pt.conn };
             if (wantNative) {
@@ -2508,13 +2563,14 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
 
             const headers = a.alloc(Header, blkHeader.count) catch return Error.OutOfMemory;
             var headerCount: usize = 0;
-            errdefer {
+            var headersOwned = true;
+            errdefer if (headersOwned) {
                 for (headers[0..headerCount]) |h| {
                     a.free(h.name);
                     a.free(h.value);
                 }
                 a.free(headers);
-            }
+            };
             for (fields[0..blkHeader.count], 0..) |f, i| {
                 const hname = a.dupe(u8, f.name) catch return Error.OutOfMemory;
                 const hvalue = a.dupe(u8, f.value) catch {
@@ -2534,9 +2590,11 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                     .headers = headers,
                     .body = try a.alloc(u8, 0),
                 };
+                headersOwned = false;
                 if (try applyRedirect(a, req, &u, &tempResp, &redirectState)) {
                     continue;
                 }
+                headersOwned = true;
                 a.free(tempResp.body);
             }
 
@@ -3191,7 +3249,6 @@ fn readFullResponseWithOptions(
         }, .reusable = respHead.statusCode != 101 and headSlice.len == headEnd };
     }
 
-    if (headSlice.len - headEnd > maxSize) return Error.ResponseTooLarge;
     if (framing.framing == .contentLength) {
         const clen = framing.length;
         if (clen > maxSize) return Error.ResponseTooLarge;
@@ -3217,6 +3274,7 @@ fn readFullResponseWithOptions(
             }, .reusable = already.len == clen };
         }
     }
+    if (headSlice.len - headEnd > maxSize) return Error.ResponseTooLarge;
 
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(a);
@@ -3678,8 +3736,17 @@ fn filterRedirectHeaders(a: Allocator, hdrs: []const Header, stripCredentials: b
 
 /// Resolves Location against the previous URL (RFC 3986 Section 5),
 /// including dot-segment removal (RFC 3986 Section 5.2.4).
+fn hasUriScheme(s: []const u8) bool {
+    if (s.len == 0 or !std.ascii.isAlphabetic(s[0])) return false;
+    for (s[1..], 1..) |c, i| {
+        if (c == ':') return i > 0;
+        if (!(std.ascii.isAlphanumeric(c) or c == '+' or c == '-' or c == '.')) return false;
+    }
+    return false;
+}
+
 fn resolveLocation(a: Allocator, baseUrl: []const u8, loc: []const u8) ![]u8 {
-    if (std.mem.indexOf(u8, loc, "://") != null) return a.dupe(u8, loc);
+    if (hasUriScheme(loc)) return a.dupe(u8, loc);
     const base = try uriMod.parse(baseUrl);
 
     // Network-path references inherit the scheme but replace the authority.
@@ -5005,4 +5072,40 @@ test "Response.json owns decoded values until deinit" {
     const decoded = try response.json(T);
     try std.testing.expectEqualStrings("alice", decoded.name);
     response.deinit();
+}
+
+test "resolveLocation ignores scheme delimiters inside query strings" {
+    const a = std.testing.allocator;
+    const got = try resolveLocation(a, "https://example.com/login", "/callback?next=http://other.example/x");
+    defer a.free(got);
+    try std.testing.expectEqualStrings("https://example.com/callback?next=http://other.example/x", got);
+}
+
+test "readFullResponseWithOptions allows pipelined bytes past Content-Length within maxSize" {
+    const MockConn = struct {
+        wire: []const u8,
+        fn read(self: *@This(), dest: []u8) !usize {
+            const n = @min(dest.len, self.wire.len);
+            @memcpy(dest[0..n], self.wire[0..n]);
+            self.wire = self.wire[n..];
+            return n;
+        }
+    };
+    const a = std.testing.allocator;
+    var conn = MockConn{ .wire = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabcDEFGH" };
+    var full = try readFullResponseWithOptions(a, &conn, false, .{}, 4, null);
+    defer full.resp.deinit();
+    try std.testing.expectEqualStrings("abc", full.resp.body);
+    try std.testing.expect(!full.reusable);
+}
+
+test "headerLinesWithAuth cleans up on allocation failure" {
+    const Ctx = struct {
+        fn run(alloc: Allocator) !void {
+            const lines = try headerLinesWithAuth(alloc, &.{.{ .name = "X-One", .value = "1" }}, "text/plain", "a=b", "user:pass", null, null);
+            for (lines) |l| alloc.free(l);
+            alloc.free(lines);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Ctx.run, .{});
 }

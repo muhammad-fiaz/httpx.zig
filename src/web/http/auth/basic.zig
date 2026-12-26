@@ -51,7 +51,9 @@ pub fn parse(headerValue: []const u8, decoded: []u8) ParseError!Credentials {
 pub fn encodeHeaderValue(buf: []u8, username: []const u8, password: []const u8) []const u8 {
     const prefix = "Basic ";
     if (buf.len < prefix.len) return "";
+    if (std.mem.indexOfScalar(u8, username, ':') != null) return "";
     var payloadBuf: [512]u8 = undefined;
+    defer std.crypto.secureZero(u8, &payloadBuf);
     const payload = std.fmt.bufPrint(&payloadBuf, "{s}:{s}", .{ username, password }) catch return "";
     const enc = std.base64.standard.Encoder;
     const encLen = enc.calcSize(payload.len);
@@ -111,4 +113,9 @@ test "verify is exact and safe on empty input" {
     try std.testing.expect(verify(.{ .username = "u", .password = "p" }, "u", "p"));
     try std.testing.expect(!verify(.{ .username = "u", .password = "x" }, "u", "p"));
     try std.testing.expect(!verify(.{ .username = "", .password = "" }, "u", "p"));
+}
+
+test "encodeHeaderValue rejects colon in username" {
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings("", encodeHeaderValue(&buf, "alice:admin", "pw"));
 }

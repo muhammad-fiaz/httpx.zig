@@ -57,6 +57,9 @@ pub fn removeHeaderProtection(
     key: if (cipher == .aes) [16]u8 else [32]u8,
 ) u8 {
     const sampleOff = pnOffset + 4;
+    if (pnLen > 4 or pnOffset > hdr.len or pnLen > hdr.len - pnOffset or sampleOff > hdr.len or hdr.len - sampleOff < 16) {
+        return hdr[0];
+    }
     var sample: [16]u8 = undefined;
     @memcpy(&sample, hdr[sampleOff..][0..16]);
 
@@ -260,15 +263,16 @@ pub fn pnEncodingLen(pn: u64, largestAcked: u64) usize {
     return 1;
 }
 
-/// Reconstructs the full packet number from truncated form.
+/// Reconstructs the full packet number from truncated form without overflow.
 pub fn reconstructPn(expectedPn: u64, truncated: u64, pnLen: usize) u64 {
+    if (pnLen == 0 or pnLen > 4) return truncated;
     const bits: u6 = @intCast(pnLen * 8);
     const win = @as(u64, 1) << bits;
     const hwin = win / 2;
     const mask = win - 1;
-    const candidate = (expectedPn & ~mask) | truncated;
-    if (candidate +| hwin <= expectedPn) return candidate + win;
-    if (candidate > expectedPn + hwin and candidate >= win) return candidate - win;
+    const candidate = (expectedPn & ~mask) | (truncated & mask);
+    if (candidate +| hwin <= expectedPn and candidate <= std.math.maxInt(u64) - win) return candidate + win;
+    if (candidate > expectedPn +| hwin and candidate >= win) return candidate - win;
     return candidate;
 }
 
@@ -302,10 +306,11 @@ pub fn retryIntegrityTag(
     // NOTE: called once per Retry; allocation-free path uses a fixed cap.
     var pseudoBuf: [1500]u8 = undefined;
     var len: usize = 0;
-    pseudoBuf[len] = @intCast(odcid.len);
+    const odcidLen = @min(odcid.len, 20);
+    pseudoBuf[len] = @intCast(odcidLen);
     len += 1;
-    @memcpy(pseudoBuf[len..][0..odcid.len], odcid);
-    len += odcid.len;
+    @memcpy(pseudoBuf[len..][0..odcidLen], odcid[0..odcidLen]);
+    len += odcidLen;
     const bodyLen = @min(retryPacketNoTag.len, pseudoBuf.len - len);
     @memcpy(pseudoBuf[len..][0..bodyLen], retryPacketNoTag[0..bodyLen]);
     len += bodyLen;
@@ -450,4 +455,10 @@ test "packet number enters the nonce in network byte order" {
 
     // The same packet number must always produce the same nonce.
     try std.testing.expectEqualSlices(u8, &n1, &buildNonce(&iv, 1));
+}
+
+test "reconstructPn handles near-maxInt(u64) without overflow" {
+    const nearMax = std.math.maxInt(u64) - 2;
+    const got = reconstructPn(nearMax, nearMax & 0xFF, 1);
+    try std.testing.expectEqual(nearMax, got);
 }

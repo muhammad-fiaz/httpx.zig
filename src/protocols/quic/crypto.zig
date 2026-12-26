@@ -340,10 +340,12 @@ pub fn retryIntegrityTag(version: u32, odcid: []const u8, retryPacket: []const u
     else
         .{ 0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb };
     var aad: [1 + 20 + 1500]u8 = undefined;
-    const n = 1 + odcid.len + retryPacket.len;
-    aad[0] = @intCast(odcid.len);
-    @memcpy(aad[1..][0..odcid.len], odcid);
-    @memcpy(aad[1 + odcid.len ..][0..retryPacket.len], retryPacket);
+    const odcidLen = @min(odcid.len, 20);
+    const bodyLen = @min(retryPacket.len, 1500);
+    const n = 1 + odcidLen + bodyLen;
+    aad[0] = @intCast(odcidLen);
+    @memcpy(aad[1..][0..odcidLen], odcid[0..odcidLen]);
+    @memcpy(aad[1 + odcidLen ..][0..bodyLen], retryPacket[0..bodyLen]);
     var tag: [16]u8 = undefined;
     var empty: [0]u8 = .{};
     std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(&empty, &tag, &.{}, aad[0..n], nonce, key);

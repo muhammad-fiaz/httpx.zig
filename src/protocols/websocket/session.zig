@@ -208,6 +208,7 @@ pub const Session = struct {
 
     fn sendData(self: *Session, kind: MessageKind, data: []const u8) Error!void {
         if (self.closed or self.closeSent) return error.NotOpen;
+        if (data.len > self.config.maxMsgBytes) return error.MessageTooLarge;
         var payload = data;
         var compressed: ?[]u8 = null;
         defer if (compressed) |buf| self.allocator.free(buf);
@@ -217,6 +218,7 @@ pub const Session = struct {
             payload = compressed.?;
             rsv1 = true;
         }
+        if (payload.len > self.config.maxFrame) return error.FrameTooLarge;
         const opcode: Opcode = if (kind == .text) .text else .binary;
         try self.writeFrame(opcode, payload, true, rsv1);
     }
@@ -259,8 +261,8 @@ pub const Session = struct {
     pub fn setTimeouts(self: *Session, readMs: u32, writeMs: u32) void {
         self.config.readMs = readMs;
         self.config.writeMs = writeMs;
-        self.transport.setReadTimeoutMs(readMs);
-        self.transport.setWriteTimeoutMs(writeMs);
+        self.stream.setReadTimeoutMs(readMs);
+        self.stream.setWriteTimeoutMs(writeMs);
     }
 
     /// Sends a ping with an optional payload (at most 125 bytes).
@@ -438,13 +440,13 @@ pub const Session = struct {
                     if (header.fin) {
                         return try self.finishMessage(kind, payload, header.rsv1);
                     }
+                    if (payload.len > self.config.maxMsgBytes) {
+                        return self.fail(1009, "message too large", error.MessageTooLarge);
+                    }
                     self.fragKind = kind;
                     self.fragCompressed = header.rsv1;
                     self.fragData.clearRetainingCapacity();
                     self.fragData.appendSlice(self.allocator, payload) catch return error.OutOfMemory;
-                    if (self.fragData.items.len > self.config.maxMsgBytes) {
-                        return self.fail(1009, "message too large", error.MessageTooLarge);
-                    }
                 },
                 .continuation => {
                     const kind = self.fragKind orelse {
@@ -698,4 +700,25 @@ test "close accepts an empty status code and rejects oversized close reasons" {
     try std.testing.expectEqual(@as(usize, 0), longSink.out.items.len);
     const badUtf8 = [_]u8{ 0xff, 0xfe };
     try std.testing.expectError(error.InvalidUtf8, longSession.close(1000, &badUtf8));
+}
+
+test "setTimeouts updates session config and sendData enforces maxMsgBytes and maxFrame" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var sink = TestSink{ .allocator = a };
+    defer sink.deinit();
+    var session = try Session.init(a, io, sink.stream(), .{
+        .maxMsgBytes = 8,
+        .maxFrame = 6,
+        .closeMs = 0,
+    }, .{ .role = .server });
+    defer session.deinit();
+
+    session.setTimeouts(1234, 5678);
+    try std.testing.expectEqual(@as(u32, 1234), session.config.readMs);
+    try std.testing.expectEqual(@as(u32, 5678), session.config.writeMs);
+    try std.testing.expectError(error.MessageTooLarge, session.sendText("123456789"));
+    try std.testing.expectError(error.FrameTooLarge, session.sendText("1234567"));
+    try session.sendText("123456");
+    try std.testing.expectEqual(@as(usize, 8), sink.out.items.len);
 }

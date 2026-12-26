@@ -283,6 +283,12 @@ pub const Stream = struct {
         if (!self.blocked or self.failed or self.done) return;
         self.blocked = false;
         self.parse();
+        self.compactConsumed();
+        if (self.done or self.failed) {
+            self.buf.deinit(self.allocator);
+            self.buf = .empty;
+            self.off = 0;
+        }
     }
 
     fn fail(self: *Stream, code: H3Error) void {

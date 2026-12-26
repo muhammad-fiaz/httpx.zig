@@ -44,10 +44,12 @@ pub const RecordCipher = enum {
 
 /// Maximum plaintext per record (RFC 8446 Section 5.1).
 pub const maxRecordPlaintext = 1 << 14;
+/// Maximum expansion of TLSInnerPlaintext (content type + zero padding, RFC 8446 §5.2).
+pub const maxRecordExpansion = 256;
 /// Overhead: AEAD tag (16) + content type (1).
 pub const maxRecordOverhead = 17;
-/// Maximum record on wire: 5-byte header + plaintext + overhead.
-pub const maxRecordWire = 5 + maxRecordPlaintext + maxRecordOverhead;
+/// Maximum record on wire: 5-byte header + plaintext + RFC 8446 §5.2 expansion + tag.
+pub const maxRecordWire = 5 + maxRecordPlaintext + maxRecordExpansion + 16;
 
 /// Result of encoding a record.
 pub const EncodedRecord = struct {
@@ -104,21 +106,9 @@ pub fn encodeRecord(
     var tag: [16]u8 = undefined;
 
     switch (cipher) {
-        .aes128Gcm => {
-            var k16: [16]u8 = undefined;
-            @memcpy(&k16, key[0..16]);
-            Aes128Gcm.encrypt(ciphertext[0..total], &tag, inner[0..total], &header, nonce, k16);
-        },
-        .aes256Gcm => {
-            var k32: [32]u8 = undefined;
-            @memcpy(&k32, key[0..32]);
-            Aes256Gcm.encrypt(ciphertext[0..total], &tag, inner[0..total], &header, nonce, k32);
-        },
-        .chacha20Poly1305 => {
-            var k32: [32]u8 = undefined;
-            @memcpy(&k32, key[0..32]);
-            ChaCha20Poly1305.encrypt(ciphertext[0..total], &tag, inner[0..total], &header, nonce, k32);
-        },
+        .aes128Gcm => Aes128Gcm.encrypt(ciphertext[0..total], &tag, inner[0..total], &header, nonce, key[0..16].*),
+        .aes256Gcm => Aes256Gcm.encrypt(ciphertext[0..total], &tag, inner[0..total], &header, nonce, key[0..32].*),
+        .chacha20Poly1305 => ChaCha20Poly1305.encrypt(ciphertext[0..total], &tag, inner[0..total], &header, nonce, key[0..32].*),
     }
 
     // Assemble: header + ciphertext + tag
@@ -158,7 +148,7 @@ pub fn decodeRecord(
     const legacyMinor = header[2];
     if (legacyMajor != 3 or legacyMinor != 3) return error.InvalidRecordVersion;
     if (recordLen < cipher.tagLen()) return error.RecordTooShort;
-    if (recordLen > maxRecordPlaintext + 1 + cipher.tagLen()) return error.RecordTooLarge;
+    if (recordLen > maxRecordPlaintext + maxRecordExpansion + cipher.tagLen()) return error.RecordTooLarge;
     if (wire.len < 5 + recordLen) return error.RecordTooShort;
 
     const encLen = recordLen - cipher.tagLen();
@@ -183,24 +173,12 @@ pub fn decodeRecord(
 
     // Decrypt with selected cipher
     switch (cipher) {
-        .aes128Gcm => {
-            var k16: [16]u8 = undefined;
-            @memcpy(&k16, key[0..16]);
-            Aes128Gcm.decrypt(outBuf[0..encLen], ciphertext, tag.*, header, nonce, k16) catch
-                return error.DecryptionFailed;
-        },
-        .aes256Gcm => {
-            var k32: [32]u8 = undefined;
-            @memcpy(&k32, key[0..32]);
-            Aes256Gcm.decrypt(outBuf[0..encLen], ciphertext, tag.*, header, nonce, k32) catch
-                return error.DecryptionFailed;
-        },
-        .chacha20Poly1305 => {
-            var k32: [32]u8 = undefined;
-            @memcpy(&k32, key[0..32]);
-            ChaCha20Poly1305.decrypt(outBuf[0..encLen], ciphertext, tag.*, header, nonce, k32) catch
-                return error.DecryptionFailed;
-        },
+        .aes128Gcm => Aes128Gcm.decrypt(outBuf[0..encLen], ciphertext, tag.*, header, nonce, key[0..16].*) catch
+            return error.DecryptionFailed,
+        .aes256Gcm => Aes256Gcm.decrypt(outBuf[0..encLen], ciphertext, tag.*, header, nonce, key[0..32].*) catch
+            return error.DecryptionFailed,
+        .chacha20Poly1305 => ChaCha20Poly1305.decrypt(outBuf[0..encLen], ciphertext, tag.*, header, nonce, key[0..32].*) catch
+            return error.DecryptionFailed,
     }
 
     // Last byte(s) handling: strip trailing zeros (padding per RFC 8446 Section 5.4)
@@ -433,4 +411,27 @@ test "regression: tls x509 der certificate parsing" {
         std.mem.writeInt(u16, derBuf[2..4], @intCast(len - 4), .big);
         _ = certMod.X509Certificate.parseDer(derBuf[0..len]) catch {};
     }
+}
+
+test "decodeRecord accepts RFC 8446 padded record up to maxRecordPlaintext + 256" {
+    const key: [16]u8 = @splat(0x33);
+    const iv: [12]u8 = @splat(0x44);
+    const innerLen: usize = maxRecordPlaintext + 2; // plaintext + type + 1 padding zero
+    var inner: [innerLen]u8 = @splat(0);
+    inner[0] = 'x';
+    inner[maxRecordPlaintext] = @backingInt(ContentType.application_data);
+    inner[maxRecordPlaintext + 1] = 0; // trailing padding zero
+
+    var wire: [5 + innerLen + 16]u8 = undefined;
+    wire[0] = @backingInt(ContentType.application_data);
+    wire[1] = 3;
+    wire[2] = 3;
+    std.mem.writeInt(u16, wire[3..5], @intCast(innerLen + 16), .big);
+    Aes128Gcm.encrypt(wire[5..][0..innerLen], wire[5 + innerLen ..][0..16], &inner, wire[0..5], iv, key);
+
+    var out: [innerLen]u8 = undefined;
+    const dec = try decodeRecord(&wire, &out, 0, &key, &iv, .aes128Gcm);
+    try std.testing.expectEqual(ContentType.application_data, dec.contentType);
+    try std.testing.expectEqual(@as(usize, maxRecordPlaintext), dec.plaintext.len);
+    try std.testing.expectEqual(@as(u8, 'x'), dec.plaintext[0]);
 }

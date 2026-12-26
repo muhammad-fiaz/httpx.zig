@@ -79,6 +79,7 @@ pub const StreamCompressor = struct {
     allocator: Allocator,
     algorithm: Algorithm,
     config: Config,
+    maxInputBytes: usize = common.MAX_DECOMPRESSED_SIZE,
     input: std.ArrayList(u8) = .empty,
 
     /// Initializes a streaming compressor for `algorithm`.
@@ -95,6 +96,8 @@ pub const StreamCompressor = struct {
     /// Appends an input chunk to the compression stream.
     pub fn write(self: *StreamCompressor, chunk: []const u8) Error!void {
         if (chunk.len == 0) return;
+        const nextLen = std.math.add(usize, self.input.items.len, chunk.len) catch return Error.DecompressedTooLarge;
+        if (nextLen > self.maxInputBytes) return Error.DecompressedTooLarge;
         self.input.appendSlice(self.allocator, chunk) catch return Error.OutOfMemory;
     }
 
@@ -114,6 +117,7 @@ pub const StreamDecompressor = struct {
     allocator: Allocator,
     algorithm: Algorithm,
     maxOutputBytes: usize,
+    maxInputBytes: usize = common.MAX_DECOMPRESSED_SIZE,
     input: std.ArrayList(u8) = .empty,
 
     /// Initializes a bounded streaming decompressor for `algorithm`.
@@ -133,6 +137,8 @@ pub const StreamDecompressor = struct {
     /// Appends a compressed chunk to the decompression stream.
     pub fn write(self: *StreamDecompressor, chunk: []const u8) Error!void {
         if (chunk.len == 0) return;
+        const nextLen = std.math.add(usize, self.input.items.len, chunk.len) catch return Error.DecompressedTooLarge;
+        if (nextLen > self.maxInputBytes) return Error.DecompressedTooLarge;
         self.input.appendSlice(self.allocator, chunk) catch return Error.OutOfMemory;
     }
 
@@ -238,4 +244,19 @@ fn compressAllocationFailureImpl(allocator: Allocator) !void {
 
 test "compression propagates allocation failure without leaking" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, compressAllocationFailureImpl, .{});
+}
+
+test "StreamCompressor and StreamDecompressor enforce maxInputBytes" {
+    const a = std.testing.allocator;
+    var sc = try StreamCompressor.init(a, .gzip, .{});
+    defer sc.deinit();
+    sc.maxInputBytes = 8;
+    try sc.write("1234");
+    try std.testing.expectError(Error.DecompressedTooLarge, sc.write("56789"));
+
+    var sd = StreamDecompressor.init(a, .gzip, 64);
+    defer sd.deinit();
+    sd.maxInputBytes = 8;
+    try sd.write("1234");
+    try std.testing.expectError(Error.DecompressedTooLarge, sd.write("56789"));
 }

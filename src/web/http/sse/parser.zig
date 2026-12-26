@@ -254,17 +254,31 @@ pub fn parseAll(allocator: Allocator, stream: []const u8) ParseError![]Event {
     const Collector = struct {
         a: Allocator,
         list: *std.ArrayList(Event),
+        err: ?ParseError = null,
 
         fn onEvent(ctx: *@This(), ev: Event) void {
-            const ownedData = ctx.a.dupe(u8, ev.data) catch return;
+            if (ctx.err != null) return;
+            const ownedData = ctx.a.dupe(u8, ev.data) catch {
+                ctx.err = error.OutOfMemory;
+                return;
+            };
             const ownedType = if (!std.mem.eql(u8, ev.eventType, "message"))
                 ctx.a.dupe(u8, ev.eventType) catch {
                     ctx.a.free(ownedData);
+                    ctx.err = error.OutOfMemory;
                     return;
                 }
             else
                 "message";
-            const ownedId = if (ev.id) |id| ctx.a.dupe(u8, id) catch null else null;
+            const ownedId = if (ev.id) |id|
+                ctx.a.dupe(u8, id) catch {
+                    ctx.a.free(ownedData);
+                    if (!std.mem.eql(u8, ownedType, "message")) ctx.a.free(ownedType);
+                    ctx.err = error.OutOfMemory;
+                    return;
+                }
+            else
+                null;
 
             ctx.list.append(ctx.a, .{
                 .eventType = ownedType,
@@ -275,12 +289,14 @@ pub fn parseAll(allocator: Allocator, stream: []const u8) ParseError![]Event {
                 ctx.a.free(ownedData);
                 if (!std.mem.eql(u8, ownedType, "message")) ctx.a.free(ownedType);
                 if (ownedId) |id| ctx.a.free(id);
+                ctx.err = error.OutOfMemory;
             };
         }
     };
 
     var collector = Collector{ .a = allocator, .list = &events };
     try parser.feed(stream, &collector, Collector.onEvent);
+    if (collector.err) |e| return e;
 
     return events.toOwnedSlice(allocator);
 }

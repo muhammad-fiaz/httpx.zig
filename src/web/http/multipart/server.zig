@@ -303,6 +303,7 @@ pub fn streamSaveFiles(
 
                         const count = save_counter.fetchAdd(1, .monotonic);
                         const base = try std.fmt.allocPrint(allocator, "{s}{d}-{s}", .{ options.prefix, count, safe });
+                        errdefer allocator.free(base);
 
                         const f = try dir.createFile(io, base, .{ .exclusive = true, .truncate = false });
                         currentFile = f;
@@ -317,10 +318,10 @@ pub fn streamSaveFiles(
                 .partData => |chunk| {
                     defer allocator.free(chunk);
                     if (currentFile) |cf| {
-                        currentSize += chunk.len;
-                        if (options.max_size > 0 and currentSize > options.max_size) {
+                        if (options.max_size > 0 and chunk.len > options.max_size -| currentSize) {
                             return Error.FileTooLarge;
                         }
+                        currentSize +|= chunk.len;
                         try cf.writeStreamingAll(io, chunk);
                     }
                 },
@@ -348,7 +349,7 @@ pub fn streamSaveFiles(
             }
         }
 
-        if (eof and sp.state == .closed) break;
+        if (eof) break;
     }
 
     return saved.toOwnedSlice(allocator);

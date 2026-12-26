@@ -155,31 +155,57 @@ pub const Jar = struct {
     }
 
     /// Loads cookies from a JSON document previously created by `exportJson`.
+    /// Entries are validated using the same RFC 6265 / domain-policy rules as
+    /// `setFromHeader`; invalid, expired, or disallowed entries are skipped.
     pub fn importJson(self: *Jar, jsonBytes: []const u8) !void {
         var parsed = try std.json.parseFromSlice(SerializedJar, self.allocator, jsonBytes, .{
             .ignore_unknown_fields = true,
         });
         defer parsed.deinit();
 
+        const now = clock.millisNow(self.io);
         self.mu.lock();
         defer self.mu.unlock();
         for (parsed.value.cookies) |sc| {
-            if (self.cookies.items.len >= self.maxCookies) break;
             const ss: SameSite = if (std.ascii.eqlIgnoreCase(sc.sameSite, "strict"))
                 .strict
             else if (std.ascii.eqlIgnoreCase(sc.sameSite, "none"))
                 .none
+            else if (std.ascii.eqlIgnoreCase(sc.sameSite, "lax"))
+                .lax
             else
-                .lax;
+                continue;
+            if (sc.name.len == 0 or sc.domain.len == 0 or sc.path.len == 0 or sc.path[0] != '/') continue;
+            var nameOk = true;
+            for (sc.name) |ch| {
+                if (!parseMod.isTokenChar(ch)) {
+                    nameOk = false;
+                    break;
+                }
+            }
+            if (!nameOk) continue;
+            if (!validCookieValue(sc.value)) continue;
+            if (ss == .none and !sc.secure) continue;
+            const dom = if (sc.domain[0] == '.') sc.domain[1..] else sc.domain;
+            if (dom.len == 0) continue;
+            if (!sc.hostOnly) {
+                const policy = self.domainPolicy orelse continue;
+                if (!policy(dom, dom)) continue;
+            }
+            if (sc.expiresMs) |exp| {
+                if (now >= exp) continue;
+            }
+
             const nameOwned = try self.allocator.dupe(u8, sc.name);
             errdefer self.allocator.free(nameOwned);
             const valOwned = try self.allocator.dupe(u8, sc.value);
             errdefer self.allocator.free(valOwned);
-            const domOwned = try self.allocator.dupe(u8, sc.domain);
+            const domOwned = try self.allocator.dupe(u8, dom);
             errdefer self.allocator.free(domOwned);
             const pathOwned = try self.allocator.dupe(u8, sc.path);
             errdefer self.allocator.free(pathOwned);
-            try self.cookies.append(self.allocator, .{
+
+            const entry = CookieEntry{
                 .name = nameOwned,
                 .value = valOwned,
                 .domain = domOwned,
@@ -189,7 +215,30 @@ pub const Jar = struct {
                 .secure = sc.secure,
                 .httpOnly = sc.httpOnly,
                 .sameSite = ss,
-            });
+            };
+
+            var replaced = false;
+            for (self.cookies.items, 0..) |*existing, i| {
+                if (std.mem.eql(u8, existing.name, sc.name) and
+                    std.ascii.eqlIgnoreCase(existing.domain, dom) and
+                    std.mem.eql(u8, existing.path, sc.path))
+                {
+                    self.freeCookieFields(existing.name, existing.value, existing.domain, existing.path);
+                    self.cookies.items[i] = entry;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (replaced) continue;
+            if (self.cookies.items.len >= self.maxCookies) {
+                self.freeCookieFields(nameOwned, valOwned, domOwned, pathOwned);
+                break;
+            }
+            var insertAt: usize = 0;
+            while (insertAt < self.cookies.items.len and
+                self.cookies.items[insertAt].path.len >= entry.path.len) : (insertAt += 1)
+            {}
+            try self.cookies.insert(self.allocator, insertAt, entry);
         }
     }
 
@@ -670,4 +719,27 @@ test "SameSite=None requires Secure" {
     try std.testing.expectEqual(@as(usize, 1), restored.cookies.items.len);
     try std.testing.expectEqualStrings("secure", restored.cookies.items[0].name);
     try std.testing.expectEqualStrings("1", restored.cookies.items[0].value);
+}
+
+test "importJson enforces validation, domain policy, expiry, dedup, and path order" {
+    var jar = Jar.init(std.testing.allocator, std.Io.Threaded.global_single_threaded.io(), .{});
+    defer jar.deinit();
+    const json =
+        \\{"version":1,"cookies":[
+        \\  {"name":"bad;name","value":"1","domain":"example.com","path":"/","hostOnly":true,"secure":false,"sameSite":"lax"},
+        \\  {"name":"badval","value":"a; b","domain":"example.com","path":"/","hostOnly":true,"secure":false,"sameSite":"lax"},
+        \\  {"name":"nonesec","value":"1","domain":"example.com","path":"/","hostOnly":true,"secure":false,"sameSite":"none"},
+        \\  {"name":"domblocked","value":"1","domain":"example.com","path":"/","hostOnly":false,"secure":false,"sameSite":"lax"},
+        \\  {"name":"relpath","value":"1","domain":"example.com","path":"admin","hostOnly":true,"secure":false,"sameSite":"lax"},
+        \\  {"name":"expired","value":"1","domain":"example.com","path":"/","expiresMs":1,"hostOnly":true,"secure":false,"sameSite":"lax"},
+        \\  {"name":"badss","value":"1","domain":"example.com","path":"/","hostOnly":true,"secure":false,"sameSite":"weird"},
+        \\  {"name":"k","value":"short","domain":"example.com","path":"/","hostOnly":true,"secure":false,"sameSite":"lax"},
+        \\  {"name":"k","value":"long","domain":"example.com","path":"/api","hostOnly":true,"secure":false,"sameSite":"lax"},
+        \\  {"name":"k","value":"short2","domain":"example.com","path":"/","hostOnly":true,"secure":false,"sameSite":"lax"}
+        \\]}
+    ;
+    try jar.importJson(json);
+    try std.testing.expectEqual(@as(usize, 2), jar.cookies.items.len);
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("k=long; k=short2", jar.cookieHeader("example.com", "/api/v1", false, &buf).?);
 }

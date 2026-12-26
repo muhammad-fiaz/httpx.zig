@@ -1195,13 +1195,25 @@ pub const Router = struct {
         var freedPtrs = std.AutoHashMap(?*anyopaque, void).init(self.allocator);
         defer freedPtrs.deinit();
 
-        for (self.routes.items) |entry| {
+        for (self.routes.items, 0..) |entry, idx| {
             self.allocator.free(entry.path);
             if (entry.ownsMiddleware) self.allocator.free(entry.middleware);
             if (entry.userData != null and entry.deinitData != null) {
-                if (!freedPtrs.contains(entry.userData)) {
+                var alreadyFreed = freedPtrs.contains(entry.userData);
+                if (!alreadyFreed) {
+                    freedPtrs.put(entry.userData, {}) catch {
+                        // Fall back to linear scan when tracking map allocation fails
+                        // so shared userData pointers are never double-freed on OOM.
+                        for (self.routes.items[0..idx]) |prev| {
+                            if (prev.userData == entry.userData and prev.deinitData != null) {
+                                alreadyFreed = true;
+                                break;
+                            }
+                        }
+                    };
+                }
+                if (!alreadyFreed) {
                     entry.deinitData.?(entry.userData);
-                    freedPtrs.put(entry.userData, {}) catch {};
                 }
             }
         }

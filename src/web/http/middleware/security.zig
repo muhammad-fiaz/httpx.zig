@@ -76,11 +76,15 @@ fn matchOriginWildcard(pattern: []const u8, origin: []const u8) bool {
     if (origin.len < prefix.len + suffix.len) return false;
     if (!std.ascii.startsWithIgnoreCase(origin, prefix)) return false;
     if (!std.ascii.endsWithIgnoreCase(origin, suffix)) return false;
+    const mid = origin[prefix.len .. origin.len - suffix.len];
+    // Wildcard spans stay inside the authority host/port and cannot cross URL delimiters.
+    for (mid) |c| {
+        if (c == '/' or c == '?' or c == '#' or c == '@' or c <= 0x20 or c == 0x7F) return false;
+    }
     // A trailing `:*` wildcard matches only a numeric port, not arbitrary text.
     if (suffix.len == 0 and prefix.len > 0 and prefix[prefix.len - 1] == ':') {
-        const port = origin[prefix.len..];
-        if (port.len == 0) return false;
-        for (port) |c| if (!std.ascii.isDigit(c)) return false;
+        if (mid.len == 0) return false;
+        for (mid) |c| if (!std.ascii.isDigit(c)) return false;
     }
     return true;
 }
@@ -160,6 +164,8 @@ test "cors wildcard and regex pattern origin matching" {
     try std.testing.expect(isOriginAllowed(cfg, "http://localhost:8080"));
     try std.testing.expect(!isOriginAllowed(cfg, "https://evil.com"));
     try std.testing.expect(!isOriginAllowed(cfg, "https://example.org"));
+    try std.testing.expect(!isOriginAllowed(cfg, "https://evil.com?.example.com"));
+    try std.testing.expect(!isOriginAllowed(cfg, "https://user@evil.com/.example.com"));
 
     // Regex pattern matching via isOriginAllowedAlloc
     try std.testing.expect(isOriginAllowedAlloc(cfg, a, "https://app-42.internal.net"));
@@ -370,8 +376,23 @@ pub fn csrfMiddleware(ctx: *Context, next: NextFn) anyerror!Response {
     return csrfMiddlewareConfig(ctx, next, .{});
 }
 
+fn safeCookieAttr(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| {
+        if (c == ';' or c == '\r' or c == '\n' or c == 0) return false;
+    }
+    return true;
+}
+
 /// Applies CSRF validation to a request using `cfg` and calls `next`.
 pub fn csrfMiddlewareConfig(ctx: *Context, next: NextFn, cfg: CsrfConfig) anyerror!Response {
+    if (!safeCookieAttr(cfg.cookieName) or !safeCookieAttr(cfg.cookiePath) or !safeCookieAttr(cfg.cookieSameSite)) {
+        return Response{
+            .status = 500,
+            .contentType = mediaTypeMod.textPlainUtf8,
+            .body = "Invalid CSRF configuration",
+        };
+    }
     const isSafe = switch (ctx.method) {
         .GET, .HEAD, .OPTIONS, .TRACE => true,
         else => false,
@@ -430,6 +451,22 @@ pub fn csrfMiddlewareConfig(ctx: *Context, next: NextFn, cfg: CsrfConfig) anyerr
 
 test "middleware pipeline execution and headers" {
     const a = std.testing.allocator;
+    {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var ctx = Context{
+            .allocator = arena.allocator(),
+            .io = std.Io.Threaded.global_single_threaded.io(),
+            .method = .GET,
+        };
+        const nextFn = struct {
+            fn handle(_: *Context) anyerror!Response {
+                return .{ .status = 200, .body = "ok" };
+            }
+        }.handle;
+        const resp = try csrfMiddlewareConfig(&ctx, nextFn, .{ .cookiePath = "/; Secure\r\nX-Evil: 1" });
+        try std.testing.expectEqual(@as(u16, 500), resp.status);
+    }
     var router = routerMod.Router.init(a, .{});
     defer router.deinit();
 
