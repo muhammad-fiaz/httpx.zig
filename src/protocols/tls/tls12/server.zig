@@ -18,6 +18,7 @@ const Ed25519 = std.crypto.sign.Ed25519;
 const alpnMod = @import("../common/alpn.zig");
 const certMod = @import("../common/certificate.zig");
 const keyMod = @import("../common/key.zig");
+const keylogMod = @import("../common/keylog.zig");
 const rsaMod = @import("../common/rsa.zig");
 const verifyMod = @import("../common/verification.zig");
 const trustStoreMod = @import("../common/trust.zig");
@@ -35,6 +36,7 @@ pub const Error = error{
     TlsRecordError,
     UnsupportedProtocol,
     UnsupportedCipher,
+    RenegotiationRejected,
     PrivateKeyInvalid,
     MissingCertificate,
     ClientCertificateRequired,
@@ -101,6 +103,8 @@ pub const AcceptOptions = struct {
     certificatePem: []const u8,
     privateKeyPem: []const u8,
     alpn: []const alpnMod.Protocol = &alpnMod.DEFAULT_TCP_PREFERENCE,
+    customAlpn: []const []const u8 = &.{},
+    curves: []const cipher.NamedCurve = &cipher.DEFAULT_CURVES,
     clientAuth: ClientAuthMode = .disabled,
     clientCaPem: ?[]const u8 = null,
     sessionStore: ?*SessionStore = null,
@@ -113,6 +117,10 @@ pub const AcceptOptions = struct {
     /// When true, sets RFC 8446 §4.1.3 `DOWNGRD\x01` in ServerHello.random[24..32].
     tls13Enabled: bool = true,
     allowTruncation: bool = false,
+    ocspResponseDer: ?[]const u8 = null,
+    sctListBytes: ?[]const u8 = null,
+    keyLogFile: ?[]const u8 = null,
+    keyLogCallback: ?keylogMod.KeyLogCallback = null,
 };
 
 const RawRecord = struct { ct: rec.ContentType, fragment: []u8 };
@@ -174,6 +182,8 @@ pub const Connection = struct {
     socket: *tcp.Socket,
     keys: cipher.TrafficKeys,
     negotiatedAlpn: ?alpnMod.Protocol = null,
+    negotiatedAlpnRawBuf: [255]u8 = @splat(0),
+    negotiatedAlpnRawLen: u8 = 0,
     serverName: ?[]u8 = null,
     resumed: bool = false,
     extendedMasterSecret: bool = false,
@@ -188,6 +198,18 @@ pub const Connection = struct {
 
     pub fn alpn(self: *const Connection) ?alpnMod.Protocol {
         return self.negotiatedAlpn;
+    }
+
+    pub fn alpnRaw(self: *const Connection) ?[]const u8 {
+        return if (self.negotiatedAlpnRawLen > 0) self.negotiatedAlpnRawBuf[0..self.negotiatedAlpnRawLen] else null;
+    }
+
+    fn sendEncryptedAlert(self: *Connection, level: u8, desc: u8) void {
+        var wireBuf: [rec.maxWireLen]u8 = undefined;
+        const alertPayload = [_]u8{ level, desc };
+        const wire = rec.seal(.alert, &alertPayload, self.txSeq, self.keys.serverKeySlice(), self.keys.serverIvSlice(), self.keys.suite, &wireBuf) catch return;
+        self.txSeq +|= 1;
+        self.socket.writeAll(wire) catch {};
     }
 
     pub fn deinit(self: *Connection) void {
@@ -261,6 +283,13 @@ pub const Connection = struct {
                         return 0;
                     }
                     return error.TlsRecordError;
+                },
+                .handshake => {
+                    // Reject client-initiated mid-connection renegotiation (ClientHello)
+                    // with fatal `no_renegotiation` (100) per RFC 5246 / RFC 5746.
+                    self.sendEncryptedAlert(2, 100);
+                    self.closed = true;
+                    return error.RenegotiationRejected;
                 },
                 else => return error.TlsHandshakeFailed,
             }
@@ -394,7 +423,24 @@ pub fn acceptWithClientHello(
     };
     defer ch.deinit();
     const suite = ch.selectedSuite orelse return error.UnsupportedCipher;
-    const selectedAlpn = if (ch.alpnList.len > 0) selectAlpn(ch.alpnList, opts.alpn) else null;
+    const selectedCustomAlpn: ?[]const u8 = if (ch.alpnList.len > 0 and opts.customAlpn.len > 0)
+        alpnMod.negotiateServerWire(opts.customAlpn, ch.alpnList)
+    else
+        null;
+    const selectedAlpn: ?alpnMod.Protocol = if (selectedCustomAlpn) |nm|
+        alpnMod.Protocol.fromWire(nm)
+    else if (ch.alpnList.len > 0 and opts.customAlpn.len == 0)
+        selectAlpn(ch.alpnList, opts.alpn)
+    else
+        null;
+    const selectedAlpnWire: []const u8 = selectedCustomAlpn orelse if (selectedAlpn) |p| p.wireName() else "";
+    var alpnRawBuf: [255]u8 = @splat(0);
+    var alpnRawLen: u8 = 0;
+    if (selectedAlpnWire.len > 0) {
+        const cl = @min(selectedAlpnWire.len, alpnRawBuf.len);
+        @memcpy(alpnRawBuf[0..cl], selectedAlpnWire[0..cl]);
+        alpnRawLen = @intCast(cl);
+    }
     transcript.update(chMsg.raw);
     if (keepRaw) rawTranscript.appendSlice(allocator, chMsg.raw) catch return error.OutOfMemory;
 
@@ -419,10 +465,7 @@ pub fn acceptWithClientHello(
             if (keys.open(blob, nowMs)) |opened_val| {
                 var opened = opened_val;
                 defer std.crypto.secureZero(u8, &opened.masterSecret);
-                const alpnMatches = if (selectedAlpn) |proto|
-                    std.mem.eql(u8, proto.wireName(), opened.alpnName())
-                else
-                    opened.alpnLen == 0;
+                const alpnMatches = std.mem.eql(u8, selectedAlpnWire, opened.alpnName());
                 if (opened.suite == suite and opened.extendedMasterSecret == usedEms and alpnMatches) {
                     resumeMasterOpt = opened.masterSecret;
                     if (ch.sessionIdLen > 0) {
@@ -453,6 +496,7 @@ pub fn acceptWithClientHello(
             .sessionId = resumedSid,
             .suite = suite,
             .alpn = selectedAlpn,
+            .customAlpn = selectedCustomAlpn,
             .extendedMasterSecret = usedEms,
             .renegotiationInfo = ch.renegotiationInfo,
             .sessionTicket = resumeRenewTicket,
@@ -471,7 +515,7 @@ pub fn acceptWithClientHello(
                 master,
                 suite,
                 usedEms,
-                if (selectedAlpn) |proto| proto.wireName() else "",
+                selectedAlpnWire,
                 nowMs,
                 opts.ticketLifetimeSecs,
             ) catch return error.TlsHandshakeFailed;
@@ -481,6 +525,7 @@ pub fn acceptWithClientHello(
             try writeHandshakeRecord(socket, nstMsg);
         }
 
+        keylogMod.emit(io, opts.keyLogFile, opts.keyLogCallback, .CLIENT_RANDOM, ch.random, &master);
         var keys = ks.deriveKeyBlock(suite, master, ch.random, serverRandom);
         errdefer keys.zero();
 
@@ -527,6 +572,8 @@ pub fn acceptWithClientHello(
             .socket = socket,
             .keys = keys,
             .negotiatedAlpn = selectedAlpn,
+            .negotiatedAlpnRawBuf = alpnRawBuf,
+            .negotiatedAlpnRawLen = alpnRawLen,
             .serverName = sniOwned,
             .resumed = true,
             .extendedMasterSecret = usedEms,
@@ -549,15 +596,21 @@ pub fn acceptWithClientHello(
         break :blk &newSid;
     } else &.{};
 
+    const sendOcsp = ch.requestsOcsp and opts.ocspResponseDer != null;
+    const sendSct: ?[]const u8 = if (ch.requestsSct) opts.sctListBytes else null;
+
     // 2. ServerHello
     const shMsg = hs.encodeServerHello(allocator, .{
         .random = serverRandom,
         .sessionId = issuedSid,
         .suite = suite,
         .alpn = selectedAlpn,
+        .customAlpn = selectedCustomAlpn,
         .extendedMasterSecret = usedEms,
         .renegotiationInfo = ch.renegotiationInfo,
         .sessionTicket = issueTicket,
+        .statusRequest = sendOcsp,
+        .sctList = sendSct,
     }) catch return error.OutOfMemory;
     defer allocator.free(shMsg);
     transcript.update(shMsg);
@@ -571,14 +624,37 @@ pub fn acceptWithClientHello(
     if (keepRaw) rawTranscript.appendSlice(allocator, certMsg) catch return error.OutOfMemory;
     try writeHandshakeRecord(socket, certMsg);
 
+    // 3b. Optional CertificateStatus (OCSP stapling, RFC 6066 §8)
+    if (sendOcsp) {
+        const csMsg = hs.encodeCertificateStatus(allocator, opts.ocspResponseDer.?) catch return error.OutOfMemory;
+        defer allocator.free(csMsg);
+        transcript.update(csMsg);
+        if (keepRaw) rawTranscript.appendSlice(allocator, csMsg) catch return error.OutOfMemory;
+        try writeHandshakeRecord(socket, csMsg);
+    }
+
     // 4. ECDHE keypair + ServerKeyExchange
-    const curve: cipher.NamedCurve = if (ch.supportsX25519 or !ch.supportsP256) .x25519 else .secp256r1;
+    const curve: cipher.NamedCurve = blkCurve: {
+        const pref = if (opts.curves.len > 0) opts.curves else &cipher.DEFAULT_CURVES;
+        const anyOffered = ch.supportsX25519 or ch.supportsP256 or ch.supportsP384;
+        if (!anyOffered) break :blkCurve pref[0];
+        for (pref) |c| {
+            switch (c) {
+                .x25519 => if (ch.supportsX25519) break :blkCurve .x25519,
+                .secp256r1 => if (ch.supportsP256) break :blkCurve .secp256r1,
+                .secp384r1 => if (ch.supportsP384) break :blkCurve .secp384r1,
+            }
+        }
+        return error.TlsHandshakeFailed;
+    };
     var xSecret: [32]u8 = undefined;
     var pScalar: [32]u8 = undefined;
+    var p384Scalar: [48]u8 = undefined;
     defer std.crypto.secureZero(u8, &xSecret);
     defer std.crypto.secureZero(u8, &pScalar);
+    defer std.crypto.secureZero(u8, &p384Scalar);
 
-    var serverPubBuf: [65]u8 = undefined;
+    var serverPubBuf: [97]u8 = undefined;
     var serverPubLen: usize = 0;
     switch (curve) {
         .x25519 => {
@@ -597,9 +673,16 @@ pub fn acceptWithClientHello(
             @memcpy(serverPubBuf[0..65], &sec1);
             serverPubLen = 65;
         },
+        .secp384r1 => {
+            io.randomSecure(&p384Scalar) catch return error.TlsHandshakeFailed;
+            const pt = P384.basePoint.mul(p384Scalar, .big) catch return error.TlsHandshakeFailed;
+            const sec1 = pt.toUncompressedSec1();
+            @memcpy(serverPubBuf[0..97], &sec1);
+            serverPubLen = 97;
+        },
     }
 
-    var paramsBuf: [4 + 65]u8 = undefined;
+    var paramsBuf: [4 + 97]u8 = undefined;
     paramsBuf[0] = 3;
     std.mem.writeInt(u16, paramsBuf[1..3], @backingInt(curve), .big);
     paramsBuf[3] = @intCast(serverPubLen);
@@ -611,7 +694,7 @@ pub fn acceptWithClientHello(
     var skeSigAlg: u16 = cipher.sigAlgEcdsaP256Sha256;
     var skeSig: []const u8 = undefined;
     if (rsaKey) |*rk| {
-        var signed: [32 + 32 + 4 + 65]u8 = undefined;
+        var signed: [32 + 32 + 4 + 97]u8 = undefined;
         @memcpy(signed[0..32], &ch.random);
         @memcpy(signed[32..64], &serverRandom);
         @memcpy(signed[64..][0..params.len], params);
@@ -642,7 +725,7 @@ pub fn acceptWithClientHello(
             skeSig = sigBuf[0..n];
         } else return error.TlsHandshakeFailed;
     } else if (edKpOpt) |edKp| {
-        var signed: [32 + 32 + 4 + 65]u8 = undefined;
+        var signed: [32 + 32 + 4 + 97]u8 = undefined;
         @memcpy(signed[0..32], &ch.random);
         @memcpy(signed[32..64], &serverRandom);
         @memcpy(signed[64..][0..params.len], params);
@@ -742,29 +825,44 @@ pub fn acceptWithClientHello(
     transcript.update(nextMsg.raw);
     if (keepRaw) rawTranscript.appendSlice(allocator, nextMsg.raw) catch return error.OutOfMemory;
 
-    var pms: [32]u8 = undefined;
-    defer std.crypto.secureZero(u8, &pms);
+    var pmsBuf: [48]u8 = undefined;
+    defer std.crypto.secureZero(u8, &pmsBuf);
+    var pmsLen: usize = 32;
     switch (curve) {
         .x25519 => {
             if (peerPub.len != 32) return error.TlsHandshakeFailed;
-            pms = X25519.scalarmult(xSecret, peerPub[0..32].*) catch return error.TlsHandshakeFailed;
+            const ss = X25519.scalarmult(xSecret, peerPub[0..32].*) catch return error.TlsHandshakeFailed;
+            @memcpy(pmsBuf[0..32], &ss);
+            pmsLen = 32;
         },
         .secp256r1 => {
             if (peerPub.len != 65 or peerPub[0] != 0x04) return error.TlsHandshakeFailed;
             const peerPt = P256.fromSec1(peerPub) catch return error.TlsHandshakeFailed;
             const sharedPt = peerPt.mul(pScalar, .big) catch return error.TlsHandshakeFailed;
-            pms = sharedPt.affineCoordinates().x.toBytes(.big);
+            const ss = sharedPt.affineCoordinates().x.toBytes(.big);
+            @memcpy(pmsBuf[0..32], &ss);
+            pmsLen = 32;
+        },
+        .secp384r1 => {
+            if (peerPub.len != 97 or peerPub[0] != 0x04) return error.TlsHandshakeFailed;
+            const peerPt = P384.fromSec1(peerPub) catch return error.TlsHandshakeFailed;
+            const sharedPt = peerPt.mul(p384Scalar, .big) catch return error.TlsHandshakeFailed;
+            const ss = sharedPt.affineCoordinates().x.toBytes(.big);
+            @memcpy(pmsBuf[0..48], &ss);
+            pmsLen = 48;
         },
     }
+    const pms = pmsBuf[0..pmsLen];
 
     var master = if (usedEms)
         (if (suite.usesSha384())
-            ks.deriveExtendedMasterSecret(suite, &pms, &transcript.finish384())
+            ks.deriveExtendedMasterSecret(suite, pms, &transcript.finish384())
         else
-            ks.deriveExtendedMasterSecret(suite, &pms, &transcript.finish256()))
+            ks.deriveExtendedMasterSecret(suite, pms, &transcript.finish256()))
     else
-        ks.deriveMasterSecret(suite, &pms, ch.random, serverRandom);
+        ks.deriveMasterSecret(suite, pms, ch.random, serverRandom);
     defer std.crypto.secureZero(u8, &master);
+    keylogMod.emit(io, opts.keyLogFile, opts.keyLogCallback, .CLIENT_RANDOM, ch.random, &master);
 
     // 9. Client CertificateVerify (mTLS)
     if (clientLeafDer) |leafBytes| {
@@ -875,7 +973,7 @@ pub fn acceptWithClientHello(
             master,
             suite,
             usedEms,
-            if (selectedAlpn) |proto| proto.wireName() else "",
+            selectedAlpnWire,
             nowMs,
             opts.ticketLifetimeSecs,
         ) catch return error.TlsHandshakeFailed;
@@ -920,6 +1018,8 @@ pub fn acceptWithClientHello(
         .socket = socket,
         .keys = keys,
         .negotiatedAlpn = selectedAlpn,
+        .negotiatedAlpnRawBuf = alpnRawBuf,
+        .negotiatedAlpnRawLen = alpnRawLen,
         .serverName = sniOwned,
         .resumed = false,
         .extendedMasterSecret = usedEms,

@@ -42,8 +42,11 @@ pub const AlpnProtocol = common.alpn.Protocol;
 
 // Module aliases for clean facade access without exposing internal layout.
 pub const alpn = common.alpn;
+pub const certCompress = common.certCompress;
 pub const certificate = common.certificate;
 pub const key = common.key;
+pub const keylog = common.keylog;
+pub const KeyLogCallback = common.keylog.KeyLogCallback;
 pub const ocsp = common.ocsp;
 pub const pkcs12 = common.pkcs12;
 pub const sct = common.sct;

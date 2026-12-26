@@ -193,13 +193,34 @@ pub const ReplayCache = struct {
     /// window (RFC 8446 Section 8.2: anti-replay covers the ticket
     /// validity, not just the clock-skew window).
     pub fn setTicketRetention(self: *ReplayCache, createdMs: u64, lifetimeSecs: u32) void {
+        self.mu.lock();
+        defer self.mu.unlock();
         const lifetimeMs: u64 = @as(u64, lifetimeSecs) * 1000 + @as(u64, @intCast(ticketSkewMs));
-        self.ticketExpiryMs = createdMs + lifetimeMs;
+        self.ticketExpiryMs = createdMs +| lifetimeMs;
+    }
+
+    /// Atomically checks and records a 0-RTT token using the ticket's own
+    /// retention window (`createdMs + lifetimeSecs + skew`), avoiding any
+    /// cross-connection race on shared `ReplayCache` instances.
+    pub fn checkAndRecordWithRetention(
+        self: *ReplayCache,
+        id: []const u8,
+        nowMs: u64,
+        createdMs: u64,
+        lifetimeSecs: u32,
+    ) bool {
+        const lifetimeMs: u64 = @as(u64, lifetimeSecs) * 1000 + @as(u64, @intCast(ticketSkewMs));
+        const expiryMs = createdMs +| lifetimeMs;
+        return self.checkAndRecordInternal(id, nowMs, expiryMs);
     }
 
     /// Returns true if the token is fresh and recorded; returns false if replay is detected
     /// or if the cache is full (fail closed).
     pub fn checkAndRecord(self: *ReplayCache, id: []const u8, nowMs: u64) bool {
+        return self.checkAndRecordInternal(id, nowMs, null);
+    }
+
+    fn checkAndRecordInternal(self: *ReplayCache, id: []const u8, nowMs: u64, explicitExpiryMs: ?u64) bool {
         var h = std.crypto.hash.sha2.Sha256.init(.{});
         h.update(id);
         const digest = h.finalResult();
@@ -231,7 +252,7 @@ pub const ReplayCache = struct {
         }
 
         // 4. Record entry
-        const expiryMs = self.ticketExpiryMs orelse (nowMs + self.windowMs);
+        const expiryMs = explicitExpiryMs orelse self.ticketExpiryMs orelse (nowMs + self.windowMs);
         self.entries.append(self.allocator, .{
             .idHash = digest,
             .seenAtMs = nowMs,
@@ -438,6 +459,7 @@ pub const ClientSession = struct {
 pub const TicketKeys = struct {
     current: [32]u8,
     previous: ?[32]u8 = null,
+    additionalKeys: []const [32]u8 = &.{},
 
     /// Generates a fresh sealing key from OS entropy. Fails rather than
     /// falling back to a software PRNG: a predictable key would let

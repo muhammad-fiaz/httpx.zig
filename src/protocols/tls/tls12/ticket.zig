@@ -20,10 +20,11 @@ const magic = "HT12";
 const alpnMax: usize = 16;
 
 /// Server-side keys used to seal and open RFC 5077 tickets.
-/// `previous` keeps tickets valid across one key rotation.
+/// Encrypts with `current`; decrypts with `current`, `previous`, or any key in `additionalKeys`.
 pub const TicketKeys = struct {
     current: [32]u8,
     previous: ?[32]u8 = null,
+    additionalKeys: []const [32]u8 = &.{},
 
     /// Generates fresh ticket keys from OS entropy.
     pub fn generate(io: std.Io) !TicketKeys {
@@ -123,6 +124,15 @@ pub const TicketKeys = struct {
             verified = true;
             break;
         }
+        if (!verified) {
+            for (self.additionalKeys) |base| {
+                var key = deriveKey(base);
+                defer std.crypto.secureZero(u8, &key);
+                ChaCha20Poly1305.decrypt(&plain, ct, tag, &.{}, nonce, key) catch continue;
+                verified = true;
+                break;
+            }
+        }
         if (!verified) return error.InvalidTicket;
         if (!std.mem.eql(u8, plain[0..4], magic)) return error.InvalidTicket;
 
@@ -182,4 +192,10 @@ test "TLS 1.2 ticket seal/open, tamper detection, expiry, and key rotation" {
     try std.testing.expectEqualSlices(u8, &master, &reopened.masterSecret);
     keys.rotate(@splat(0x33));
     try std.testing.expectError(error.InvalidTicket, keys.open(&blob, 1_000_000 + 1000));
+
+    // Additional decryption keys allow multi-key rotation windows.
+    const extra = [_][32]u8{@splat(0x11)};
+    keys.additionalKeys = &extra;
+    const reopenedExtra = try keys.open(&blob, 1_000_000 + 1000);
+    try std.testing.expectEqualSlices(u8, &master, &reopenedExtra.masterSecret);
 }

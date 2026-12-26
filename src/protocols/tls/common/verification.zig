@@ -72,6 +72,70 @@ pub fn verifyServerChain(
     };
 }
 
+/// Walks the ASN.1 DER X.509 Certificate structure and returns the raw
+/// `SubjectPublicKeyInfo` SEQUENCE TLV bytes for RFC 7469 SPKI pinning.
+pub fn extractSpkiDer(certDer: []const u8) TlsError![]const u8 {
+    // Certificate ::= SEQUENCE { tbsCertificate TBSCertificate, ... }
+    var pos: usize = 0;
+    if (pos >= certDer.len or certDer[pos] != 0x30) return TlsError.InvalidCertificate;
+    pos += 1;
+    const certLen = derLen(certDer, &pos) orelse return TlsError.InvalidCertificate;
+    if (pos + certLen > certDer.len) return TlsError.InvalidCertificate;
+
+    // TBSCertificate ::= SEQUENCE { [0] version OPTIONAL, serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo, ... }
+    if (pos >= certDer.len or certDer[pos] != 0x30) return TlsError.InvalidCertificate;
+    pos += 1;
+    const tbsLen = derLen(certDer, &pos) orelse return TlsError.InvalidCertificate;
+    const tbsEnd = pos + tbsLen;
+    if (tbsEnd > certDer.len) return TlsError.InvalidCertificate;
+
+    // Optional [0] EXPLICIT version (tag 0xA0)
+    if (pos < tbsEnd and certDer[pos] == 0xA0) {
+        pos += 1;
+        const vLen = derLen(certDer, &pos) orelse return TlsError.InvalidCertificate;
+        pos += vLen;
+    }
+
+    // Skip 5 required fields: serialNumber, signature, issuer, validity, subject
+    for (0..5) |_| {
+        if (pos >= tbsEnd) return TlsError.InvalidCertificate;
+        pos += 1; // tag
+        const flen = derLen(certDer, &pos) orelse return TlsError.InvalidCertificate;
+        if (pos + flen > tbsEnd) return TlsError.InvalidCertificate;
+        pos += flen;
+    }
+
+    // Field 6: subjectPublicKeyInfo SEQUENCE
+    const spkiStart = pos;
+    if (pos >= tbsEnd or certDer[pos] != 0x30) return TlsError.InvalidCertificate;
+    pos += 1;
+    const spkiLen = derLen(certDer, &pos) orelse return TlsError.InvalidCertificate;
+    const spkiEnd = pos + spkiLen;
+    if (spkiEnd > tbsEnd) return TlsError.InvalidCertificate;
+    return certDer[spkiStart..spkiEnd];
+}
+
+/// Computes the SHA-256 hash of a DER X.509 certificate's `SubjectPublicKeyInfo`.
+pub fn spkiSha256(certDer: []const u8) TlsError![32]u8 {
+    const spki = try extractSpkiDer(certDer);
+    var digest: [32]u8 = undefined;
+    crypto.hash.sha2.Sha256.hash(spki, &digest, .{});
+    return digest;
+}
+
+/// Enforces SPKI SHA-256 pinning against a presented certificate chain.
+/// Passes when `pins` is empty or any certificate in `ders` matches any pin.
+pub fn verifySpkiPin(ders: []const []const u8, pins: []const [32]u8) TlsError!void {
+    if (pins.len == 0) return;
+    for (ders) |der| {
+        const hash = spkiSha256(der) catch continue;
+        for (pins) |pin| {
+            if (crypto.timing_safe.eql([32]u8, hash, pin)) return;
+        }
+    }
+    return TlsError.CertificateUntrusted;
+}
+
 /// Validates whether a DNS pattern matches a target hostname per RFC 6125.
 pub fn matchDnsPattern(pattern: []const u8, hostname: []const u8) bool {
     if (pattern.len == 0 or hostname.len == 0) return false;
@@ -376,4 +440,17 @@ test "system trust store loads without crashing the verifier" {
         return;
     };
     try ts.loadSystemTrust(); // second call is a cached no-op
+}
+
+test "SPKI SHA-256 pinning matches valid pin and rejects mismatch" {
+    const a = std.testing.allocator;
+    var chain = try certMod.parseCertificateChainPem(a, localhostCertPem);
+    defer chain.deinit();
+
+    const pin = try spkiSha256(chain.certs[0]);
+    try verifySpkiPin(chain.certs, &.{pin});
+
+    var wrongPin = pin;
+    wrongPin[0] ^= 0xff;
+    try std.testing.expectError(TlsError.CertificateUntrusted, verifySpkiPin(chain.certs, &.{wrongPin}));
 }

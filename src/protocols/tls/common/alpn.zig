@@ -132,6 +132,43 @@ pub fn buildList(allocator: Allocator, protocols: []const Protocol) ![]u8 {
     return out;
 }
 
+/// Serializes arbitrary ALPN protocol wire names into an ALPN list body.
+pub fn buildCustomList(allocator: Allocator, names: []const []const u8) ![]u8 {
+    var size: usize = 0;
+    for (names) |n| {
+        if (n.len == 0 or n.len > MAX_PROTOCOL_NAME_LENGTH) return Error.ListTooLarge;
+        size = std.math.add(usize, size, 1 + n.len) catch return Error.ListTooLarge;
+        if (size > MAX_LIST_LENGTH) return Error.ListTooLarge;
+    }
+    var out = try allocator.alloc(u8, size);
+    var pos: usize = 0;
+    for (names) |n| {
+        out[pos] = @intCast(n.len);
+        pos += 1;
+        @memcpy(out[pos..][0..n.len], n);
+        pos += n.len;
+    }
+    return out;
+}
+
+/// Server-side negotiation over arbitrary wire ALPN names (server preference wins).
+pub fn negotiateServerWire(ours: []const []const u8, theirsWire: []const []const u8) ?[]const u8 {
+    for (ours) |candidate| {
+        for (theirsWire) |offered| {
+            if (std.mem.eql(u8, candidate, offered)) return candidate;
+        }
+    }
+    return null;
+}
+
+/// Client-side validation over arbitrary wire ALPN names.
+pub fn validateClientSelectionWire(weOffered: []const []const u8, selectedWire: []const u8) ?[]const u8 {
+    for (weOffered) |p| {
+        if (std.mem.eql(u8, p, selectedWire)) return p;
+    }
+    return null;
+}
+
 /// Server-side negotiation: pick first client-offered protocol that we support,
 /// honoring OUR preference order (server preference wins per RFC 7301 3.2).
 pub fn negotiateServer(ours: []const Protocol, theirsWire: []const []const u8) ?Protocol {

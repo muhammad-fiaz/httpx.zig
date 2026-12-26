@@ -22,11 +22,12 @@ pub const HandshakeType = enum(u8) {
     certificate_verify = 15,
     finished = 20,
     key_update = 24,
+    compressed_certificate = 25,
     message_hash = 254,
     _,
 };
 
-/// TLS extension types (RFC 8446 Section 4.2, RFC 6066, RFC 7301, RFC 9001).
+/// TLS extension types (RFC 8446 Section 4.2, RFC 6066, RFC 7301, RFC 8879, RFC 9001).
 pub const ExtensionType = enum(u16) {
     server_name = 0,
     status_request = 5,
@@ -34,19 +35,23 @@ pub const ExtensionType = enum(u16) {
     signature_algorithms = 13,
     application_layer_protocol_negotiation = 16,
     signed_certificate_timestamp = 18,
+    compress_certificate = 27,
     pre_shared_key = 41,
     early_data = 42,
     supported_versions = 43,
     psk_key_exchange_modes = 45,
+    post_handshake_auth = 49,
     key_share = 51,
     quic_transport_parameters = 57,
     _,
 };
 
-/// TLS named key-exchange groups (RFC 8446 Section 4.2.7, RFC 10024).
+/// TLS named key-exchange groups (RFC 8446 Section 4.2.7, RFC 10024, draft-ietf-tls-ecdhe-mlkem).
 pub const NamedGroup = enum(u16) {
     secp256r1 = 0x0017,
+    secp384r1 = 0x0018,
     x25519 = 0x001d,
+    secp256r1_ml_kem768 = 0x11eb,
     x25519_ml_kem768 = 0x11ec,
     _,
 };

@@ -14,18 +14,21 @@ const Sha384 = std.crypto.hash.sha2.Sha384;
 /// RFC 5746 TLS_EMPTY_RENEGOTIATION_INFO_SCSV pseudo-cipher suite.
 pub const emptyRenegotiationInfoScsv: u16 = 0x00FF;
 
-/// RFC 8446 §4.1.3 downgrade sentinel placed in `ServerHello.random[24..32]`
-/// by TLS 1.3-capable servers negotiating TLS 1.2.
+/// RFC 8446 §4.1.3 downgrade sentinels embedded in ServerHello.random[24..32].
 pub const tls12DowngradeSentinel = [8]u8{ 'D', 'O', 'W', 'N', 'G', 'R', 'D', 0x01 };
+pub const tls11DowngradeSentinel = [8]u8{ 'D', 'O', 'W', 'N', 'G', 'R', 'D', 0x00 };
 
-/// Reports whether `serverRandom` carries the RFC 8446 TLS 1.2 downgrade sentinel.
+/// Returns true when `serverRandom` carries either the TLS 1.2 or TLS 1.1 downgrade sentinel.
 pub fn hasDowngradeSentinel(serverRandom: [32]u8) bool {
-    return std.mem.eql(u8, serverRandom[24..32], &tls12DowngradeSentinel);
+    return std.mem.eql(u8, serverRandom[24..32], &tls12DowngradeSentinel) or
+        std.mem.eql(u8, serverRandom[24..32], &tls11DowngradeSentinel);
 }
 
 pub const HandshakeType = enum(u8) {
+    hello_request = 0,
     client_hello = 1,
     server_hello = 2,
+    new_session_ticket = 4,
     certificate = 11,
     server_key_exchange = 12,
     certificate_request = 13,
@@ -33,12 +36,14 @@ pub const HandshakeType = enum(u8) {
     certificate_verify = 15,
     client_key_exchange = 16,
     finished = 20,
-    new_session_ticket = 4,
+    certificate_status = 22,
 
     pub fn fromWire(b: u8) ?HandshakeType {
         return switch (b) {
+            0 => .hello_request,
             1 => .client_hello,
             2 => .server_hello,
+            4 => .new_session_ticket,
             11 => .certificate,
             12 => .server_key_exchange,
             13 => .certificate_request,
@@ -46,7 +51,7 @@ pub const HandshakeType = enum(u8) {
             15 => .certificate_verify,
             16 => .client_key_exchange,
             20 => .finished,
-            4 => .new_session_ticket,
+            22 => .certificate_status,
             else => null,
         };
     }
@@ -101,14 +106,20 @@ pub const ClientHello = struct {
     random: [32]u8,
     sessionId: []const u8 = &.{},
     cipherSuites: []const cipher.CipherSuite = &cipher.DEFAULT_SUITES,
+    curves: []const cipher.NamedCurve = &cipher.DEFAULT_CURVES,
     serverName: ?[]const u8 = null,
     alpn: []const alpnMod.Protocol = &.{},
+    customAlpn: []const []const u8 = &.{},
     extendedMasterSecret: bool = true,
     renegotiationInfo: bool = true,
     /// RFC 5077 ticket to offer, or null to offer no ticket.
     sessionTicket: ?[]const u8 = null,
     /// Includes the RFC 5077 empty session_ticket extension when true.
     ticketSupport: bool = false,
+    /// Requests OCSP stapling via `status_request` (0x0005, RFC 6066 §8).
+    requestOcspStaple: bool = true,
+    /// Requests Certificate Transparency SCTs via `signed_certificate_timestamp` (0x0012).
+    requestSct: bool = true,
 
     pub fn encode(self: *const ClientHello, allocator: Allocator) ![]u8 {
         var body: std.ArrayList(u8) = .empty;
@@ -142,8 +153,15 @@ pub const ClientHello = struct {
             try appendExt(&exts, allocator, 0x0000, sniBuf.items);
         }
 
-        // supported_groups (10): x25519, secp256r1
-        try appendExt(&exts, allocator, 0x000A, &.{ 0x00, 0x04, 0x00, 0x1D, 0x00, 0x17 });
+        // supported_groups (10): configured curves (default x25519, secp256r1, secp384r1)
+        {
+            const offeredCurves = if (self.curves.len > 0) self.curves else &cipher.DEFAULT_CURVES;
+            var sgBuf: std.ArrayList(u8) = .empty;
+            defer sgBuf.deinit(allocator);
+            try appendU16(&sgBuf, allocator, @intCast(offeredCurves.len * 2));
+            for (offeredCurves) |c| try appendU16(&sgBuf, allocator, @backingInt(c));
+            try appendExt(&exts, allocator, 0x000A, sgBuf.items);
+        }
         // ec_point_formats (11): uncompressed
         try appendExt(&exts, allocator, 0x000B, &.{ 0x01, 0x00 });
         // signature_algorithms (13): ECDSA P-256/P-384, Ed25519, RSA-PSS & RSA-PKCS#1 SHA-256/384/512.
@@ -160,7 +178,15 @@ pub const ClientHello = struct {
             0x06, 0x01, // rsa_pkcs1_sha512
         });
 
-        if (self.alpn.len > 0) {
+        if (self.customAlpn.len > 0) {
+            const listBytes = try alpnMod.buildCustomList(allocator, self.customAlpn);
+            defer allocator.free(listBytes);
+            var alpnExt: std.ArrayList(u8) = .empty;
+            defer alpnExt.deinit(allocator);
+            try appendU16(&alpnExt, allocator, @intCast(listBytes.len));
+            try alpnExt.appendSlice(allocator, listBytes);
+            try appendExt(&exts, allocator, 0x0010, alpnExt.items);
+        } else if (self.alpn.len > 0) {
             const listBytes = try alpnMod.buildList(allocator, self.alpn);
             defer allocator.free(listBytes);
             var alpnExt: std.ArrayList(u8) = .empty;
@@ -169,6 +195,11 @@ pub const ClientHello = struct {
             try alpnExt.appendSlice(allocator, listBytes);
             try appendExt(&exts, allocator, 0x0010, alpnExt.items);
         }
+
+        // status_request (5, RFC 6066 §8)
+        if (self.requestOcspStaple) try appendExt(&exts, allocator, 0x0005, &.{ 0x01, 0x00, 0x00, 0x00, 0x00 });
+        // signed_certificate_timestamp (18, RFC 6962)
+        if (self.requestSct) try appendExt(&exts, allocator, 0x0012, &.{});
 
         // extended_master_secret (23, RFC 7627)
         if (self.extendedMasterSecret) try appendExt(&exts, allocator, 0x0017, &.{});
@@ -197,8 +228,11 @@ pub const ParsedClientHello = struct {
     selectedSuite: ?cipher.CipherSuite,
     supportsX25519: bool,
     supportsP256: bool,
+    supportsP384: bool = false,
     extendedMasterSecret: bool = false,
     renegotiationInfo: bool = false,
+    requestsOcsp: bool = false,
+    requestsSct: bool = false,
     sigEcdsaP256Sha256: bool = true,
     sigEcdsaP384Sha384: bool = false,
     sigEd25519: bool = false,
@@ -288,8 +322,11 @@ pub fn decodeClientHelloFor(allocator: Allocator, body: []const u8, key_kind: Ce
     }
     var supportsX25519 = false;
     var supportsP256 = false;
+    var supportsP384 = false;
     var ems = false;
     var renego = sawScsv;
+    var requestsOcsp = false;
+    var requestsSct = false;
     var sawSigAlgs = false;
     var sigEcdsa = false;
     var sigEcdsa384 = false;
@@ -333,8 +370,15 @@ pub fn decodeClientHelloFor(allocator: Allocator, body: []const u8, key_kind: Ce
                             const g = std.mem.readInt(u16, ed[gpos..][0..2], .big);
                             if (g == @backingInt(cipher.NamedCurve.x25519)) supportsX25519 = true;
                             if (g == @backingInt(cipher.NamedCurve.secp256r1)) supportsP256 = true;
+                            if (g == @backingInt(cipher.NamedCurve.secp384r1)) supportsP384 = true;
                         }
                     }
+                },
+                0x0005 => {
+                    if (ed.len >= 1 and ed[0] == 1) requestsOcsp = true;
+                },
+                0x0012 => {
+                    requestsSct = true;
                 },
                 0x0010 => {
                     if (ed.len >= 2) {
@@ -393,8 +437,11 @@ pub fn decodeClientHelloFor(allocator: Allocator, body: []const u8, key_kind: Ce
         .selectedSuite = selected,
         .supportsX25519 = supportsX25519,
         .supportsP256 = supportsP256,
+        .supportsP384 = supportsP384,
         .extendedMasterSecret = ems,
         .renegotiationInfo = renego,
+        .requestsOcsp = requestsOcsp,
+        .requestsSct = requestsSct,
         .sigEcdsaP256Sha256 = if (sawSigAlgs) sigEcdsa else true,
         .sigEcdsaP384Sha384 = sigEcdsa384,
         .sigEd25519 = sigEd25519,
@@ -417,9 +464,12 @@ pub const ServerHelloOptions = struct {
     sessionId: []const u8 = &.{},
     suite: cipher.CipherSuite,
     alpn: ?alpnMod.Protocol = null,
+    customAlpn: ?[]const u8 = null,
     extendedMasterSecret: bool = false,
     renegotiationInfo: bool = false,
     sessionTicket: bool = false,
+    statusRequest: bool = false,
+    sctList: ?[]const u8 = null,
 };
 
 pub fn encodeServerHello(allocator: Allocator, opts: ServerHelloOptions) ![]u8 {
@@ -432,30 +482,30 @@ pub fn encodeServerHello(allocator: Allocator, opts: ServerHelloOptions) ![]u8 {
     try body.append(allocator, @intCast(opts.sessionId.len));
     if (opts.sessionId.len > 0) try body.appendSlice(allocator, opts.sessionId);
     try appendU16(&body, allocator, @backingInt(opts.suite));
-    try body.append(allocator, 0x00); // null compression
+    try body.append(allocator, 0x00); // compression null
 
     var exts: std.ArrayList(u8) = .empty;
     defer exts.deinit(allocator);
 
-    if (opts.alpn) |proto| {
-        const one = [_]alpnMod.Protocol{proto};
-        const listBytes = try alpnMod.buildList(allocator, &one);
-        defer allocator.free(listBytes);
+    const alpnName: ?[]const u8 = opts.customAlpn orelse if (opts.alpn) |p| p.wireName() else null;
+    if (alpnName) |name| {
         var alpnExt: std.ArrayList(u8) = .empty;
         defer alpnExt.deinit(allocator);
-        try appendU16(&alpnExt, allocator, @intCast(listBytes.len));
-        try alpnExt.appendSlice(allocator, listBytes);
+        try appendU16(&alpnExt, allocator, @intCast(1 + name.len));
+        try alpnExt.append(allocator, @intCast(name.len));
+        try alpnExt.appendSlice(allocator, name);
         try appendExt(&exts, allocator, 0x0010, alpnExt.items);
     }
     if (opts.extendedMasterSecret) try appendExt(&exts, allocator, 0x0017, &.{});
     if (opts.renegotiationInfo) try appendExt(&exts, allocator, 0xFF01, &.{0x00});
     if (opts.sessionTicket) try appendExt(&exts, allocator, 0x0023, &.{});
+    if (opts.statusRequest) try appendExt(&exts, allocator, 0x0005, &.{});
+    if (opts.sctList) |sctBytes| try appendExt(&exts, allocator, 0x0012, sctBytes);
 
     if (exts.items.len > 0) {
         try appendU16(&body, allocator, @intCast(exts.items.len));
         try body.appendSlice(allocator, exts.items);
     }
-
     return wrapHandshake(allocator, .server_hello, body.items);
 }
 
@@ -465,12 +515,28 @@ pub const ParsedServerHello = struct {
     sessionIdLen: u8 = 0,
     suite: cipher.CipherSuite,
     alpn: ?alpnMod.Protocol,
+    alpnRawBuf: [255]u8 = @splat(0),
+    alpnRawLen: u8 = 0,
     extendedMasterSecret: bool = false,
     renegotiationInfo: bool = false,
     sessionTicket: bool = false,
+    statusRequest: bool = false,
+    sctList: ?[]u8 = null,
+    allocator: Allocator,
 
     pub fn sessionId(self: *const ParsedServerHello) []const u8 {
         return self.sessionIdBuf[0..self.sessionIdLen];
+    }
+
+    pub fn alpnRaw(self: *const ParsedServerHello) ?[]const u8 {
+        return if (self.alpnRawLen > 0) self.alpnRawBuf[0..self.alpnRawLen] else null;
+    }
+
+    pub fn deinit(self: *ParsedServerHello) void {
+        if (self.sctList) |s| {
+            self.allocator.free(s);
+            self.sctList = null;
+        }
     }
 };
 
@@ -480,22 +546,29 @@ pub fn decodeServerHello(allocator: Allocator, body: []const u8) !ParsedServerHe
     if (ver != 0x0303) return error.UnsupportedProtocol;
     const random: [32]u8 = body[2..34].*;
     var pos: usize = 34;
+
     const sidLen = body[pos];
     pos += 1;
     if (sidLen > 32 or pos + sidLen + 3 > body.len) return error.TlsHandshakeFailed;
     var sidBuf: [32]u8 = @splat(0);
     if (sidLen > 0) @memcpy(sidBuf[0..sidLen], body[pos .. pos + sidLen]);
     pos += sidLen;
-    const suiteCode = std.mem.readInt(u16, body[pos..][0..2], .big);
-    const suite = cipher.CipherSuite.fromWire(suiteCode) orelse return error.UnsupportedCipher;
+
+    const suite = cipher.CipherSuite.fromWire(std.mem.readInt(u16, body[pos..][0..2], .big)) orelse return error.UnsupportedCipher;
     pos += 2;
-    if (body[pos] != 0x00) return error.TlsHandshakeFailed;
+    if (body[pos] != 0) return error.TlsHandshakeFailed;
     pos += 1;
 
     var selectedAlpn: ?alpnMod.Protocol = null;
+    var alpnRawBuf: [255]u8 = @splat(0);
+    var alpnRawLen: u8 = 0;
     var ems = false;
     var renego = false;
     var sessionTicket = false;
+    var statusRequest = false;
+    var sctList: ?[]u8 = null;
+    errdefer if (sctList) |s| allocator.free(s);
+
     if (pos + 2 <= body.len) {
         const extTotal = std.mem.readInt(u16, body[pos..][0..2], .big);
         pos += 2;
@@ -515,7 +588,12 @@ pub fn decodeServerHello(allocator: Allocator, body: []const u8) !ParsedServerHe
                         if (2 + ll <= ed.len) {
                             const names = alpnMod.parseList(allocator, ed[2 .. 2 + ll]) catch &.{};
                             defer if (names.len > 0) allocator.free(names);
-                            if (names.len > 0) selectedAlpn = alpnMod.Protocol.fromWire(names[0]);
+                            if (names.len > 0) {
+                                selectedAlpn = alpnMod.Protocol.fromWire(names[0]);
+                                const copyLen = @min(names[0].len, alpnRawBuf.len);
+                                @memcpy(alpnRawBuf[0..copyLen], names[0][0..copyLen]);
+                                alpnRawLen = @intCast(copyLen);
+                            }
                         }
                     }
                 },
@@ -528,6 +606,13 @@ pub fn decodeServerHello(allocator: Allocator, body: []const u8) !ParsedServerHe
                 0x0023 => {
                     if (ed.len == 0) sessionTicket = true;
                 },
+                0x0005 => {
+                    if (ed.len == 0) statusRequest = true;
+                },
+                0x0012 => {
+                    if (sctList) |old| allocator.free(old);
+                    sctList = try allocator.dupe(u8, ed);
+                },
                 else => {},
             }
         }
@@ -538,10 +623,35 @@ pub fn decodeServerHello(allocator: Allocator, body: []const u8) !ParsedServerHe
         .sessionIdLen = sidLen,
         .suite = suite,
         .alpn = selectedAlpn,
+        .alpnRawBuf = alpnRawBuf,
+        .alpnRawLen = alpnRawLen,
         .extendedMasterSecret = ems,
         .renegotiationInfo = renego,
         .sessionTicket = sessionTicket,
+        .statusRequest = statusRequest,
+        .sctList = sctList,
+        .allocator = allocator,
     };
+}
+
+/// Encodes TLS 1.2 CertificateStatus (type 22, RFC 6066 §8) carrying an OCSP DER response.
+pub fn encodeCertificateStatus(allocator: Allocator, ocspDer: []const u8) ![]u8 {
+    var body = try allocator.alloc(u8, 4 + ocspDer.len);
+    defer allocator.free(body);
+    body[0] = 1; // status_type = ocsp
+    body[1] = @intCast((ocspDer.len >> 16) & 0xFF);
+    body[2] = @intCast((ocspDer.len >> 8) & 0xFF);
+    body[3] = @intCast(ocspDer.len & 0xFF);
+    @memcpy(body[4..], ocspDer);
+    return wrapHandshake(allocator, .certificate_status, body);
+}
+
+/// Decodes TLS 1.2 CertificateStatus body (without 4-byte handshake header), returning borrowed OCSP DER.
+pub fn decodeCertificateStatus(body: []const u8) ![]const u8 {
+    if (body.len < 4 or body[0] != 1) return error.TlsHandshakeFailed;
+    const rLen: usize = (@as(usize, body[1]) << 16) | (@as(usize, body[2]) << 8) | body[3];
+    if (4 + rLen != body.len) return error.TlsHandshakeFailed;
+    return body[4..];
 }
 
 pub fn encodeCertificate(allocator: Allocator, ders: []const []const u8) ![]u8 {

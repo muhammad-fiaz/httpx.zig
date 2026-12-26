@@ -93,19 +93,21 @@ pub const DEFAULT_SUITES = [_]CipherSuite{
 /// Supported ECDHE named curves (RFC 8422).
 pub const NamedCurve = enum(u16) {
     secp256r1 = 0x0017,
+    secp384r1 = 0x0018,
     x25519 = 0x001D,
 
     pub fn fromWire(code: u16) ?NamedCurve {
         return switch (code) {
             0x0017 => .secp256r1,
+            0x0018 => .secp384r1,
             0x001D => .x25519,
             else => null,
         };
     }
 };
 
-/// Default offered named curves (X25519 preferred, P-256 fallback).
-pub const DEFAULT_CURVES = [_]NamedCurve{ .x25519, .secp256r1 };
+/// Default offered named curves (X25519 preferred, P-256 and P-384 fallbacks).
+pub const DEFAULT_CURVES = [_]NamedCurve{ .x25519, .secp256r1, .secp384r1 };
 
 /// Signature algorithm identifiers (RFC 5246 §7.4.1.4.1, RFC 8446 §4.2.3).
 pub const sigAlgEcdsaP256Sha256: u16 = 0x0403;

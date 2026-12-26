@@ -18,7 +18,10 @@ const Ed25519 = std.crypto.sign.Ed25519;
 const alpnMod = @import("../common/alpn.zig");
 const certMod = @import("../common/certificate.zig");
 const keyMod = @import("../common/key.zig");
+const keylogMod = @import("../common/keylog.zig");
+const ocspMod = @import("../common/ocsp.zig");
 const rsaMod = @import("../common/rsa.zig");
+const sctMod = @import("../common/sct.zig");
 const transportMod = @import("../common/transport.zig");
 const verifyMod = @import("../common/verification.zig");
 const clockMod = @import("../../../common/root.zig").clock;
@@ -35,6 +38,7 @@ pub const Error = error{
     UnsupportedProtocol,
     UnsupportedCipher,
     DowngradeDetected,
+    RenegotiationRejected,
     CertificateUntrusted,
     CertificateHostMismatch,
     CertificateExpired,
@@ -93,11 +97,19 @@ pub const ConnectOptions = struct {
     clientCertPem: ?[]const u8 = null,
     clientKeyPem: ?[]const u8 = null,
     alpn: []const alpnMod.Protocol = &.{.@"http/1.1"},
+    customAlpn: []const []const u8 = &.{},
     cipherSuites: []const cipher.CipherSuite = &cipher.DEFAULT_SUITES,
+    curves: []const cipher.NamedCurve = &cipher.DEFAULT_CURVES,
     extendedMasterSecret: bool = true,
     rejectDowngrade: bool = false,
     resumeSession: ?*const ClientSession = null,
     allowTruncation: bool = false,
+    requestOcspStaple: bool = true,
+    requireOcspStaple: bool = false,
+    requestSct: bool = true,
+    pinnedSpkiSha256: []const [32]u8 = &.{},
+    keyLogFile: ?[]const u8 = null,
+    keyLogCallback: ?keylogMod.KeyLogCallback = null,
 };
 
 const RawRecord = struct { ct: rec.ContentType, fragment: []u8 };
@@ -152,6 +164,8 @@ pub const Connection = struct {
     socket: *tcp.Socket,
     keys: cipher.TrafficKeys,
     negotiatedAlpn: ?alpnMod.Protocol = null,
+    negotiatedAlpnRawBuf: [255]u8 = @splat(0),
+    negotiatedAlpnRawLen: u8 = 0,
     sessionState: ?ClientSession = null,
     resumed: bool = false,
     extendedMasterSecret: bool = false,
@@ -166,6 +180,26 @@ pub const Connection = struct {
 
     pub fn alpn(self: *const Connection) ?alpnMod.Protocol {
         return self.negotiatedAlpn;
+    }
+
+    pub fn alpnRaw(self: *const Connection) ?[]const u8 {
+        return if (self.negotiatedAlpnRawLen > 0) self.negotiatedAlpnRawBuf[0..self.negotiatedAlpnRawLen] else null;
+    }
+
+    fn sendEncryptedAlert(self: *Connection, level: u8, desc: u8) void {
+        var wireBuf: [rec.maxWireLen]u8 = undefined;
+        const alertPayload = [_]u8{ level, desc };
+        const wire = rec.seal(
+            .alert,
+            &alertPayload,
+            self.txSeq,
+            self.keys.clientKeySlice(),
+            self.keys.clientIvSlice(),
+            self.keys.suite,
+            &wireBuf,
+        ) catch return;
+        self.txSeq +|= 1;
+        self.socket.writeAll(wire) catch {};
     }
 
     /// Exports the resumable session handle, if the server issued a session ID.
@@ -269,6 +303,13 @@ pub const Connection = struct {
                     }
                     return error.TlsRecordError;
                 },
+                .handshake => {
+                    // Reject server-initiated mid-connection renegotiation (HelloRequest)
+                    // with fatal `no_renegotiation` (100) per RFC 5246 §7.4.1.1 / RFC 5746.
+                    self.sendEncryptedAlert(2, 100);
+                    self.closed = true;
+                    return error.RenegotiationRejected;
+                },
                 else => return error.TlsHandshakeFailed,
             }
         }
@@ -318,12 +359,16 @@ pub fn connect(
         .random = clientRandom,
         .sessionId = offeredSid,
         .cipherSuites = opts.cipherSuites,
+        .curves = opts.curves,
         .serverName = sni,
         .alpn = opts.alpn,
+        .customAlpn = opts.customAlpn,
         .extendedMasterSecret = opts.extendedMasterSecret,
         .renegotiationInfo = true,
         .sessionTicket = offeredTicket,
         .ticketSupport = true,
+        .requestOcspStaple = opts.requestOcspStaple,
+        .requestSct = opts.requestSct,
     }).encode(allocator) catch return error.OutOfMemory;
     defer allocator.free(chMsg);
     transcript.update(chMsg);
@@ -427,13 +472,15 @@ pub fn continueFromServerHello(
         }
     }.pop;
 
-    const sh = hs.decodeServerHello(allocator, shRaw[4..]) catch |e| switch (e) {
+    var sh = hs.decodeServerHello(allocator, shRaw[4..]) catch |e| switch (e) {
         error.UnsupportedProtocol => return error.UnsupportedProtocol,
         error.UnsupportedCipher => return error.UnsupportedCipher,
         else => return error.TlsHandshakeFailed,
     };
+    defer sh.deinit();
     if (opts.rejectDowngrade and hs.hasDowngradeSentinel(sh.random)) {
-        sendFatalAlert(socket, 86); // inappropriate_fallback
+        // RFC 8446 §4.1.3: abort with illegal_parameter (47) on unexpected downgrade sentinel.
+        sendFatalAlert(socket, 47);
         return error.DowngradeDetected;
     }
     transcript.update(shRaw);
@@ -503,6 +550,7 @@ pub fn continueFromServerHello(
             }
             var master = rs.masterSecret;
             defer std.crypto.secureZero(u8, &master);
+            keylogMod.emit(io, opts.keyLogFile, opts.keyLogCallback, .CLIENT_RANDOM, clientRandom, &master);
             var keys = ks.deriveKeyBlock(sh.suite, master, clientRandom, sh.random);
             errdefer keys.zero();
 
@@ -552,6 +600,8 @@ pub fn continueFromServerHello(
                 .socket = socket,
                 .keys = keys,
                 .negotiatedAlpn = sh.alpn,
+                .negotiatedAlpnRawBuf = sh.alpnRawBuf,
+                .negotiatedAlpnRawLen = sh.alpnRawLen,
                 .sessionState = rs,
                 .resumed = true,
                 .extendedMasterSecret = usedEms,
@@ -582,6 +632,34 @@ pub fn continueFromServerHello(
         error.CertificateUntrusted => return error.CertificateUntrusted,
         else => return error.TlsHandshakeFailed,
     };
+    if (opts.pinnedSpkiSha256.len > 0) {
+        verifyMod.verifySpkiPin(ders, opts.pinnedSpkiSha256) catch return error.CertificateUntrusted;
+    }
+
+    // 2b. Optional CertificateStatus (OCSP stapling, RFC 6066 §8) + SCT validation (RFC 6962)
+    if (sh.statusRequest) {
+        const csMsg = try nextHs(allocator, socket, &hsBuf);
+        defer allocator.free(csMsg.raw);
+        if (csMsg.msgType != .certificate_status) return error.TlsHandshakeFailed;
+        transcript.update(csMsg.raw);
+        if (keepRaw) rawTranscript.appendSlice(allocator, csMsg.raw) catch return error.OutOfMemory;
+        const ocspDer = hs.decodeCertificateStatus(csMsg.raw[4..]) catch return error.TlsHandshakeFailed;
+        if (opts.verify != .none) {
+            var parsedOcsp = ocspMod.parseOcspResponse(allocator, ocspDer) catch return error.TlsHandshakeFailed;
+            defer parsedOcsp.deinit();
+            const nowSec: i64 = @divFloor(clockMod.millisNow(io), 1000);
+            if (!parsedOcsp.isAllGood() or !parsedOcsp.isFresh(nowSec)) return error.TlsHandshakeFailed;
+        }
+    } else if (opts.requireOcspStaple and opts.verify != .none) {
+        sendFatalAlert(socket, 113); // bad_certificate_status_response
+        return error.TlsHandshakeFailed;
+    }
+    if (sh.sctList) |sctBytes| {
+        if (opts.verify != .none) {
+            const parsedScts = sctMod.parseSctList(allocator, sctBytes) catch return error.TlsHandshakeFailed;
+            allocator.free(parsedScts);
+        }
+    }
 
     // 3. ServerKeyExchange
     const skeMsg = try nextHs(allocator, socket, &hsBuf);
@@ -646,15 +724,17 @@ pub fn continueFromServerHello(
         if (pubBytes.len != Ed25519.PublicKey.encoded_length) return error.CertificateSignatureInvalid;
         const leafPub = Ed25519.PublicKey.fromBytes(pubBytes[0..Ed25519.PublicKey.encoded_length].*) catch return error.CertificateSignatureInvalid;
         const sig = Ed25519.Signature.fromBytes(ske.signature[0..Ed25519.Signature.encoded_length].*);
-        var signed: [32 + 32 + 4 + 65]u8 = undefined;
+        var signed: [32 + 32 + 4 + 97]u8 = undefined;
         @memcpy(signed[0..32], &clientRandom);
         @memcpy(signed[32..64], &sh.random);
+        if (ske.params.len > 4 + 97) return error.TlsHandshakeFailed;
         @memcpy(signed[64..][0..ske.params.len], ske.params);
         sig.verify(signed[0 .. 64 + ske.params.len], leafPub) catch return error.CertificateSignatureInvalid;
     } else if (ske.sigAlg == cipher.sigAlgRsaPssRsaeSha256 or ske.sigAlg == cipher.sigAlgRsaPssRsaeSha384 or ske.sigAlg == cipher.sigAlgRsaPssRsaeSha512 or ske.sigAlg == cipher.sigAlgRsaPkcs1Sha256 or ske.sigAlg == cipher.sigAlgRsaPkcs1Sha384 or ske.sigAlg == cipher.sigAlgRsaPkcs1Sha512) {
-        var signed: [32 + 32 + 4 + 65]u8 = undefined;
+        var signed: [32 + 32 + 4 + 97]u8 = undefined;
         @memcpy(signed[0..32], &clientRandom);
         @memcpy(signed[32..64], &sh.random);
+        if (ske.params.len > 4 + 97) return error.TlsHandshakeFailed;
         @memcpy(signed[64..][0..ske.params.len], ske.params);
         const content = signed[0 .. 64 + ske.params.len];
         switch (ske.sigAlg) {
@@ -709,9 +789,10 @@ pub fn continueFromServerHello(
     }
 
     // 6. ECDHE key exchange -> pre-master secret + ClientKeyExchange
-    var pms: [32]u8 = undefined;
-    defer std.crypto.secureZero(u8, &pms);
-    var clientPubBuf: [65]u8 = undefined;
+    var pmsBuf: [48]u8 = undefined;
+    defer std.crypto.secureZero(u8, &pmsBuf);
+    var pmsLen: usize = 32;
+    var clientPubBuf: [97]u8 = undefined;
     var clientPubLen: usize = 0;
 
     switch (ske.curve) {
@@ -721,7 +802,9 @@ pub fn continueFromServerHello(
             io.randomSecure(&seed) catch return error.TlsHandshakeFailed;
             const kp = X25519.KeyPair.generateDeterministic(seed);
             std.crypto.secureZero(u8, &seed);
-            pms = X25519.scalarmult(kp.secret_key, ske.pubKey[0..32].*) catch return error.TlsHandshakeFailed;
+            const ss = X25519.scalarmult(kp.secret_key, ske.pubKey[0..32].*) catch return error.TlsHandshakeFailed;
+            @memcpy(pmsBuf[0..32], &ss);
+            pmsLen = 32;
             @memcpy(clientPubBuf[0..32], &kp.public_key);
             clientPubLen = 32;
         },
@@ -733,12 +816,30 @@ pub fn continueFromServerHello(
             defer std.crypto.secureZero(u8, &scalar);
             const ourPt = P256.basePoint.mul(scalar, .big) catch return error.TlsHandshakeFailed;
             const sharedPt = peerPt.mul(scalar, .big) catch return error.TlsHandshakeFailed;
-            pms = sharedPt.affineCoordinates().x.toBytes(.big);
+            const ss = sharedPt.affineCoordinates().x.toBytes(.big);
+            @memcpy(pmsBuf[0..32], &ss);
+            pmsLen = 32;
             const sec1 = ourPt.toUncompressedSec1();
             @memcpy(clientPubBuf[0..65], &sec1);
             clientPubLen = 65;
         },
+        .secp384r1 => {
+            if (ske.pubKey.len != 97 or ske.pubKey[0] != 0x04) return error.TlsHandshakeFailed;
+            const peerPt = P384.fromSec1(ske.pubKey) catch return error.TlsHandshakeFailed;
+            var scalar: [48]u8 = undefined;
+            io.randomSecure(&scalar) catch return error.TlsHandshakeFailed;
+            defer std.crypto.secureZero(u8, &scalar);
+            const ourPt = P384.basePoint.mul(scalar, .big) catch return error.TlsHandshakeFailed;
+            const sharedPt = peerPt.mul(scalar, .big) catch return error.TlsHandshakeFailed;
+            const ss = sharedPt.affineCoordinates().x.toBytes(.big);
+            @memcpy(pmsBuf[0..48], &ss);
+            pmsLen = 48;
+            const sec1 = ourPt.toUncompressedSec1();
+            @memcpy(clientPubBuf[0..97], &sec1);
+            clientPubLen = 97;
+        },
     }
+    const pms = pmsBuf[0..pmsLen];
 
     const ckeMsg = hs.encodeClientKeyExchange(allocator, clientPubBuf[0..clientPubLen]) catch return error.OutOfMemory;
     defer allocator.free(ckeMsg);
@@ -749,12 +850,13 @@ pub fn continueFromServerHello(
     // Master secret: Extended Master Secret (RFC 7627) when negotiated, else RFC 5246.
     var master = if (usedEms)
         (if (sh.suite.usesSha384())
-            ks.deriveExtendedMasterSecret(sh.suite, &pms, &transcript.finish384())
+            ks.deriveExtendedMasterSecret(sh.suite, pms, &transcript.finish384())
         else
-            ks.deriveExtendedMasterSecret(sh.suite, &pms, &transcript.finish256()))
+            ks.deriveExtendedMasterSecret(sh.suite, pms, &transcript.finish256()))
     else
-        ks.deriveMasterSecret(sh.suite, &pms, clientRandom, sh.random);
+        ks.deriveMasterSecret(sh.suite, pms, clientRandom, sh.random);
     defer std.crypto.secureZero(u8, &master);
+    keylogMod.emit(io, opts.keyLogFile, opts.keyLogCallback, .CLIENT_RANDOM, clientRandom, &master);
 
     // 7. Client CertificateVerify (mTLS, RFC 5246 §7.4.8)
     // Note: in TLS 1.2, CertificateVerify signs the raw transcript hash up through CKE.
@@ -896,6 +998,8 @@ pub fn continueFromServerHello(
         .socket = socket,
         .keys = keys,
         .negotiatedAlpn = sh.alpn,
+        .negotiatedAlpnRawBuf = sh.alpnRawBuf,
+        .negotiatedAlpnRawLen = sh.alpnRawLen,
         .sessionState = savedSession,
         .resumed = false,
         .extendedMasterSecret = usedEms,
