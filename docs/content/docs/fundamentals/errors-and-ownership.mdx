@@ -1,0 +1,116 @@
+---
+title: Errors and Ownership
+description: Error sets for client, server, downloads, TLS, and FTP, plus ownership rules for responses, streams, and handlers.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Errors and Ownership"
+  - "fundamentals"
+  - "client.get"
+  - "post"
+  - "request"
+  - "batch"
+  - "requestStream"
+---
+
+`httpx.zig` uses Zig error unions. It does not throw panics for network or validation failures.
+
+## Error namespaces
+
+- **Client requests (`httpx.client.http.Error`)**: returned by `client.get`, `post`, `request`, `batch`, and `requestStream`.
+- **Downloads (`httpx.client.downloads.DownloadError`)**: returned by `client.download`, `client.lookupFileInfo`, and `client.updateFile`.
+- **Server init (inferred error set)**: `Server.init` returns `error.InvalidConfig`, `error.AddressInUse`, or TLS setup errors.
+- **Router (`httpx.router.RouteError`)**: returned by `server.get`, `router.add`, `group`, `mount`, and `register`.
+- **TLS (`httpx.protocols.tls.Error` / `tlsServer.Error`)**: returned by low-level TLS client/server handshakes.
+- **FTP (`httpx.client.ftp.FtpError`, `httpx.server.ftp.Error`)**: returned by `client.ftp.Connection` and `server.ftp.Service`.
+- **WebSocket & GraphQL**: handshake/frame errors for WebSocket; resolver errors map into the GraphQL `errors` array.
+
+## Common client errors
+
+`httpx.client.http.Error` includes:
+
+```zig
+InvalidUrl,
+TlsConfigRequired,
+TlsHandshakeFailed,
+CertificateExpired,
+CertificateHostMismatch,
+CertificateIssuerMismatch,
+CertificateNotYetValid,
+CertificateSignatureInvalid,
+TlsCertificateNotVerified,
+TlsAlert,
+TlsDecodeError,
+AlpnNegotiationFailed,
+Http3ProxyUnsupported,
+Timeout,
+Cancelled,
+ProtocolViolation,
+InvalidRequestBody,
+InvalidConfig,
+InvalidRequestOptions,
+InvalidJsonBody,
+InvalidGraphQLVariables,
+ConnectFailed,
+ProxyAuthRequired,
+DnsFailed,
+ReadFailed,
+WriteFailed,
+MalformedResponse,
+ResponseTooLarge,
+OutOfMemory
+```
+
+Only these errors are retried automatically when retries are enabled: `ConnectFailed`, `DnsFailed`, `Timeout`, `ReadFailed`, and `WriteFailed`. Status-code retries apply to `retryStatusCodes` when the method is safe to replay.
+
+## Error handling pattern
+
+```zig
+var res = client.get(url, .{ .timeoutMs = 2_000 }) catch |err| switch (err) {
+    error.Timeout => {
+        std.debug.print("request timed out\n", .{});
+        return;
+    },
+    error.CertificateHostMismatch => {
+        std.debug.print("certificate does not match host\n", .{});
+        return;
+    },
+    else => return err,
+};
+defer res.deinit();
+```
+
+## Ownership summary
+
+- `Client`: owned by caller, release with `client.deinit()`.
+- `Response`: owned by caller, release with `res.deinit()`.
+- `ResponseStream`: owned by caller, release with `stream.deinit()`.
+- `DownloadResult`: value with inline fixed buffers (no `deinit()` needed).
+- `ResolvedAddresses`: owned by caller, release with `addrs.deinit()`.
+- `Server`: owned by caller, release with `server.deinit()`.
+- `httpx.router.Response`: returned by handler; router writes it and frees `ctx.allocator` after the response.
+- `RequestBuilder`: owned by caller, release with `req.deinit()`.
+- `websocket.Session` (client): owned by caller, release with `session.deinit()`.
+- `parsing.Document` / `Feed` / `RobotsFile` / `Sitemap`: owned by caller, release with `.deinit()`.
+- `templates.Engine`: owned by caller, release with `engine.deinit()`.
+
+## Server handler ownership
+
+`ctx.allocator` is a per-request arena. Any memory you place in a `Response` body or headers must come from `ctx.allocator` or live longer than the request. The server copies or writes the response before it resets the arena.
+
+For state that must outlive the request (for example a WebSocket session or a cached object), use:
+
+```zig
+const persistent = ctx.baseAllocator orelse ctx.allocator;
+```
+
+## Next steps
+
+- [Request lifecycle](/httpx.zig/docs/fundamentals/request-lifecycle/)
+- [Client configuration](/httpx.zig/docs/client/configuration/)
+- [Troubleshooting](/httpx.zig/docs/reference/troubleshooting/)
+
+## Source
+
+- [Root public facade (`src/httpx.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/httpx.zig)
+- [Error sets (`src/common/errors.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/common/errors.zig)

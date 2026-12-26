@@ -1,0 +1,74 @@
+---
+title: Feeds (RSS, Atom, JSON)
+description: Parse RSS 2.0, Atom 1.0, and JSON Feed documents with automatic format detection and explicit cleanup.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Feeds"
+  - "RSS"
+  - "Atom"
+  - "JSON Feed"
+  - "parseFeed"
+---
+
+`httpx.parsing.init(allocator, config).parseFeed(source, contentType)` parses RSS 2.0, Atom 1.0, and JSON Feed (`application/feed+json`) documents based on the provided `contentType` or document structure.
+
+## Parse RSS, Atom, or JSON Feed
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const rss =
+        \\<?xml version="1.0" encoding="UTF-8"?>
+        \\<rss version="2.0">
+        \\  <channel>
+        \\    <title>httpx Blog</title>
+        \\    <link>https://example.com/blog</link>
+        \\    <description>Updates</description>
+        \\    <item>
+        \\      <title>Version 0.2.7</title>
+        \\      <link>https://example.com/blog/v0.2.7</link>
+        \\      <description>Release notes</description>
+        \\    </item>
+        \\  </channel>
+        \\</rss>
+    ;
+
+    var feed = try httpx.parsing.init(allocator, .{}).parseFeed(rss, "application/rss+xml");
+    defer httpx.parsing.feed.deinitFeed(&feed, allocator);
+
+    std.debug.print("feed: {s} ({d} entries)\n", .{ feed.title, feed.entries.len });
+    for (feed.entries) |entry| {
+        std.debug.print("- {s}: {s}\n", .{ entry.title, entry.link });
+    }
+}
+```
+
+```text
+feed: httpx Blog (1 entries)
+- Version 0.2.7: https://example.com/blog/v0.2.7
+```
+
+## Ownership and HTTP helpers
+
+- `Feed` exposes `title`, `link`, `description`, and `entries` (with `title`, `link`, `description`, `id`, `published`, and `author` where present).
+- Always release the parsed `Feed` with `httpx.parsing.feed.deinitFeed(&feed, allocator)`.
+- Use `client.feed.fetch(url, opts)` to download and parse a remote feed in one step.
+- On the server side, `ctx.rss(content)` and `ctx.atom(content)` emit responses with `application/rss+xml` and `application/atom+xml`.
+
+## Next steps
+
+- [robots.txt](/httpx.zig/docs/parsing/robots/)
+- [XML Sitemaps](/httpx.zig/docs/parsing/sitemaps/)
+- [Client connectivity and parsing](/httpx.zig/docs/client/connectivity-and-parsing/)
+
+## Source
+
+- [Feed parser (`src/parsing/feed.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/parsing/feed.zig)

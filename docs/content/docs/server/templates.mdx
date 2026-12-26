@@ -1,0 +1,94 @@
+---
+title: Templates
+description: Render Jinja-style templates with variables, loops, conditionals, includes, inheritance, filters, macros, and autoescaping.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Templates"
+  - "server"
+  - "enabled"
+  - "true"
+  - "directory"
+  - "enableCache"
+  - "maxTemplates"
+---
+
+The template engine renders HTML from files in a template directory or from strings. Enable it in the server config and access the engine through `server.templates()`.
+
+## Enable and access
+
+```zig
+var server = try httpx.Server.init(allocator, io, .{
+    .host = "127.0.0.1",
+    .port = 8080,
+    .templates = .{
+        .directory = "templates",
+        .enableCache = true,
+        .autoescape = true,
+    },
+});
+defer server.deinit();
+
+const engine = server.templates() orelse return error.TemplatesDisabled;
+```
+
+Or create an engine directly:
+
+```zig
+var engine = try httpx.templates.Engine.init(allocator, io, .{
+    .directory = "templates",
+});
+defer engine.deinit();
+```
+
+## Render
+
+```zig
+fn page(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    const engine = ctx.server.templates() orelse return ctx.textStatus(500, "templates disabled");
+    const html = try engine.renderToString("index.html", .{
+        .title = "httpx.zig",
+        .items = &.{ "One", "Two" },
+    });
+    return ctx.html(html);
+}
+```
+
+Handlers can also use `ctx.render(template, data)` and `ctx.renderStatus(status, template, data)` when the server has templates enabled.
+
+Engine methods:
+
+- `render(name, data, writer)`: render a file template to a writer.
+- `renderToString(name, data)`: render a file template to an allocated string.
+- `renderString(source, data)`: render template source directly.
+- `registerFilter(name, func)`: register a custom template filter.
+- `addGlobal(name, func, userData)`: register a global function available to templates.
+- `invalidate(name)`: drop a cached template entry.
+- `deinit()`: release templates, cache, and engine state.
+
+## Engine config
+
+<auto-type-table path="../../../src/lib/schemas/web.ts" name="TemplateEngineConfig" />
+
+## Syntax and features
+
+- Variables: `{{ title }}`. With `autoescape = true`, values are HTML-escaped unless marked safe.
+- Filters: `{{ name | upper }}` with built-in filters and custom `registerFilter` filters.
+- Loops: `{% for item in items %}...{% endfor %}` with `loop` metadata.
+- Conditionals: `{% if ... %}...{% elseif ... %}...{% else %}...{% endif %}`.
+- Includes: `{% include "partial.html" %}`.
+- Template inheritance: `{% extends "base.html" %}` with block overrides.
+- Macros: define reusable fragments and call them with arguments.
+- Expression support includes arithmetic, comparisons, boolean operators, indexing, and field access.
+
+All limits are enforced during parse and render, so untrusted templates cannot cause unbounded recursion or output. Template file paths are resolved under `directory` and traversal is rejected.
+
+## Example templates
+
+The repository includes templates under `examples/web/templates/` covering basic variables, loops, includes, inheritance, jinja features, macros, and live reload. Run the corresponding examples with `zig build` targets listed in `build.zig`.
+
+## Next steps
+
+- [Handlers and responses](/httpx.zig/docs/server/handlers-and-responses/)
+- [Live reload and watching](/httpx.zig/docs/server/live-reload-and-watching/)
+- [Examples](/httpx.zig/docs/examples/server/)

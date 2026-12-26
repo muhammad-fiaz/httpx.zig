@@ -1,0 +1,285 @@
+---
+import {
+  Activity,
+  ArrowRight,
+  BookOpen,
+  Cpu,
+  Database,
+  Download,
+  FileCode2,
+  FileArchive,
+  FlaskConical,
+  Gauge,
+  Globe,
+  HardDrive,
+  Layers,
+  Lock,
+  Network,
+  Radio,
+  Repeat,
+  Route,
+  Server,
+  ShieldCheck,
+  Webhook,
+  Workflow,
+  Zap,
+} from '@lucide/astro';
+import { withBase } from '@/lib/shared';
+
+const features = [
+  {
+    title: 'HTTP Client',
+    description:
+      'Keep-alive HTTP/1.0 to HTTP/3 requests, JSON helpers, cookies, redirects, and retries.',
+    href: '/docs/client/',
+    Icon: Globe,
+  },
+  {
+    title: 'Connection Pooling',
+    description:
+      'Origin-keyed connection reuse, per-host limits, idle timeouts, and single-flight DNS cache.',
+    href: '/docs/client/connection-pooling-and-dns/',
+    Icon: Network,
+  },
+  {
+    title: 'HTTP Server',
+    description:
+      'Bounded request limits, keep-alive workers, protocol negotiation, and graceful shutdown.',
+    href: '/docs/server/',
+    Icon: Server,
+  },
+  {
+    title: 'Typed Routing',
+    description:
+      'Path parameters, integer/slug/catch-all matchers, route groups, and mounted sub-routers.',
+    href: '/docs/server/routing/',
+    Icon: Route,
+  },
+  {
+    title: 'HTTP/2',
+    description:
+      'Binary framing, HPACK dynamic table, flow control, ALPN h2, 1xx callbacks, opt-in PUSH_PROMISE, and h2c multiplexing.',
+    href: '/docs/protocols/http2/',
+    Icon: Layers,
+  },
+  {
+    title: 'HTTP/3 over QUIC',
+    description:
+      'RFC 9000 QUIC transport with QPACK, chunked flow-control sends, NewReno/Cubic, pooling, and 0-RTT early data.',
+    href: '/docs/protocols/http3-and-quic/',
+    Icon: Zap,
+  },
+  {
+    title: 'HTTP/3 Streaming',
+    description:
+      'Streaming uploads via BodySource and incremental response downloads via Client .responseSink without buffering.',
+    href: '/docs/client/multipart-and-streaming/',
+    Icon: ArrowRight,
+  },
+  {
+    title: 'HTTP Caching (RFC 9111)',
+    description:
+      'Private and shared response cache with Cache-Control, Vary, ETag/304 revalidation, and bounded LRU eviction.',
+    href: '/docs/client/caching/',
+    Icon: Database,
+  },
+  {
+    title: 'RPC Suite (httpx.rpc)',
+    description:
+      'JSON-RPC 2.0, gRPC/gRPC-Web (binary, text, trailers), ConnectRPC, tRPC batching, XML-RPC, and WebTransport codecs.',
+    href: '/docs/protocols/rpc/',
+    Icon: Repeat,
+  },
+  {
+    title: 'FTP and FTPS',
+    description:
+      'FTP client and server with PASV/EPSV, directory listing, streaming transfers, resume, and explicit AUTH TLS.',
+    href: '/docs/protocols/ftp/',
+    Icon: HardDrive,
+  },
+  {
+    title: 'Static Files, SPA & Templates',
+    description:
+      'ETag static serving, HTML5 SPA fallback, Jinja-style templates, file watching, and live reload.',
+    href: '/docs/server/static-files/',
+    Icon: FileCode2,
+  },
+  {
+    title: 'Webhooks (HMAC-SHA256)',
+    description:
+      'Zero-allocation HMAC-SHA256 webhook signature generation and constant-time verification via httpx.auth.webhook.',
+    href: '/docs/security/webhooks/',
+    Icon: Webhook,
+  },
+  {
+    title: 'W3C Tracing',
+    description:
+      'Zero-allocation W3C Trace Context Level 1 (traceparent) parsing, validation, and formatting.',
+    href: '/docs/observability/tracing/',
+    Icon: Activity,
+  },
+  {
+    title: 'Mock Transport & Replay',
+    description:
+      'In-memory HTTP stubbing, request recording, and FIFO replay queues via httpx.testing.mock.',
+    href: '/docs/client/mock-testing/',
+    Icon: FlaskConical,
+  },
+  {
+    title: 'TLS 1.3 and mTLS',
+    description:
+      'X.509 certificate verification, custom CA stores, client certificates, ALPN, and PSK tickets.',
+    href: '/docs/client/tls-and-certificates/',
+    Icon: Lock,
+  },
+  {
+    title: 'HTTP and SOCKS Proxies',
+    description:
+      'Tunnel client requests through HTTP CONNECT, SOCKS4/4a, SOCKS5, and SOCKS5h remote DNS.',
+    href: '/docs/client/proxies/',
+    Icon: Workflow,
+  },
+  {
+    title: 'Typed REST OpenAPI 3.1',
+    description:
+      'Compile-time Zig struct schema derivation with Result(T) handlers and OpenAPI JSON export.',
+    href: '/docs/server/rest-and-openapi/',
+    Icon: BookOpen,
+  },
+  {
+    title: 'Interactive Docs UI',
+    description:
+      'Mount offline Swagger UI, ReDoc, and Scalar directly on your router from generated OpenAPI specs.',
+    href: '/docs/server/docs-ui/',
+    Icon: FileCode2,
+  },
+  {
+    title: 'GraphQL Server and Client',
+    description:
+      'Typed GraphQL schemas, depth limits, introspection, GraphiQL UI, and client.graphql() queries.',
+    href: '/docs/server/graphql/',
+    Icon: Workflow,
+  },
+  {
+    title: 'WebSockets and SSE',
+    description:
+      'RFC 6455 sessions with permessage-deflate plus Server-Sent Events writer and parser.',
+    href: '/docs/server/websockets/',
+    Icon: Radio,
+  },
+  {
+    title: 'Resumable Downloads',
+    description:
+      'Atomic disk writes, Range resume, overwrite policies, SHA-256/512/MD5 verification, and progress.',
+    href: '/docs/client/downloads/',
+    Icon: Download,
+  },
+  {
+    title: 'HTML and XML Parsing',
+    description:
+      'Arena DOM parser with CSS selectors, RSS/Atom/JSON feeds, robots.txt, and XML sitemaps.',
+    href: '/docs/parsing/html/',
+    Icon: FileCode2,
+  },
+  {
+    title: 'Compression Codecs',
+    description:
+      'Gzip, Deflate, Brotli, and Zstd encoding/decoding with Accept-Encoding content negotiation.',
+    href: '/docs/compression/',
+    Icon: FileArchive,
+  },
+  {
+    title: 'Explicit Allocators and std.Io',
+    description:
+      'Constructors accept std.mem.Allocator and std.Io explicitly with defer deinit() ownership.',
+    href: '/docs/fundamentals/allocators-and-io/',
+    Icon: Cpu,
+  },
+  {
+    title: 'Security Middleware',
+    description:
+      'CRLF header guards, safe static path resolution, CORS policies, CSRF tokens, and Helmet headers.',
+    href: '/docs/security/headers/',
+    Icon: ShieldCheck,
+  },
+  {
+    title: 'Rate Limiting',
+    description:
+      'Bounded fixed-window rate limiter keyed by IP, user, API key, route, or custom keys.',
+    href: '/docs/security/rate-limiting/',
+    Icon: Gauge,
+  },
+  {
+    title: 'Metrics and Logging',
+    description:
+      'Prometheus /metrics text exposition, atomic server snapshots, and structured log callbacks.',
+    href: '/docs/observability/metrics/',
+    Icon: Activity,
+  },
+  {
+    title: 'Testing Harness',
+    description:
+      'In-process loopback testing with httpx.testing.Server and captured request inspection.',
+    href: '/docs/api/server/',
+    Icon: FlaskConical,
+  },
+];
+---
+
+<section
+  id="features"
+  aria-labelledby="features-heading"
+  class="border-b border-fd-border bg-fd-background py-14 sm:py-20"
+>
+  <div class="mx-auto w-full max-w-(--fd-layout-width) px-4 sm:px-6">
+    <div class="mb-10 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+      <div class="max-w-2xl space-y-2">
+        <p class="text-xs font-semibold uppercase tracking-wider text-[var(--httpx-gold)]">
+          Features
+        </p>
+        <h2
+          id="features-heading"
+          class="text-2xl font-bold tracking-tight text-fd-foreground sm:text-3xl"
+        >
+          Everything built into httpx.zig
+        </h2>
+        <p class="text-sm leading-relaxed text-fd-muted-foreground sm:text-base">
+          Modular HTTP client, server, protocol engines, web tools, parsers, codecs, and security
+          utilities implemented in Zig.
+        </p>
+      </div>
+      <a
+        href={withBase('/docs/api/')}
+        class="inline-flex items-center gap-1.5 text-sm font-medium text-fd-foreground underline decoration-fd-border underline-offset-4 transition-colors hover:decoration-fd-foreground"
+      >
+        <span>Public API Reference</span>
+        <ArrowRight class="size-3.5" aria-hidden="true" />
+      </a>
+    </div>
+
+    <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      {
+        features.map((feature) => (
+          <a
+            href={withBase(feature.href)}
+            class="group flex flex-col justify-between rounded-xl border border-fd-border bg-fd-card p-5 transition-colors hover:border-fd-primary/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-fd-ring"
+          >
+            <div class="space-y-2">
+              <div class="flex items-center gap-2.5">
+                <span class="inline-flex size-8 shrink-0 items-center justify-center rounded-lg border border-fd-border bg-fd-background text-[var(--httpx-gold)]">
+                  <feature.Icon class="size-4" aria-hidden="true" />
+                </span>
+                <h3 class="text-sm font-semibold text-fd-foreground group-hover:text-fd-primary">
+                  {feature.title}
+                </h3>
+              </div>
+              <p class="text-xs leading-relaxed text-fd-muted-foreground">
+                {feature.description}
+              </p>
+            </div>
+          </a>
+        ))
+      }
+    </div>
+  </div>
+</section>

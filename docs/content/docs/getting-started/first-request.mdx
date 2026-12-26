@@ -1,0 +1,117 @@
+---
+title: Your First Request
+description: Create an httpx.Client, send GET and POST requests, read the response, and clean up correctly.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Your First Request"
+  - "getting started"
+  - "Client.init"
+  - "config"
+  - "error.InvalidConfig"
+  - "std.json"
+  - "res.status"
+---
+
+This page shows the complete client lifecycle: initialize, send, read, and release.
+
+## Minimal client
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    // Client.init is a plain function that returns a Client value.
+    // It does not return an error. Invalid config is reported per request.
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var res = try client.get("http://127.0.0.1:8080/hello", .{});
+    defer res.deinit();
+
+    std.debug.print("status: {d}\n", .{res.status});
+    std.debug.print("content-type: {s}\n", .{res.contentType()});
+    std.debug.print("body: {s}\n", .{res.bytes()});
+}
+```
+
+### Expected output
+
+When paired with the server from [Your First Server](/httpx.zig/docs/getting-started/first-server/):
+
+```text
+status: 200
+content-type: text/plain; charset=utf-8
+body: hello from httpx.zig
+```
+
+Key facts about `Client.init`:
+
+- Signature: `pub fn init(allocator: Allocator, io: std.Io, config: Config) Client`
+- `config` is an anonymous struct literal. `.{}` accepts all defaults.
+- `Client.init` does not return an error. If configuration validation fails, the client is marked invalid and later requests return `error.InvalidConfig`.
+- Call `client.deinit()` to release the connection pool, DNS cache, and TLS session cache.
+
+## Send JSON with POST
+
+```zig
+const Payload = struct {
+    name: []const u8,
+    role: []const u8,
+};
+
+var res = try client.post("http://127.0.0.1:8080/users", .{
+    .json = Payload{ .name = "Alice", .role = "developer" },
+    .headers = .{
+        .accept = "application/json",
+    },
+});
+defer res.deinit();
+```
+
+The `.json` field accepts any Zig value that `std.json` can serialize. It sets `Content-Type: application/json` when the request has no explicit content type.
+
+## Decode a JSON response
+
+Use `res.json(T)` when the response body is a JSON value that maps to a Zig type:
+
+```zig
+const User = struct {
+    id: u64,
+    name: []const u8,
+    email: []const u8,
+};
+
+var res = try client.get("http://127.0.0.1:8080/users/1", .{});
+defer res.deinit();
+
+const user = try res.json(User);
+std.debug.print("{d} {s}\n", .{ user.id, user.name });
+```
+
+`res.json(T)` parses with an arena that is released by `res.deinit()`. The returned value is valid until then. For long-lived values, use `res.jsonAlloc(T, allocator)` and call `parsed.deinit()`.
+
+See [Request options](/httpx.zig/docs/client/configuration/) for timeouts, retries, auth, TLS, and proxy fields.
+
+## Response ownership
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="ResponseApiMethods" />
+
+Always call `res.deinit()` when you finish with a response.
+
+## Next steps
+
+- [Your first server](/httpx.zig/docs/getting-started/first-server/)
+- [Client guide](/httpx.zig/docs/client/)
+- [Client request options](/httpx.zig/docs/client/configuration/)
+
+## Source
+
+- [Build configuration (`build.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/build.zig)
+- [Package manifest (`build.zig.zon`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/build.zig.zon)

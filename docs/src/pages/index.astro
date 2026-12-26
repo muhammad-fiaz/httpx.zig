@@ -1,0 +1,53 @@
+---
+import Layout from '@/layouts/Layout.astro';
+import { Home } from '@/components/home';
+import Footer from '@/components/Footer.astro';
+import HeroSection from '@/components/home/HeroSection.astro';
+import FeaturesSection from '@/components/home/FeaturesSection.astro';
+import CommunityAndCtaSection from '@/components/home/CommunityAndCtaSection.astro';
+import { codeToHtml } from 'shiki';
+import { heroCode } from '@/lib/home-code';
+import {
+  appDescription,
+  canonicalUrl,
+  defaultKeywords,
+  mergeKeywords,
+} from '@/lib/shared';
+import { buildHomeJsonLd } from '@/lib/seo';
+
+const heroCodeHtml = await codeToHtml(heroCode.trim(), {
+  lang: 'zig',
+  themes: {
+    light: 'github-light',
+    dark: 'github-dark',
+  },
+});
+
+const keywords = mergeKeywords(defaultKeywords, [
+  'Zig HTTP client',
+  'Zig HTTP server',
+  'Zig web framework',
+  'HTTP/1.1 Zig',
+  'HTTP/2 Zig',
+  'HTTP/3 Zig',
+  'QUIC Zig',
+  'TLS 1.3 Zig',
+]);
+---
+
+<Layout
+  title="Http Client & Server Library for Zig"
+  description={appDescription}
+  canonical={canonicalUrl('/')}
+  image={`https://muhammad-fiaz.github.io/httpx.zig/og/home/image.webp`}
+  keywords={keywords}
+  type="website"
+  jsonLd={buildHomeJsonLd()}
+>
+  <Home client:load pathname={Astro.url.pathname} params={Astro.params}>
+    <HeroSection codeHtml={heroCodeHtml} />
+    <FeaturesSection />
+    <CommunityAndCtaSection />
+  </Home>
+  <Footer />
+</Layout>

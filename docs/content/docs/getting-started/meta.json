@@ -1,0 +1,11 @@
+{
+  "title": "Getting Started",
+  "description": "Install httpx.zig, wire it into build.zig, and run your first client and server.",
+  "pages": [
+    "index",
+    "installation",
+    "project-integration",
+    "first-request",
+    "first-server"
+  ]
+}

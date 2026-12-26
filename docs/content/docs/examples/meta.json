@@ -1,0 +1,13 @@
+{
+  "title": "Examples",
+  "description": "Runnable examples for the client, server, protocols, downloads, networking, parsing, and web features.",
+  "pages": [
+    "index",
+    "client",
+    "server",
+    "protocols",
+    "downloads",
+    "networking-and-parsing",
+    "web"
+  ]
+}

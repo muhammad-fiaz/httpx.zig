@@ -1,0 +1,441 @@
+---
+title: Server Examples
+description: Complete runnable HTTP server examples covering routing, JSON responses, CORS middleware, OpenAPI, and graceful shutdown.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Server Examples"
+  - "Server.init"
+  - "httpx.middleware.cors"
+  - "requestShutdown"
+---
+
+Each server example initializes `httpx.Server` with `try httpx.Server.init(allocator, io, .{ ... })` using `.port = 0` for an OS-assigned loopback port, runs `httpx.Client` requests against it, and stops cleanly via `server.requestShutdown()` or connection limits.
+
+## Minimal HTTP/1.1 server
+
+Initialize `httpx.Server`, register routes, and handle requests on a background thread:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn indexHandler(_: *httpx.router.Context) anyerror!httpx.router.Response {
+    return .{
+        .status = 200,
+        .body = "hello, world!",
+        .contentType = "text/plain; charset=utf-8",
+    };
+}
+
+fn jsonHandler(_: *httpx.router.Context) anyerror!httpx.router.Response {
+    return .{
+        .status = 200,
+        .body = "{\"ok\":true}",
+        .contentType = "application/json",
+    };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .limits = .{ .maxConnections = 2 },
+    });
+    defer server.deinit();
+
+    try server.router.add(.GET, "/", indexHandler, .{});
+    try server.router.add(.GET, "/json", jsonHandler, .{});
+
+    const port = server.localPort();
+    std.debug.print("listening on 127.0.0.1:{d}\n", .{port});
+
+    const ServerThread = struct {
+        fn run(s: *httpx.Server) void {
+            s.run();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, ServerThread.run, .{&server});
+
+    var spin: usize = 0;
+    while (spin < 1000) : (spin += 1) std.Thread.yield() catch {};
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+    const url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/", .{port});
+    defer allocator.free(url);
+    var response = try client.get(url, .{});
+    defer response.deinit();
+    std.debug.print("GET / -> {d} {s}\n", .{ response.status, response.body });
+
+    const jsonUrl = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/json", .{port});
+    defer allocator.free(jsonUrl);
+    var jsonResponse = try client.get(jsonUrl, .{});
+    defer jsonResponse.deinit();
+    std.debug.print("GET /json -> {d} {s}\n", .{ jsonResponse.status, jsonResponse.body });
+
+    t.join();
+}
+```
+
+### Expected output
+
+```text
+listening on 127.0.0.1:54321
+GET / -> 200 hello, world!
+GET /json -> 200 {"ok":true}
+```
+
+## CORS middleware server
+
+Enable the built-in CORS middleware with `server.use(httpx.middleware.cors)`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn dataHandler(_: *httpx.router.Context) anyerror!httpx.router.Response {
+    return .{
+        .status = 200,
+        .body = "{\"data\":\"CORS enabled\"}",
+        .contentType = "application/json",
+    };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .limits = .{ .maxConnections = 5 },
+    });
+    defer server.deinit();
+
+    try server.use(httpx.middleware.cors);
+    try server.get("/api/data", dataHandler);
+
+    const port = server.localPort();
+    std.debug.print("CORS server running on http://127.0.0.1:{d}\n", .{port});
+
+    const ServerThread = struct {
+        fn run(s: *httpx.Server) void {
+            s.run();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, ServerThread.run, .{&server});
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var urlBuf: [128]u8 = undefined;
+    const urlData = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/api/data", .{port});
+    var res = try client.get(urlData, .{});
+    std.debug.print("GET /api/data -> status={d}, body={s}\n", .{ res.status, res.body });
+    res.deinit();
+
+    server.requestShutdown();
+    t.join();
+    std.debug.print("CORS server verification completed successfully.\n", .{});
+}
+```
+
+### Expected output
+
+```text
+CORS server running on http://127.0.0.1:54321
+GET /api/data -> status=200, body={"data":"CORS enabled"}
+CORS server verification completed successfully.
+```
+
+## Typed REST API with OpenAPI 3.1
+
+Define typed handlers returning `!httpx.router.Result(T)`, derive OpenAPI 3.1 schemas at comptime (including quoted wire identifiers), and mount Swagger UI, ReDoc, and Scalar:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+const CreateUserRequest = struct {
+    name: []const u8,
+    email: []const u8,
+};
+
+const UserResponse = struct {
+    id: u64,
+    name: []const u8,
+    email: []const u8,
+};
+
+const UserWire = struct {
+    @"user-name": []const u8,
+    @"@contact": []const u8,
+};
+
+fn createUser(_: *httpx.router.Context, req: CreateUserRequest) !httpx.router.Result(UserResponse) {
+    return .{ .status = .created, .body = .{ .id = 101, .name = req.name, .email = req.email } };
+}
+
+fn getUser(ctx: *httpx.router.Context) !httpx.router.Result(UserResponse) {
+    const id = ctx.paramUint("id") orelse 1;
+    return .{ .body = .{ .id = id, .name = "hari", .email = "hello@example.com" } };
+}
+
+fn updateUser(_: *httpx.router.Context, req: UserWire) !httpx.router.Result(UserWire) {
+    return .{ .status = .accepted, .body = .{ .@"user-name" = req.@"user-name", .@"@contact" = req.@"@contact" } };
+}
+
+fn deleteUser(_: *httpx.router.Context) !httpx.router.Result(void) {
+    return .{ .status = .noContent };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+    });
+    defer server.deinit();
+
+    var client = httpx.Client.init(allocator, io, .{ .timeoutMs = 10_000 });
+    defer client.deinit();
+
+    try server.post("/users", .{
+        .handler = createUser,
+        .operationId = "createUser",
+        .summary = "Create a new user",
+        .tags = &.{"users"},
+        .request = .{ .content = .json, .description = "User to create", .required = true },
+    });
+
+    try server.get("/users/{id:int}", .{
+        .handler = getUser,
+        .operationId = "getUser",
+        .summary = "Retrieve a user by ID",
+        .tags = &.{"users"},
+    });
+
+    try server.put("/users/{id:int}", .{
+        .handler = updateUser,
+        .operationId = "updateUser",
+        .summary = "Update a user",
+        .tags = &.{"users"},
+    });
+
+    try server.delete("/users/{id:int}", .{
+        .handler = deleteUser,
+        .operationId = "deleteUser",
+        .summary = "Delete a user",
+        .tags = &.{"users"},
+    });
+
+    var docs = httpx.docs.init(allocator, &server.router);
+    try docs.mount(.{
+        .title = "HTTPX Typed REST API",
+        .version = "1.0.0",
+        .openapi = .{ .enabled = true, .route = "/openapi.json" },
+        .swagger = .{ .enabled = true, .route = "/docs" },
+        .redoc = .{ .enabled = true, .route = "/redoc" },
+        .scalar = .{ .enabled = true, .route = "/scalar" },
+        .graphiql = .{ .enabled = false },
+    });
+    defer docs.deinit();
+
+    const port = server.localPort();
+    const Runner = struct {
+        fn run(s: *httpx.Server) void {
+            s.run();
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Runner.run, .{&server});
+    defer {
+        server.requestShutdown();
+        thread.join();
+    }
+
+    var urlBuf: [160]u8 = undefined;
+    const postUrl = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/users", .{port});
+    var postResp = try client.post(postUrl, .{
+        .json = .{ .name = "Example Developer", .email = "dev@example.com" },
+    });
+    defer postResp.deinit();
+    std.debug.print("POST /users -> {d} {s}\n", .{ postResp.status, postResp.body });
+
+    const getUrl = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/users/42", .{port});
+    var getResp = try client.get(getUrl, .{});
+    defer getResp.deinit();
+    const user = try getResp.json(UserResponse);
+    std.debug.print("GET /users/42 -> id={d} name={s}\n", .{ user.id, user.name });
+}
+```
+
+### Expected output
+
+```text
+POST /users -> 201 {"id":101,"name":"Example Developer","email":"dev@example.com"}
+GET /users/42 -> id=42 name=hari
+```
+
+## WebSocket upgrade echo server
+
+Handle HTTP requests alongside RFC 6455 WebSocket upgrades via `httpx.websocket.accept`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn echo(session: *httpx.websocket.Session, message: *httpx.websocket.Message, _: ?*anyopaque) anyerror!void {
+    switch (message.kind) {
+        .text => try session.sendText(message.data),
+        .binary => try session.sendBinary(message.data),
+    }
+}
+
+fn wsHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    try httpx.websocket.accept(ctx, .{
+        .callbacks = .{ .onMessage = echo },
+    });
+    return .{};
+}
+
+fn indexHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    return ctx.html("<h1>httpx.zig WebSocket Endpoint</h1>");
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .limits = .{ .maxConnections = 5 },
+    });
+    defer server.deinit();
+
+    try server.get("/", indexHandler);
+    try server.get("/ws", wsHandler);
+
+    const port = server.localPort();
+    const ServerThread = struct {
+        fn run(s: *httpx.Server) void {
+            s.run();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, ServerThread.run, .{&server});
+    defer {
+        server.requestShutdown();
+        t.join();
+    }
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var urlBuf: [128]u8 = undefined;
+    const urlRoot = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/", .{port});
+    var res = try client.get(urlRoot, .{});
+    defer res.deinit();
+    std.debug.print("GET / -> status={d}, len={d}\n", .{ res.status, res.body.len });
+}
+```
+
+### Expected output
+
+```text
+GET / -> status=200, len=38
+```
+
+## Loopback integration test server (`httpx.testing.Server`)
+
+Run isolated integration tests against the full production pipeline with request capture and ephemeral ports:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn echo(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    const body = try std.fmt.allocPrint(ctx.allocator, "{s} {s}: {s}", .{
+        ctx.method.toString(),
+        ctx.path,
+        ctx.body,
+    });
+    return .{
+        .status = 200,
+        .body = body,
+        .contentType = "text/plain; charset=utf-8",
+    };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.testing.Server.init(allocator, io, .{});
+    defer server.deinit();
+
+    try server.route("/get", httpx.testing.json("{\"message\":\"hello\"}"));
+    try server.route("/echo", .{ .method = .POST, .handler = echo });
+    try server.route("/redirect", httpx.testing.redirect("/get", 302));
+    try server.start();
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    const getUrl = try server.url("/get");
+    defer allocator.free(getUrl);
+    var getResponse = try client.get(getUrl, .{});
+    defer getResponse.deinit();
+    std.debug.print("GET /get -> {d} {s}\n", .{ getResponse.status, getResponse.body });
+
+    const echoUrl = try server.url("/echo");
+    defer allocator.free(echoUrl);
+    var echoResponse = try client.post(echoUrl, .{ .text = "payload" });
+    defer echoResponse.deinit();
+    std.debug.print("POST /echo -> {d} {s}\n", .{ echoResponse.status, echoResponse.body });
+
+    const captured = try server.requests(allocator);
+    defer httpx.testing.freeCaptured(allocator, captured);
+    std.debug.print("captured {d} of {d} requests\n", .{
+        server.capturedCount(),
+        server.requestCount(),
+    });
+
+    server.stop();
+}
+```
+
+### Expected output
+
+```text
+GET /get -> 200 {"message":"hello"}
+POST /echo -> 200 POST /echo: payload
+captured 2 of 2 requests
+```
+
+## Related guides
+
+- [Server guide](/httpx.zig/docs/server/)
+- [Routing](/httpx.zig/docs/server/routing/)
+- [REST and OpenAPI](/httpx.zig/docs/server/rest-and-openapi/)
+- [Web examples](/httpx.zig/docs/examples/web/)
+
+## Source
+
+- [Examples directory (`examples/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/examples/)
+- [HTTP server (`src/server/http/core.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/server/http/core.zig)

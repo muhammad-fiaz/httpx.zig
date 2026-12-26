@@ -7,23 +7,39 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+/// HTTP/2 stream and connection error codes.
 pub const ErrorCode = enum(u32) {
+    /// NO_ERROR.
     noError = 0x00,
+    /// PROTOCOL_ERROR.
     protocolError = 0x01,
+    /// INTERNAL_ERROR.
     internalError = 0x02,
+    /// FLOW_CONTROL_ERROR.
     flowControlError = 0x03,
+    /// SETTINGS_TIMEOUT.
     settingsTimeout = 0x04,
+    /// STREAM_CLOSED.
     streamClosed = 0x05,
+    /// FRAME_SIZE_ERROR.
     frameSizeError = 0x06,
+    /// REFUSED_STREAM.
     refusedStream = 0x07,
+    /// CANCEL.
     cancel = 0x08,
+    /// COMPRESSION_ERROR.
     compressionError = 0x09,
+    /// CONNECT_ERROR.
     connectError = 0x0a,
+    /// ENHANCE_YOUR_CALM.
     enhanceYourCalm = 0x0b,
+    /// INADEQUATE_SECURITY.
     inadequateSecurity = 0x0c,
+    /// HTTP_1_1_REQUIRED.
     http11Required = 0x0d,
+    /// Unknown HTTP/2 error code.
     _,
-
+    /// Returns the canonical HTTP/2 error code name.
     pub fn name(self: ErrorCode) []const u8 {
         return switch (self) {
             .protocolError => "PROTOCOL_ERROR",
@@ -37,42 +53,45 @@ pub const ErrorCode = enum(u32) {
     }
 };
 
+/// HTTP/2 stream lifecycle state.
 pub const State = enum {
+    /// Idle stream.
     idle,
+    /// Reserved local stream.
     reservedLocal,
+    /// Reserved remote stream.
     reservedRemote,
+    /// Open stream.
     open,
+    /// Half-closed local stream.
     halfClosedLocal,
+    /// Half-closed remote stream.
     halfClosedRemote,
+    /// Closed stream.
     closed,
-
+    /// Reports whether the state permits active stream processing.
     pub fn isActive(self: State) bool {
         return switch (self) {
             .open, .halfClosedLocal, .halfClosedRemote => true,
             else => false,
         };
     }
-
-    /// May we send DATA on this stream?
+    /// Reports whether data can still be sent on the stream.
     pub fn canSendData(self: State) bool {
         return self == .open or self == .halfClosedRemote;
     }
-
-    /// May we send HEADERS (request/response/trailers)?
-    /// halfClosedRemote allows the response side of an exchange.
+    /// Reports whether headers can still be sent on the stream.
     pub fn canSendHeaders(self: State) bool {
         return switch (self) {
             .idle, .reservedLocal, .open, .halfClosedRemote => true,
             else => false,
         };
     }
-
-    /// May we receive DATA?
+    /// Reports whether data can still be received on the stream.
     pub fn canRecvData(self: State) bool {
         return self == .open or self == .halfClosedLocal;
     }
-
-    /// May we receive HEADERS (trailers included)?
+    /// Reports whether headers can still be received on the stream.
     pub fn canRecvHeaders(self: State) bool {
         return switch (self) {
             .idle, .reservedRemote, .open => true,
@@ -135,14 +154,17 @@ pub const Stream = struct {
     /// Assembled header block fragments (HEADERS + CONTINUATION chain).
     headerBlock: ?std.ArrayList(u8) = null,
 
+    /// Creates a new `Stream` from `id`.
     pub fn init(allocator: Allocator, id: u31) Stream {
         return .{ .id = id, .allocator = allocator };
     }
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *Stream) void {
         if (self.headerBlock) |*b| b.deinit(self.allocator);
     }
 
+    /// Transitions the stream state after sending headers.
     pub fn onSendHeaders(self: *Stream, endStream: bool) error{InvalidState}!void {
         if (!self.state.canSendHeaders()) return error.InvalidState;
         if (self.endStreamSent) return error.InvalidState;
@@ -162,6 +184,7 @@ pub const Stream = struct {
         if (endStream) self.endStreamSent = true;
     }
 
+    /// Transitions the stream state after sending data.
     pub fn onSendData(self: *Stream, endStream: bool) error{InvalidState}!void {
         if (!self.state.canSendData() or self.endStreamSent) return error.InvalidState;
         if (endStream) {
@@ -174,15 +197,18 @@ pub const Stream = struct {
         }
     }
 
+    /// Transitions the stream state after sending RST_STREAM.
     pub fn onSendRst(self: *Stream) void {
         self.state = .closed;
     }
 
+    /// HTTP/2 stream receive errors.
     pub const RecvError = error{
         StreamClosed, // -> connection STREAM_CLOSED under strict handling
         ProtocolError,
     };
 
+    /// Transitions the stream state after receiving headers.
     pub fn onRecvHeaders(self: *Stream, endStream: bool) RecvError!void {
         switch (self.state) {
             .idle => {
@@ -207,6 +233,7 @@ pub const Stream = struct {
         }
     }
 
+    /// Transitions the stream state after receiving a data chunk.
     pub fn onRecvData(self: *Stream, endStream: bool) RecvError!void {
         switch (self.state) {
             .open => {
@@ -224,6 +251,7 @@ pub const Stream = struct {
         }
     }
 
+    /// Transitions the stream state after receiving RST_STREAM.
     pub fn onRecvRst(self: *Stream) void {
         self.state = .closed;
     }

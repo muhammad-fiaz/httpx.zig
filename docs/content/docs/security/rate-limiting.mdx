@@ -1,0 +1,107 @@
+---
+title: Rate Limiting
+description: Fixed-window rate limiter with burst handling, multiple key dimensions, and HTTP response generation.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Rate Limiting"
+  - "security"
+  - "policy.limit"
+  - "policy.windowMs"
+  - "policy.burst"
+  - "policy.ttlMs"
+  - "maxEntries"
+---
+
+`httpx.RateLimiter` limits request rates per key with a fixed-window policy. It stores bounded state and returns remaining allowance or a denial result that converts to an HTTP response.
+
+## Initialize
+
+```zig
+var limiter = httpx.RateLimiter.init(allocator, io, .{
+    .policy = .{
+        .limit = 100,
+        .windowMs = 60_000,
+        .burst = 0,
+        .ttlMs = 300_000,
+    },
+    .maxEntries = 10_000,
+});
+defer limiter.deinit();
+```
+
+<auto-type-table path="../../../src/lib/schemas/web.ts" name="RateLimiterPolicy" />
+
+## Checking limits
+
+Simple check returns the remaining allowance (`?u32`) or `null` when exhausted:
+
+```zig
+if (limiter.check("ip:203.0.113.5", nowMs)) |remaining| {
+    // allowed; attach remaining count if desired
+    _ = remaining;
+} else {
+    // denied
+}
+```
+
+Detailed checks return `RateLimitResult` with the decision and retry information, suitable for headers:
+
+```zig
+const result = try limiter.checkDetailed("user:42");
+if (!result.allowed) {
+    return result.toResponse(ctx);
+}
+```
+
+`toResponse(ctx)` builds a 429 Too Many Requests response with appropriate rate-limit headers. Use `limiter.clear(key)` to reset a single entry and `deinit()` to free all state.
+
+## Key dimensions
+
+`RateLimitDimension` defines how to derive keys:
+
+- `global`: one bucket for all requests.
+- `clientIp`: per client IP address (uses trusted proxy handling when configured).
+- `userId`: per authenticated user identifier.
+- `apiKey`: per API key.
+- `route`: per route path.
+- `userAndRoute` / `ipAndRoute`, combined keys.
+- `custom`: application-provided key.
+
+## Middleware integration
+
+Rate limiting is applied in middleware or route handlers:
+
+```zig
+fn rateLimitMiddleware(ctx: *httpx.router.Context, next: httpx.router.NextFn) anyerror!httpx.router.Response {
+    const key = try std.fmt.allocPrint(ctx.allocator, "ip:{s}", .{ctx.remoteAddress() orelse "unknown"});
+    const result = try limiter.checkDetailed(key);
+    if (!result.allowed) return result.toResponse(ctx);
+    return next(ctx);
+}
+```
+
+Use `server.use(rateLimitMiddleware)` for global limits or route-level middleware for expensive endpoints. Combine with authentication for per-user limits and behind proxies only when `trustForwardedHeaders` and `trustedProxies` are configured correctly; otherwise all clients share the proxy's IP.
+
+## Behavior and bounds
+
+- State is bounded by `maxEntries`; oldest idle entries are evicted when full.
+- Response headers can communicate limit, remaining, and reset time; include `Retry-After` on denial.
+- Windows are fixed per key and reset after `windowMs`.
+- Operations take an explicit monotonic timestamp (`nowMs`) so behavior is deterministic in tests.
+- The limiter does not sleep or block; callers decide how to reject or queue requests.
+
+## Examples
+
+See [Web and sites examples](/httpx.zig/docs/examples/web/) for runnable `httpx.RateLimiter` and security middleware examples.
+
+## Next steps
+
+- [Security](/httpx.zig/docs/security/)
+- [Server auth and security](/httpx.zig/docs/server/auth-and-security/)
+- [Metrics](/httpx.zig/docs/observability/metrics/)
+
+## Source
+
+- [Security middleware (`src/web/http/middleware/security.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/web/http/middleware/security.zig)
+- [TLS implementation (`src/protocols/tls/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/protocols/tls/)

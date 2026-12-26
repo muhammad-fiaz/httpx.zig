@@ -1,0 +1,175 @@
+---
+title: Overview
+description: Native Zig HTTP/1.0, HTTP/1.1, HTTP/2, and HTTP/3 client and server library with TLS 1.3, QUIC, connection pooling, typed routing, REST/OpenAPI, GraphQL, WebSockets, and explicit allocator and std.Io control.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Overview"
+  - "overview"
+  - "std.mem.Allocator"
+  - "std.Io"
+  - "batch"
+  - "error.InvalidConfig"
+  - "error.InvalidRequestOptions"
+---
+
+`httpx.zig` is a native Zig networking library. It provides an HTTP client, an HTTP server, protocol engines, a web framework, parsers, and compression codecs in one module tree. Every stateful type takes an explicit `std.mem.Allocator` and `std.Io` in its initializer. There are no hidden global I/O handles and no hidden allocator.
+
+<Callout type="info" title="Current release">
+  **Version:** `0.2.7` · **Minimum Zig version:** `0.17.0` · **License:** MIT
+</Callout>
+
+## What is httpx.zig?
+
+`httpx.zig` combines two large surfaces:
+
+- **Client:** `httpx.Client` gives you connection pooling, keep-alive reuse, DNS caching, TLS session resumption, retries, redirects, cookies, streaming, multiplexed `batch` requests, streaming downloads with verification, GraphQL requests, WebSocket client sessions, FTP/FTPS, and parser helpers.
+- **Server:** `httpx.Server` gives you a typed router, middleware pipeline, static files, SPA fallback, typed REST endpoints with OpenAPI 3.1 generation, offline API documentation UIs, GraphQL, WebSockets, Server-Sent Events, Jinja-style templates, rate limiting, Prometheus metrics, file watching, and graceful shutdown.
+
+Low-level protocol types are exported under `httpx.http1`, `httpx.http2`, `httpx.http3`, `httpx.quic`, and `httpx.tls` if you need direct control.
+
+## Architecture
+
+```mermaid
+flowchart TB
+    Caller(["Caller (std.mem.Allocator, std.Io)"])
+    Caller --> Client["httpx.Client"]
+    Caller --> Server["httpx.Server"]
+    Caller --> Parsers["httpx.parsing & httpx.compression"]
+
+    subgraph ClientLayer["src/client/"]
+        Client --> ReqBuilder["RequestBuilder, Cookies & Multipart"]
+        ReqBuilder --> RetryEngine["Retry, Redirect & Timeout Engine"]
+        RetryEngine --> Pool["httpx.client.pool"]
+        Client --> Downloads["DownloadManager & Integrity"]
+    end
+
+    subgraph ServerLayer["src/server/ & src/web/"]
+        Server --> SrvHandlers["HTTP/1.x, HTTP/2 & HTTP/3 Handlers"]
+        SrvHandlers --> Router["httpx.Router & Middleware (CORS / CSRF / Helmet)"]
+        Router --> WebApi["REST / OpenAPI 3.1 / Swagger / ReDoc / Scalar"]
+        Router --> Realtime["GraphQL / GraphiQL / WebSockets / SSE"]
+        Router --> ContentWeb["Templates / Static / SPA / SiteHost / Watcher"]
+        Router --> Protection["RateLimiter & httpx.metrics.Registry"]
+    end
+
+    subgraph ParsingCodecLayer["src/parsing/ & src/compression/"]
+        Parsers --> DomParse["HTML / XML DOM & CSS Selectors"]
+        Parsers --> Syndication["Feeds (RSS/Atom/JSON) / Robots / Sitemaps"]
+        Parsers --> Codecs["Gzip / Deflate / Brotli / Zstd"]
+        Client --> Parsers
+        Server --> Codecs
+    end
+
+    subgraph NetAndTls["src/net/ & src/protocols/tls/"]
+        Pool --> Dns["httpx.net.dns & DnsCache"]
+        Pool --> Proxy["httpx.net.proxy (CONNECT / SOCKS4 / SOCKS5h)"]
+        Pool --> TlsCache["httpx.tls.SessionCache (native TLS 1.3 & mTLS)"]
+    end
+
+    subgraph TransportLayer["src/protocols/, src/sockets/, src/concurrency/ & src/signals/"]
+        Pool --> Proto["http1 | http2 (HPACK) | http3 (QPACK) | quic | ftp"]
+        Proto --> Socks["httpx.tls | httpx.tcp | httpx.udp"]
+        SrvHandlers --> Socks
+        Socks --> Runtime["WorkerPool & Signals -> std.Io + std.mem.Allocator"]
+    end
+```
+
+The source tree is layered from bottom to top:
+
+<auto-type-table path="../../src/lib/schemas/core.ts" name="ArchitectureLayerMap" />
+
+## Design principles
+
+- **Explicit ownership.** Constructors accept an allocator and `std.Io`. Values you receive are owned by you unless the API says they are borrowed.
+- **Type-safe configuration with `zigantic`.** Internal configuration schemas use `zigantic` for type-safe defaults and runtime validation. Options are passed as anonymous struct literals (`httpx.Client.init(allocator, io, .{ .timeoutMs = 5_000 })`); unknown fields fail at compile time and invalid values return typed errors such as `error.InvalidConfig` or `error.InvalidRequestOptions`.
+- **Separate client and server types.** `httpx.Response` is the client response type. `httpx.router.Response` is the server response type. `httpx.router.Context` is the server request context.
+- **No implicit output.** The server never prints to stdout or stderr. Logging uses callbacks that you provide.
+
+## Quick example
+
+A complete client request:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var client = httpx.Client.init(allocator, io, .{
+        .timeoutMs = 10_000,
+        .maxRetries = 2,
+    });
+    defer client.deinit();
+
+    var res = try client.get("https://example.com/", .{});
+    defer res.deinit();
+
+    std.debug.print("{d} {s}\n", .{ res.status, res.bytes() });
+}
+```
+
+A complete server:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn hello(_: *httpx.router.Context) anyerror!httpx.router.Response {
+    return .{ .status = 200, .body = "hello from httpx.zig" };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 8080,
+    });
+    defer server.deinit();
+
+    try server.get("/hello", hello);
+    server.serve();
+}
+```
+
+## Where to start
+
+<Cards>
+  <Card
+    title="Getting Started"
+    description="Install the package, wire build.zig, and send your first request and server."
+    href="/httpx.zig/docs/getting-started/"
+  />
+  <Card
+    title="Client Guide"
+    description="Configuration, requests, responses, pooling, DNS, TLS, proxies, and downloads."
+    href="/httpx.zig/docs/client/"
+  />
+  <Card
+    title="Server Guide"
+    description="Configuration, routing, handlers, middleware, REST/OpenAPI, GraphQL, and WebSockets."
+    href="/httpx.zig/docs/server/"
+  />
+  <Card
+    title="API Reference"
+    description="Public facade, Client, Server, Router, and web API maps."
+    href="/httpx.zig/docs/api/"
+  />
+</Cards>
+
+## Project status
+
+`httpx.zig` evolves actively. Breaking API changes can occur between minor releases. Check the [repository releases](https://github.com/muhammad-fiaz/httpx.zig/releases) before you upgrade. Contributions are welcome; see [Contributing](/httpx.zig/docs/contributing/).
+
+## Source
+
+- [Root public facade (`src/httpx.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/httpx.zig)
+- [Build configuration (`build.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/build.zig)

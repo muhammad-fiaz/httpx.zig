@@ -1,0 +1,115 @@
+---
+title: Retries, Redirects, and Timeouts
+description: Configure retry policy, redirect behavior, timeouts, response limits, and cancellation for the HTTP client.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Retries, Redirects, and Timeouts"
+  - "client"
+  - "timeoutMs"
+  - "error.Timeout"
+  - "maxResponseSize"
+  - "error.ResponseTooLarge"
+  - "followRedirects"
+---
+
+## Timeouts
+
+`timeoutMs` bounds connection setup and response reading. It can be set on the client and overridden per request.
+
+```zig
+var client = httpx.Client.init(allocator, io, .{
+    .timeoutMs = 10_000,
+});
+defer client.deinit();
+
+var res = try client.get("https://example.com/slow", .{
+    .timeoutMs = 25_000,
+});
+defer res.deinit();
+```
+
+A timeout returns `error.Timeout`. For streaming requests the timeout applies to connection and read operations; use short timeouts with retry logic for upstream calls.
+
+## Response size limits
+
+`maxResponseSize` caps the buffered response body. If a response exceeds the limit, the request fails with `error.ResponseTooLarge`. Client-wide and per-request values are both supported.
+
+```zig
+var res = try client.get("https://example.com/data.json", .{
+    .maxResponseSize = 4 * 1024 * 1024,
+});
+defer res.deinit();
+```
+
+## Redirects
+
+The client follows 301, 302, 303, 307, and 308 responses when `followRedirects` is true (default). `maxRedirects` defaults to `10` on the client and can be overridden per request.
+
+- 301, 302, and 303 switch the method to `GET` and drop the body where HTTP semantics require it.
+- 307 and 308 preserve the method and body.
+- Credentials such as `Authorization` are stripped on cross-origin redirects.
+- Relative `Location` headers are resolved against the request URL.
+
+```zig
+var res = try client.get("https://example.com/redirect", .{
+    .followRedirects = false,
+});
+defer res.deinit();
+
+std.debug.print("status={d} location={?s}\n", .{
+    res.status,
+    res.header("location"),
+});
+```
+
+Exceeding the redirect limit returns an error.
+
+## Retries
+
+Retries are disabled by default (`maxRetries = 0`). Configure them on the client or per request:
+
+```zig
+var client = httpx.Client.init(allocator, io, .{
+    .maxRetries = 2,
+    .retryMs = 500,
+    .retryStatusCodes = &.{ 502, 503, 504 },
+    .retryUnsafeMethods = false,
+});
+defer client.deinit();
+```
+
+Behavior:
+
+- Retryable transport errors are `ConnectFailed`, `DnsFailed`, `Timeout`, `ReadFailed`, and `WriteFailed`.
+- Retryable status codes come from `retryStatusCodes`. By default only 502, 503, and 504 are retried.
+- Non-idempotent methods (POST, PATCH, and others that are not safe) are only retried when `retryUnsafeMethods = true` or the request has a replayable body.
+- The delay starts at `retryMs` and doubles per attempt, capped at 60,000 ms.
+- A `Retry-After` header on the response is honored when it contains a valid delta-seconds value or HTTP date.
+- `maxRetries` is limited to 100; larger values fail validation.
+
+`requestStream` does not retry after streaming starts. For batch requests, retries run each request through the normal path rather than the multiplexed path.
+
+## Cancellation
+
+Pass `.cancel = &flag` where `flag` is a `std.atomic.Value(bool)`. Setting the flag to `true` stops waiting, I/O loops, and retry delays, and the request returns `error.Cancelled`.
+
+```zig
+var cancel = std.atomic.Value(bool).init(false);
+var res = try client.get("https://example.com/job", .{ .cancel = &cancel });
+```
+
+## Protocol selection
+
+`httpVersion` and the flags `http10`, `http11`, `http2`, and `http3` select the protocol. Per-request settings override client defaults. HTTP/2 uses ALPN over TLS or h2c; HTTP/3 uses QUIC over UDP. See [Protocols](/httpx.zig/docs/protocols/).
+
+## Next steps
+
+- [Connection pooling and DNS](/httpx.zig/docs/client/connection-pooling-and-dns/)
+- [TLS and certificates](/httpx.zig/docs/client/tls-and-certificates/)
+- [Response limits and streaming](/httpx.zig/docs/client/multipart-and-streaming/)
+
+## Source
+
+- [HTTP client (`src/client/http/core.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/core.zig)
+- [Request builder (`src/client/http/request.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/request.zig)

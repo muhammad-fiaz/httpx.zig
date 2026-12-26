@@ -1,0 +1,4 @@
+swagger-ui-dist 5.36.0
+Source: https://registry.npmjs.org/swagger-ui-dist/-/swagger-ui-dist-5.36.0.tgz
+Release: https://github.com/swagger-api/swagger-ui/releases/tag/v5.36.0
+License: Apache-2.0

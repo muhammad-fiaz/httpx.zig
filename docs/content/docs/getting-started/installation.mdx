@@ -1,0 +1,119 @@
+---
+title: Installation
+description: Add httpx.zig to a Zig 0.17.x project with zig fetch, pin a release tag, or use a local checkout.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Installation"
+  - "getting started"
+  - "x86_64"
+  - "aarch64"
+  - "x86"
+  - "std.Io"
+  - "build.zig.zon"
+---
+
+`httpx.zig` is a Zig package. It requires **Zig 0.17.0 or newer** (CI uses 0.17.1). Supported operating systems are Linux, Windows, and macOS across `x86_64`, `aarch64`, and, on Linux and Windows, `x86`.
+
+<Callout type="warning" title="Zig version">
+  Earlier Zig versions such as 0.14, 0.15, and 0.16 do not have the `std.Io` API this library uses. Install Zig 0.17.0 or newer before you add the package.
+</Callout>
+
+## Requirements
+
+`httpx.zig` exposes `@import("httpx")` under package name `httpx` (MIT licensed).
+
+<auto-type-table path="../../../src/lib/schemas/core.ts" name="CompatibilityMatrix" />
+
+The package depends on `zstd`, `brotli`, `loaders`, `tint`, `env`, `regex`, and `zigantic`. Zig resolves these from `build.zig.zon` during `zig fetch`.
+
+## Add the dependency
+
+<Tabs items={['Release tag', 'Main branch', 'Local checkout']}>
+  <Tab value="Release tag">
+    ```bash
+    zig fetch --save https://github.com/muhammad-fiaz/httpx.zig/archive/refs/tags/0.2.7.tar.gz
+    ```
+
+    This adds an `httpx` dependency with a content hash to your `build.zig.zon`.
+  </Tab>
+  <Tab value="Main branch">
+    ```bash
+    zig fetch --save git+https://github.com/muhammad-fiaz/httpx.zig.git
+    ```
+
+    Use this path for the latest development version. Expect API changes between releases.
+  </Tab>
+  <Tab value="Local checkout">
+    Clone the repository and point your `build.zig.zon` at the checkout:
+
+    ```zig
+    .dependencies = .{
+        .httpx = .{
+            .path = "../httpx.zig",
+        },
+    },
+    ```
+  </Tab>
+</Tabs>
+
+## Manual dependency entry
+
+```zig
+.dependencies = .{
+    .httpx = .{
+        .url = "https://github.com/muhammad-fiaz/httpx.zig/archive/refs/tags/0.2.7.tar.gz",
+        .hash = "httpx-0.2.7-...",
+    },
+},
+```
+
+Run `zig fetch --save <url>` once to let Zig write the correct hash.
+
+## Finish setup
+
+<Steps>
+<Step>
+
+### Add the dependency
+
+Use one method above. Confirm `.httpx` is in `build.zig.zon`.
+
+</Step>
+<Step>
+
+### Wire the module into build.zig
+
+Add the dependency module to your executable. See [Project integration](/httpx.zig/docs/getting-started/project-integration/) for the full `build.zig` code.
+
+</Step>
+<Step>
+
+### Compile a program that imports httpx
+
+```bash
+zig build
+```
+
+If the import resolves, the package is installed.
+
+</Step>
+</Steps>
+
+## Common setup issues
+
+- **`minimum_zig_version` error:** Upgrade to Zig 0.17.1. Earlier versions such as 0.14 or 0.15 do not have the `std.Io` API used by this library.
+- **Hash mismatch:** Re-run `zig fetch --save <url>` for the exact tag. Do not copy hashes between releases.
+- **Link errors for `ws2_32` on Windows:** The library links Winsock. When you build example executables yourself, link `ws2_32` and `mswsock` with `compile.root_module.linkSystemLibrary`.
+- **`@import("httpx")` not found:** Add the dependency import to your executable's `root_module` as shown in [Project integration](/httpx.zig/docs/getting-started/project-integration/).
+
+## Next steps
+
+- [Project integration](/httpx.zig/docs/getting-started/project-integration/)
+- [Your first request](/httpx.zig/docs/getting-started/first-request/)
+- [Your first server](/httpx.zig/docs/getting-started/first-server/)
+
+## Source
+
+- [Build configuration (`build.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/build.zig)
+- [Package manifest (`build.zig.zon`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/build.zig.zon)

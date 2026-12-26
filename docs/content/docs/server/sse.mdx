@@ -1,0 +1,78 @@
+---
+title: Server-Sent Events (SSE)
+description: Emit standards-compliant text/event-stream responses and parse SSE frames with httpx.sse.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Server-Sent Events"
+  - "SSE"
+  - "httpx.sse.Writer"
+  - "EventWriter"
+---
+
+`httpx.sse.Writer` (alias for `EventWriter`) formats `text/event-stream` payloads with safe multi-line `data:` framing, event names, event IDs, retry intervals, and comments.
+
+## Emit SSE events
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn events(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    var writer = httpx.sse.Writer.init(ctx.allocator);
+    defer writer.deinit();
+
+    try writer.writeEvent(&.{"Connected to SSE live stream"}, .{
+        .event = "status",
+        .id = 1,
+        .retryMs = 5000,
+    });
+    try writer.writeComment("keep-alive");
+
+    return .{
+        .status = 200,
+        .body = try ctx.allocator.dupe(u8, writer.buffered()),
+        .contentType = "text/event-stream; charset=utf-8",
+        .headers = &.{
+            .{ .name = "Cache-Control", .value = "no-cache" },
+            .{ .name = "Connection", .value = "keep-alive" },
+        },
+    };
+}
+```
+
+```text
+event: status
+id: 1
+retry: 5000
+data: Connected to SSE live stream
+
+: keep-alive
+```
+
+## Event options
+
+<auto-type-table path="../../../src/lib/schemas/web.ts" name="SseEventConfig" />
+
+- `writeEvent(dataLines, opts)` prefixes every line in `dataLines` with `data:`.
+- `writeComment(text)` emits `: <text>\n\n`.
+- `buffered()` returns the accumulated `[]const u8` stream bytes.
+
+## Next steps
+
+- [WebSocket Server](/httpx.zig/docs/server/websockets/)
+- [Live Reload and Watching](/httpx.zig/docs/server/live-reload-and-watching/)
+- [Web and sites examples](/httpx.zig/docs/examples/web/)
+
+## Source
+
+- [SSE writer (`src/web/http/sse/writer.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/web/http/sse/writer.zig)
+
+## Client Convenience Method
+
+Open an incremental SSE stream directly from an `httpx.Client` (sets `Accept: text/event-stream` and `Cache-Control: no-cache`, no options argument required):
+
+```zig
+var stream = try client.sse("https://example.com/events");
+defer stream.deinit();
+```

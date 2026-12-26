@@ -1,0 +1,82 @@
+---
+title: Metrics
+description: Prometheus-compatible /metrics export, counter, gauge, and histogram registries, and server snapshots.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Metrics"
+  - "observability"
+  - "Counter"
+  - "Gauge"
+  - "Histogram"
+  - "MetricsSnapshot"
+---
+
+`httpx.metrics` provides a metrics registry with counters, gauges, histograms, snapshots, and Prometheus text export. The server integrates metrics through `server.metrics(path)` and `server.metricsSnapshot()`.
+
+## Server metrics endpoint
+
+```zig
+var server = try httpx.Server.init(allocator, io, .{
+    .host = "127.0.0.1",
+    .port = 8080,
+});
+defer server.deinit();
+
+try server.metrics("/metrics");
+server.serve();
+```
+
+`GET /metrics` returns Prometheus text format with server request counts, error counts, latency histograms, connection/stream gauges, and protocol counters. The endpoint is registered like any route; protect it with middleware or network policy in production.
+
+## Registry API
+
+`httpx.metrics.Registry` owns metric families:
+
+- `Counter`: monotonically increasing count (`add(n)`, `get()`).
+- `Gauge`: current value (`set(val)`, `add(val)`, `get()`, `reset()`).
+- `Histogram`: latency/size distribution with buckets (`observe(seconds)`, `getCount()`, `getSumSeconds()`, `getBucketCount(idx)`, `reset()`).
+- `Registry.reset()` resets all metrics.
+
+Register metrics at application startup and pass the registry to handlers that need custom instrumentation. Atomic operations are used for updates so handlers on multiple workers can record concurrently.
+
+## Snapshots
+
+`server.metricsSnapshot()` returns a `MetricsSnapshot` with point-in-time counters and gauges for the server. `server.snapshot()` returns the broader server state snapshot. `httpx.metrics.serverErrorRate(snapshot)` computes an error ratio from a server snapshot for alerting.
+
+Use snapshots for health endpoints, admin dashboards, or tests that assert request counts without scraping Prometheus text.
+
+## Example metrics payload
+
+The Prometheus output follows the standard text exposition format:
+
+```text
+# HELP httpx_requests_total Total HTTP requests handled
+# TYPE httpx_requests_total counter
+httpx_requests_total 42
+# HELP httpx_request_duration_seconds Request duration in seconds
+# TYPE httpx_request_duration_seconds histogram
+httpx_request_duration_seconds_bucket{le="0.005"} 40
+...
+```
+
+Exact metric names and buckets are defined by the server's metrics registry; scrape `/metrics` to see the active set for your build.
+
+## Testing servers
+
+`httpx.testing.Server` exposes `requestCount()`, `requests()`, `lastRequest()`, `capture()`, and `resetRequests()`. These counters and captured requests make it easy to assert handler behavior and metrics-related logic in tests without network timing races.
+
+## Examples
+
+See [Web and sites examples](/httpx.zig/docs/examples/web/) for runnable `/metrics`, snapshot, and `httpx.testing.Server` telemetry code.
+
+## Next steps
+
+- [Structured Logging](/httpx.zig/docs/observability/logging/)
+- [Client and Server Events](/httpx.zig/docs/observability/events/)
+- [Server overview](/httpx.zig/docs/server/)
+- [Benchmarks reference](/httpx.zig/docs/reference/benchmarks/)
+
+## Source
+
+- [Logging (`src/observability/logging.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/observability/logging.zig)

@@ -1,0 +1,13 @@
+{
+  "title": "Reference",
+  "description": "Compatibility, configuration tables, troubleshooting, benchmarks, and project information.",
+  "pages": [
+    "index",
+    "compatibility",
+    "configuration",
+    "troubleshooting",
+    "benchmarks",
+    "feature-coverage",
+    "project"
+  ]
+}

@@ -1,0 +1,90 @@
+---
+title: WebSocket Client
+description: Open RFC 6455 WebSocket sessions with the native client, custom headers, subprotocols, compression, and auth.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "WebSocket Client"
+  - "client"
+  - "headers"
+  - "subprotocols"
+  - "compression"
+  - "false"
+  - "connectMs"
+---
+
+`httpx.websocket.Client` is the native WebSocket client. It performs the HTTP upgrade, validates the handshake, and returns a session for text, binary, ping/pong, and close frames.
+
+Client configuration is validated before connecting: subprotocols must be HTTP tokens, extra headers must not contain CR/LF or reserved WebSocket handshake headers, and auth credentials must be well formed. Compression is enabled only when the server agrees to `server_no_context_takeover` without reduced window bits.
+
+## Connect
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var ws = try httpx.websocket.Client.init(allocator, io, .{
+        .connectMs = 5_000,
+        .auth = .{ .scheme = .bearer, .token = "demo-token" },
+    });
+    defer ws.deinit();
+
+    var session = try ws.connect("ws://127.0.0.1:8080/ws");
+    defer session.deinit();
+
+    try session.sendText("hello over websocket");
+    if (try session.receiveText()) |reply| {
+        defer allocator.free(reply);
+        std.debug.print("received: {s}\n", .{reply});
+    }
+    try session.close(1000, "done");
+}
+```
+
+## Client config
+
+<auto-type-table path="../../../src/lib/schemas/web.ts" name="WebSocketClientConfig" />
+
+### Session tuning (`session`)
+
+<auto-type-table path="../../../src/lib/schemas/web.ts" name="WebSocketSessionConfig" />
+
+## Session operations
+
+A connected session supports:
+
+- `sendText(text)` and `sendBinary(bytes)`
+- `ping(payload)` and `pong(payload)`
+- `receive()`, `receiveText()`, `receiveBinary()`, and `receiveEvent()`
+- `close(code, reason)` and `deinit()`
+
+Frame reads enforce configurable maximum frame and message sizes, read/write timeouts, automatic pong replies (`autoPong = true`), and optional inflate limits when compression is enabled.
+
+The server side, including callback config and handshake authentication, is documented in [WebSocket Server](/httpx.zig/docs/server/websockets/).
+
+## Next steps
+
+- [WebSocket Server](/httpx.zig/docs/server/websockets/)
+- [Server-Sent Events (SSE)](/httpx.zig/docs/server/sse/)
+- [GraphQL client](/httpx.zig/docs/client/graphql-client/)
+- [Examples](/httpx.zig/docs/examples/client/)
+
+## Shorthand via `httpx.Client`
+
+When you already own an `httpx.Client`, call `client.ws(url, config)` to reuse its allocator and `std.Io`:
+
+```zig
+var session = try client.ws("wss://example.com/ws", .{});
+defer session.deinit();
+```
+
+## Source
+
+- [HTTP client (`src/client/http/core.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/core.zig)
+- [Request builder (`src/client/http/request.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/request.zig)

@@ -1,0 +1,57 @@
+---
+title: Protocols
+description: Protocol engines and codecs for HTTP/1.x, HTTP/2, HTTP/3, QUIC, TLS, and FTP/FTPS.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Protocols"
+  - "protocols"
+  - "Client"
+  - "Server"
+---
+
+`httpx.zig` implements its protocol engines in Zig. The high-level `Client` and `Server` types use these engines, and the low-level modules are exported through `httpx` for direct control.
+
+## Protocol matrix
+
+<auto-type-table path="../../../src/lib/schemas/protocols.ts" name="ProtocolSupportMatrix" />
+
+## Guides in this section
+
+<Cards>
+  <Card
+    title="HTTP/1.0 and HTTP/1.1"
+    description="Request and response parsing, chunked transfer, keep-alive, and LF tolerance."
+    href="/httpx.zig/docs/protocols/http1/"
+  />
+  <Card
+    title="HTTP/2"
+    description="HPACK, streams, flow control, h2 over TLS ALPN, and h2c."
+    href="/httpx.zig/docs/protocols/http2/"
+  />
+  <Card
+    title="HTTP/3 and QUIC"
+    description="QPACK, QUIC transport, loss recovery, congestion control, 0-RTT, and version negotiation."
+    href="/httpx.zig/docs/protocols/http3-and-quic/"
+  />
+  <Card
+    title="TLS"
+    description="Native TLS 1.3 and TLS 1.2 client and server, X.509 verification, mTLS, ALPN, and session resumption."
+    href="/httpx.zig/docs/protocols/tls/"
+  />
+  <Card
+    title="FTP and FTPS"
+    description="Passive mode, explicit AUTH TLS, streaming uploads and downloads, and resumption."
+    href="/httpx.zig/docs/protocols/ftp/"
+  />
+</Cards>
+
+## Next steps
+
+- [HTTP/1](/httpx.zig/docs/protocols/http1/)
+- [TLS](/httpx.zig/docs/protocols/tls/)
+- [HTTPS and certificate setup](/httpx.zig/docs/client/tls-and-certificates/)
+
+## Source
+
+- [Protocol engines (`src/protocols/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/protocols/)

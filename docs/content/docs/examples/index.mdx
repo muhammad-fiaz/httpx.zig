@@ -1,0 +1,106 @@
+---
+title: Examples Overview
+description: How to build and run the repository examples, and where each category lives.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Examples Overview"
+  - "examples"
+  - "build.zig"
+  - "allocator"
+  - "std.Thread.spawn"
+  - "simpleGet"
+  - "postJson"
+---
+
+The `examples/` directory contains runnable Zig programs that exercise the client, server, protocols, web layer, downloads, networking, and parsing across 80 Zig source files grouped by use case. See `examples/README.md` for the full file-by-file index and build targets.
+
+## Build examples
+
+From the repository root:
+
+```bash
+# Check formatting
+zig fmt --check src/ examples/
+
+# Build all examples
+zig build build-all-examples -j2 --summary all
+```
+
+Compile all examples or copy any complete example block below into your own project entry point (`main.zig`) after adding `httpx` in `build.zig.zon` and `build.zig`.
+
+## How examples own resources
+
+Examples follow the same ownership rules as the library:
+
+1. Create a `std.heap.DebugAllocator(.{})` and defer `deinit()`.
+2. Get `allocator` and `io = std.Io.Threaded.global_single_threaded.io()`.
+3. Initialize `httpx.Client.init(...)` or `try httpx.Server.init(...)` with an options literal.
+4. Defer `deinit()` for clients, servers, routers, documents, and results.
+5. Start servers on a background thread with `server.start()` or `std.Thread.spawn`, then use `server.requestShutdown()` and join.
+
+Many examples run a server and client together on `127.0.0.1` with `port = 0`, then shut down automatically after verification.
+
+## Directory layout
+
+```text
+examples/
+├── client/              Basic requests, headers, pooling, retries, concurrency, streaming, multipart
+│   └── downloads/       Download, verification, resume, progress, batch, update
+├── server/              Routing, REST/OpenAPI, auth, middleware, cookies, sessions, SSE, testing
+│   └── signals/         Default, custom, and manual shutdown-signal handling
+├── protocols/           HTTP/1.0, HTTP/1.1, HTTP/2, HTTP/3, TLS, mTLS, WebSocket, FTP/FTPS
+├── web/                 Static files, embedded assets, SPA fallback, live reload, templates, website
+├── parsing/             Document parsing, selectors, extraction, mutation, streaming
+├── networking/          DNS resolution/cache, local TCP/UDP sockets
+├── development/         Development server, file watcher, manual browser demo server
+└── integration/         Full client + server + web integration
+```
+
+`examples/README.md` lists every retained example, its build target, purpose, and network/platform requirements. Examples that need outbound network access handle connection failures gracefully; signal examples are compile-only in the build matrix because they run until interrupted.
+
+## Categories
+
+<Cards>
+  <Card
+    title="Client"
+    description="GET and typed POST JSON requests, custom headers, connection pooling, retry loops, Response.reader(), multipart uploads, interceptors, concurrent requests, proxies, and download workflows."
+    href="/httpx.zig/docs/examples/client/"
+  />
+  <Card
+    title="Server"
+    description="Minimal HTTP/1.1 servers, routing, CORS and security middleware, typed REST endpoints with OpenAPI 3.1/Swagger/ReDoc/Scalar, GraphQL + GraphiQL, sessions, SSE, and httpx.testing.Server."
+    href="/httpx.zig/docs/examples/server/"
+  />
+  <Card
+    title="Protocols"
+    description="HTTP/1.0/1.1, HTTP/2 cleartext and TLS with HPACK/multiplexing, HTTP/3 over QUIC with TLS 1.3 and 0-RTT, mutual TLS, WebSocket, and FTP/FTPS loopback."
+    href="/httpx.zig/docs/examples/protocols/"
+  />
+  <Card
+    title="Downloads"
+    description="Remote metadata, existing-file policies, verified atomic downloads with SHA-256 and checksum manifests, partial range resume, backup updates, custom progress callbacks, and worker-pool batch transfers."
+    href="/httpx.zig/docs/examples/downloads/"
+  />
+  <Card
+    title="Networking and parsing"
+    description="DNS resolution and TTL caching, connectivity checks, local TCP/UDP sockets, HTML/XML/feed/robots/sitemap parsing, CSS selectors, extraction, mutation, and streaming."
+    href="/httpx.zig/docs/examples/networking-and-parsing/"
+  />
+  <Card
+    title="Web and sites"
+    description="Static files with ETags, embedded assets, SPA fallback, live reload injection, debounced file watching, development server, templates, website, metrics, and cookies."
+    href="/httpx.zig/docs/examples/web/"
+  />
+</Cards>
+
+## Next steps
+
+- [Client examples](/httpx.zig/docs/examples/client/)
+- [Server examples](/httpx.zig/docs/examples/server/)
+- [Protocol examples](/httpx.zig/docs/examples/protocols/)
+
+## Source
+
+- [Runnable examples (`examples/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/examples/)
+- [Example build targets (`build.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/build.zig)

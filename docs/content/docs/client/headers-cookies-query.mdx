@@ -1,0 +1,127 @@
+---
+title: Headers, Cookies, and Query Parameters
+description: Set request headers, encode query parameters, read response headers, and manage cookies.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Headers, Cookies, and Query Parameters"
+  - "client"
+  - "null"
+  - "res.headers"
+  - "basicAuth"
+  - "Authorization"
+---
+
+## Request headers
+
+Headers can be provided as a named-field struct literal or as a slice of `httpx.Header` pairs.
+
+```zig
+var res = try client.get("https://example.com/", .{
+    .headers = .{
+        .accept = "application/json",
+        .user_agent = "httpx.zig-demo/1.0",
+        .authorization = "Bearer demo-token",
+    },
+});
+defer res.deinit();
+```
+
+Header names are written with underscores in the struct shorthand (`.user_agent` becomes `User-Agent`). For unusual header names, pass explicit pairs:
+
+```zig
+const headers = [_]httpx.Header{
+    .{ .name = "X-Request-ID", .value = "req-42" },
+    .{ .name = "Accept", .value = "application/json" },
+};
+
+var res = try client.get("https://example.com/", .{ .headers = &headers });
+defer res.deinit();
+```
+
+The client validates header names and values and rejects CR or LF characters in values to prevent header injection.
+
+## Query parameters
+
+Use `.query` to append percent-encoded parameters. `client.builder(...).query(name, value)` appends one parameter at a time.
+
+```zig
+var res = try client.get("https://example.com/search", .{
+    .query = .{
+        .q = "zig http client",
+        .page = "2",
+    },
+});
+defer res.deinit();
+```
+
+If the URL already has a query string, additional parameters are appended with `&`. Parameter values are percent-encoded; do not pre-encode them yourself.
+
+## Response headers
+
+`res.header("name")` performs a case-insensitive lookup and returns a borrowed slice, or `null`.
+
+```zig
+if (res.header("content-type")) |contentType| {
+    std.debug.print("content-type: {s}\n", .{contentType});
+}
+if (res.header("etag")) |etag| {
+    std.debug.print("etag: {s}\n", .{etag});
+}
+```
+
+The slice is valid until `res.deinit()`. Duplicate headers are stored as separate entries in `res.headers`.
+
+## Cookies
+
+Send cookie values for a single request with `.cookie`:
+
+```zig
+var res = try client.get("https://example.com/account", .{
+    .cookie = "session=abc123; theme=dark",
+});
+defer res.deinit();
+```
+
+The client owns an automatic RFC 6265 cookie jar (`client.cookies`, enabled by default). Responses carrying `Set-Cookie` are ingested across requests and redirects, and matching cookies are attached to subsequent requests to the same origin and path (respecting `Secure` over HTTPS and optional `domainPolicy` validation).
+
+You can tune or disable the jar in `Client.init`:
+
+```zig
+var client = httpx.Client.init(allocator, io, .{
+    .cookies = .{
+        .enabled = true,
+        .maxCookies = 4096,
+    },
+});
+defer client.deinit();
+```
+
+For manual cookie management without `Client`, `httpx.client.cookies.Jar.init(allocator, io, .{})` exposes `setFromHeader` and `cookieHeader` directly.
+
+For server-side cookie parsing and setting, see [Server handlers and responses](/httpx.zig/docs/server/handlers-and-responses/).
+
+## Authentication shortcuts
+
+```zig
+// Bearer token
+var res = try client.get(url, .{ .bearerAuth = "token-value" });
+defer res.deinit();
+
+// Basic auth
+var res2 = try client.get(url, .{ .basicAuth = "user:password" });
+defer res2.deinit();
+```
+
+`basicAuth` takes a `"user:password"` string; the client base64-encodes it into the `Authorization` header. Bearer and Basic values are not placed into URLs, so they do not appear in access logs.
+
+## Next steps
+
+- [Bodies and JSON](/httpx.zig/docs/client/bodies-and-json/)
+- [Retries, redirects, and timeouts](/httpx.zig/docs/client/retries-redirects-timeouts/)
+- [Security](/httpx.zig/docs/security/)
+
+## Source
+
+- [HTTP client (`src/client/http/core.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/core.zig)
+- [Request builder (`src/client/http/request.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/request.zig)

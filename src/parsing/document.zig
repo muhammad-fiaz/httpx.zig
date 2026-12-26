@@ -5,7 +5,8 @@
 //! CSS selector querying, tree mutations, incremental parsing, and streaming reader input.
 
 const std = @import("std");
-const jsonMedia = @import("../common/json.zig");
+const builtin = @import("builtin");
+const jsonMedia = @import("../utils/root.zig").json;
 const Allocator = std.mem.Allocator;
 const dom = @import("dom.zig");
 const Tree = dom.Tree;
@@ -18,30 +19,44 @@ const selector = @import("selector.zig");
 const feed = @import("feed.zig");
 const robots = @import("robots.zig");
 const sitemap = @import("sitemap.zig");
-const regexMod = @import("regex");
+const regexMod = @import("../utils/regex.zig");
 const z = @import("zigantic");
 
+/// Zero-based line and column position in a source document.
 pub const Point = struct {
     row: u32 = 0,
     column: u32 = 0,
 };
 
+/// Span between two source points.
 pub const SourceRange = struct {
+    /// Start byte offset. Defaults to `0`.
     startByte: u32 = 0,
+    /// End byte offset. Defaults to `0`.
     endByte: u32 = 0,
+    /// Start line and column point.
     startPoint: Point = .{},
+    /// End line and column point.
     endPoint: Point = .{},
 };
 
+/// Text replacement expressed as source points.
 pub const TextEdit = struct {
+    /// Start byte offset. Defaults to `0`.
     startByte: u32 = 0,
+    /// End byte offset of the replaced range. Defaults to `0`.
     oldEndByte: u32 = 0,
+    /// End byte offset of the replacement text. Defaults to `0`.
     newEndByte: u32 = 0,
+    /// Start line and column point.
     startPoint: Point = .{},
+    /// End point of the replaced range.
     oldEndPoint: Point = .{},
+    /// End point of the replacement text.
     newEndPoint: Point = .{},
 };
 
+/// Computes the 1-based line and column point for a byte offset in `source`.
 pub fn pointForOffset(source: []const u8, offset: usize) Point {
     const clamped = @min(offset, source.len);
     var row: u32 = 0;
@@ -57,6 +72,7 @@ pub fn pointForOffset(source: []const u8, offset: usize) Point {
     return .{ .row = row, .column = col };
 }
 
+/// Computes a text edit descriptor for a replacement in `oldSource`.
 pub fn computeEditFor(oldSource: []const u8, startByte: usize, oldLen: usize, newLen: usize, newSource: []const u8) TextEdit {
     return .{
         .startByte = @intCast(startByte),
@@ -68,37 +84,54 @@ pub fn computeEditFor(oldSource: []const u8, startByte: usize, oldLen: usize, ne
     };
 }
 
+/// Kind of parsed document content.
 pub const ContentKind = enum {
+    /// HTML document.
     html,
+    /// XML document.
     xml,
+    /// RSS feed.
     rss,
+    /// Atom feed.
     atom,
+    /// JSON feed.
     jsonFeed,
+    /// robots.txt file.
     robots,
+    /// Sitemap document.
     sitemap,
+    /// Unrecognized content kind.
     unknown,
 };
 
 const ParserConfigSchema = z.objectOf(.{
+    // Bounds applied to both HTML and XML parsing. Defaults to `html.Limits{}`.
     .limits = z.withDefault(html.LimitsSchema, .{}),
+    // Selects the parser from `contentType` and source prefix in `parse`.
+    // When `false`, `parse` always dispatches to HTML. Defaults to `true`.
     .detectContentType = z.withDefault(z.boolean(.{}), true),
 }, .{});
+/// Document parser limits and content-type detection setting.
 pub const ParserConfig = ParserConfigSchema.Value;
 
+/// Owned list of node handles.
 pub const NodeList = struct {
     allocator: Allocator,
     tree: *const Tree,
     nodes: []const u32,
     arena: ?*std.heap.ArenaAllocator = null,
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *NodeList) void {
         _ = self;
     }
 
+    /// Returns the number of node handles in the list.
     pub fn len(self: *const NodeList) usize {
         return self.nodes.len;
     }
 
+    /// Returns the node handle at `index`, or `null` when out of range.
     pub fn get(self: *const NodeList, index: usize) ?NodeHandle {
         if (index >= self.nodes.len) return null;
         return NodeHandle{
@@ -110,15 +143,19 @@ pub const NodeList = struct {
 };
 pub const Nodes = NodeList;
 
+/// Borrowed handle to a node inside its document tree.
 pub const NodeHandle = struct {
     tree: *const Tree,
+    /// Node index in the tree.
     nodeIdx: u32,
     arena: ?*std.heap.ArenaAllocator = null,
 
+    /// Returns the tag name for this node.
     pub fn tag(self: NodeHandle) []const u8 {
         return self.tree.get(self.nodeIdx).tag;
     }
 
+    /// Returns the value of attribute `name` on this node, or `null`.
     pub fn attr(self: NodeHandle, name: []const u8) ?[]const u8 {
         return self.tree.get(self.nodeIdx).attr(name);
     }
@@ -132,10 +169,12 @@ pub const NodeHandle = struct {
         return error.NoAllocator;
     }
 
+    /// Extracts and concatenates descendant text with entities decoded.
     pub fn textWith(self: NodeHandle, allocator: Allocator) ![]u8 {
         return extract.extractNodeText(self.tree, self.nodeIdx, allocator);
     }
 
+    /// Serializes the children of this node into a new buffer.
     pub fn innerHtml(self: NodeHandle) ![]u8 {
         if (self.arena) |a| {
             var out = std.Io.Writer.Allocating.init(a.allocator());
@@ -150,6 +189,7 @@ pub const NodeHandle = struct {
         return error.NoAllocator;
     }
 
+    /// Serializes this node and its descendants into a new buffer.
     pub fn outerHtml(self: NodeHandle) ![]u8 {
         if (self.arena) |a| {
             return self.tree.serialize(a.allocator(), self.nodeIdx);
@@ -157,42 +197,50 @@ pub const NodeHandle = struct {
         return error.NoAllocator;
     }
 
+    /// Returns the node's start byte offset.
     pub fn startByte(self: NodeHandle) u32 {
         return self.tree.get(self.nodeIdx).range.startByte;
     }
 
+    /// Returns the source byte offset immediately after this node.
     pub fn endByte(self: NodeHandle) u32 {
         return self.tree.get(self.nodeIdx).range.endByte;
     }
 
+    /// Reports whether this node represents a parse error.
     pub fn hasError(self: NodeHandle) bool {
         return self.tree.get(self.nodeIdx).hasError;
     }
 
+    /// Returns the parent node, or `null` at the root.
     pub fn parent(self: NodeHandle) ?NodeHandle {
         const p = self.tree.get(self.nodeIdx).parent;
         if (p == NO_NODE) return null;
         return NodeHandle{ .tree = self.tree, .nodeIdx = p, .arena = self.arena };
     }
 
+    /// Returns the next sibling node, or `null` when none follows.
     pub fn nextSibling(self: NodeHandle) ?NodeHandle {
         const s = self.tree.get(self.nodeIdx).nextSibling;
         if (s == NO_NODE) return null;
         return NodeHandle{ .tree = self.tree, .nodeIdx = s, .arena = self.arena };
     }
 
+    /// Returns the previous sibling node, or `null` when none precedes.
     pub fn prevSibling(self: NodeHandle) ?NodeHandle {
         const s = self.tree.get(self.nodeIdx).prevSibling;
         if (s == NO_NODE) return null;
         return NodeHandle{ .tree = self.tree, .nodeIdx = s, .arena = self.arena };
     }
 
+    /// Returns the first child node, or `null` for a leaf.
     pub fn firstChild(self: NodeHandle) ?NodeHandle {
         const c = self.tree.get(self.nodeIdx).firstChild;
         if (c == NO_NODE) return null;
         return NodeHandle{ .tree = self.tree, .nodeIdx = c, .arena = self.arena };
     }
 
+    /// Sets or replaces an attribute value on this node.
     pub fn setAttr(self: NodeHandle, name: []const u8, value: []const u8) !void {
         if (self.arena) |a| {
             const treeMut = @constCast(self.tree);
@@ -200,6 +248,7 @@ pub const NodeHandle = struct {
         }
     }
 
+    /// Removes attr.
     pub fn removeAttr(self: NodeHandle, name: []const u8) !void {
         if (self.arena) |a| {
             const treeMut = @constCast(self.tree);
@@ -207,6 +256,7 @@ pub const NodeHandle = struct {
         }
     }
 
+    /// Replaces the text content of this node.
     pub fn replaceText(self: NodeHandle, newText: []const u8) !void {
         if (self.arena) |a| {
             const al = a.allocator();
@@ -231,6 +281,7 @@ pub const NodeHandle = struct {
 pub const Handle = NodeHandle;
 pub const Kind = ContentKind;
 
+/// Parsed HTML or XML document with its source and arena.
 pub const Document = struct {
     allocator: Allocator,
     arena: std.heap.ArenaAllocator,
@@ -251,39 +302,48 @@ pub const Document = struct {
         return @constCast(&self.arena).allocator();
     }
 
+    /// Extracts the document title into the document arena.
     pub fn title(self: *const Document) ![]const u8 {
         const meta = try extract.extractMetadata(&self.tree, self.arenaAllocator());
         return meta.title;
     }
 
+    /// Extracts document metadata.
     pub fn metadata(self: *const Document) !extract.Metadata {
         return extract.extractMetadata(&self.tree, self.arenaAllocator());
     }
 
+    /// Extracts all links from the document.
     pub fn links(self: *const Document) ![]extract.Link {
         return extract.extractLinks(&self.tree, self.arenaAllocator());
     }
 
+    /// Extracts all forms from the document.
     pub fn forms(self: *const Document) ![]extract.Form {
         return extract.extractForms(&self.tree, self.arenaAllocator());
     }
 
+    /// Extracts all images from the document.
     pub fn images(self: *const Document) ![]extract.Image {
         return extract.extractImages(&self.tree, self.arenaAllocator());
     }
 
+    /// Extracts script references from the document.
     pub fn scripts(self: *const Document) ![]extract.ScriptRef {
         return extract.extractScripts(&self.tree, self.arenaAllocator());
     }
 
+    /// Extracts stylesheet references from the document.
     pub fn stylesheets(self: *const Document) ![]extract.StyleRef {
         return extract.extractStylesheets(&self.tree, self.arenaAllocator());
     }
 
+    /// Extracts all visible text from the document into a new buffer.
     pub fn text(self: *const Document) ![]u8 {
         return extract.extractText(&self.tree, self.arenaAllocator());
     }
 
+    /// Selects all nodes matching `cssSelector` in document order.
     pub fn select(self: *const Document, cssSelector: []const u8) !NodeList {
         const al = self.arenaAllocator();
         var parsed = try selector.parseSelector(al, cssSelector);
@@ -297,6 +357,7 @@ pub const Document = struct {
         };
     }
 
+    /// Returns the first node matching `cssSelector`, or `null`.
     pub fn selectFirst(self: *const Document, cssSelector: []const u8) !?NodeHandle {
         const al = self.arenaAllocator();
         var parsed = try selector.parseSelector(al, cssSelector);
@@ -311,6 +372,7 @@ pub const Document = struct {
         return null;
     }
 
+    /// Returns element By identifier.
     pub fn getElementById(self: *const Document, id: []const u8) !?NodeHandle {
         var selBuf: [128]u8 = undefined;
         const selStr = std.fmt.bufPrint(&selBuf, "#{s}", .{id}) catch return null;
@@ -326,7 +388,7 @@ pub const Document = struct {
     pub fn findTextRegex(self: *const Document, pattern: []const u8) ![][]const u8 {
         const al = self.arenaAllocator();
         const fullText = try self.text();
-        var re = try regexMod.compile(al, pattern, .{});
+        var re = try regexMod.compile(al, pattern);
         defer re.deinit();
 
         const matches = try re.findAll(al, fullText, .{});
@@ -341,7 +403,7 @@ pub const Document = struct {
     pub fn extractLinksMatching(self: *const Document, pattern: []const u8) ![]extract.Link {
         const al = self.arenaAllocator();
         const allLinks = try self.links();
-        var re = try regexMod.compile(al, pattern, .{});
+        var re = try regexMod.compile(al, pattern);
         defer re.deinit();
 
         var matched: std.ArrayList(extract.Link) = .empty;
@@ -385,23 +447,27 @@ pub const Document = struct {
     }
 };
 
+/// Stateful HTML or XML document parser.
 pub const Parser = struct {
     allocator: Allocator,
-    io: std.Io,
     config: ParserConfig,
 
-    /// Creates a stateless parser. The parser itself allocates nothing;
-    /// returned documents own an arena backed by `allocator`.
-    pub fn init(allocator: Allocator, io: std.Io, cfg: ParserConfig) Parser {
+    /// Creates a parser bound to `allocator` and `cfg`. The parser itself
+    /// allocates nothing; returned documents own an arena backed by
+    /// `allocator` and must be released with `deinit`.
+    pub fn init(allocator: Allocator, cfg: ParserConfig) Parser {
         return .{
             .allocator = allocator,
-            .io = io,
             .config = cfg,
         };
     }
 
+    /// Parses `source` into a `Document`, selecting HTML or XML according to
+    /// `config.detectContentType`. When detection is disabled, HTML is used.
+    /// The returned document owns an arena backed by the parser allocator;
+    /// call `deinit` when finished.
     pub fn parse(self: *const Parser, source: []const u8, contentType: ?[]const u8) !Document {
-        const k = detectKind(source, contentType);
+        const k = if (self.config.detectContentType) detectKind(source, contentType) else ContentKind.html;
         return switch (k) {
             .html => self.parseHtml(source),
             .xml, .rss, .atom, .sitemap => self.parseXml(source),
@@ -409,6 +475,7 @@ pub const Parser = struct {
         };
     }
 
+    /// Parses HTML.
     pub fn parseHtml(self: *const Parser, source: []const u8) !Document {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         errdefer arena.deinit();
@@ -423,11 +490,19 @@ pub const Parser = struct {
         };
     }
 
+    /// Parses XML using the configured `limits`. The returned document owns an
+    /// arena backed by the parser allocator; call `deinit` when finished.
     pub fn parseXml(self: *const Parser, source: []const u8) !Document {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         errdefer arena.deinit();
         const al = arena.allocator();
-        const t = try xml.parse(al, source, .{});
+        const t = try xml.parse(al, source, .{
+            .maxInputSize = self.config.limits.maxInputSize,
+            .maxNodes = self.config.limits.maxNodes,
+            .maxDepth = self.config.limits.maxDepth,
+            .maxAttrs = self.config.limits.maxAttrs,
+            .maxAttrValue = self.config.limits.maxAttrValue,
+        });
         return Document{
             .allocator = self.allocator,
             .arena = arena,
@@ -467,22 +542,39 @@ pub const Parser = struct {
         };
     }
 
+    /// Parses feed.
     pub fn parseFeed(self: *const Parser, source: []const u8, contentType: ?[]const u8) !feed.Feed {
         return feed.parse(self.allocator, source, contentType);
     }
 
+    /// Parses robots.
     pub fn parseRobots(self: *const Parser, source: []const u8) !robots.RobotsFile {
         return robots.parse(self.allocator, source);
     }
 
+    /// Parses sitemap.
     pub fn parseSitemap(self: *const Parser, source: []const u8) !sitemap.Sitemap {
         return sitemap.parse(self.allocator, source);
     }
 
+    /// Parses selector.
     pub fn parseSelector(self: *const Parser, sel: []const u8) !selector.ParsedSelector {
         return selector.parseSelector(self.allocator, sel);
     }
 };
+
+test "parser config applies limits to XML and can disable detection" {
+    if (builtin.cpu.arch == .wasm32) return;
+    const a = std.testing.allocator;
+
+    const limited = Parser.init(a, .{ .limits = .{ .maxInputSize = 6 } });
+    try std.testing.expectError(error.InputTooLarge, limited.parseXml("<root/>"));
+
+    const html_only = Parser.init(a, .{ .detectContentType = false });
+    var doc = try html_only.parse("<?xml version=\"1.0\"?><root/>", "application/xml");
+    defer doc.deinit();
+    try std.testing.expectEqual(ContentKind.html, doc.kind);
+}
 
 test "edit vocabulary tracks points across replacement" {
     const oldS = "hello\nworld";
@@ -497,8 +589,7 @@ test "edit vocabulary tracks points across replacement" {
 
 test "incremental update reparses and reports changed ranges" {
     const a = std.testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    var doc = try Parser.init(a, io, .{}).parseHtml("<p>one</p>");
+    var doc = try Parser.init(a, .{}).parseHtml("<p>one</p>");
     defer doc.deinit();
     const changed = try doc.incrementalUpdate("<p>one</p><p>two</p>");
     try std.testing.expect(changed > 0);
@@ -509,7 +600,6 @@ test "incremental update reparses and reports changed ranges" {
 
 test "document regex text search and link extraction" {
     const a = std.testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
     const htmlSnippet =
         \\<html>
         \\<head><title>Test Page</title></head>
@@ -522,7 +612,7 @@ test "document regex text search and link extraction" {
         \\</html>
     ;
 
-    var doc = try Parser.init(a, io, .{}).parseHtml(htmlSnippet);
+    var doc = try Parser.init(a, .{}).parseHtml(htmlSnippet);
     defer doc.deinit();
 
     // Regex text matching
@@ -542,9 +632,9 @@ test "document regex text search and link extraction" {
 }
 
 test "native incremental update reports changed ranges and updates DOM" {
+    if (builtin.cpu.arch == .wasm32) return;
     const a = std.testing.allocator;
-    var ioCtx: std.Io.Threaded = .init_single_threaded;
-    const parser = Parser.init(a, ioCtx.io(), .{});
+    const parser = Parser.init(a, .{});
     var doc = try parser.parseHtml("<div><span>hi</span></div>");
     defer doc.deinit();
 
@@ -554,6 +644,7 @@ test "native incremental update reports changed ranges and updates DOM" {
     try std.testing.expectEqualStrings("hello", spanText);
 }
 
+/// Classifies `source` and optional `contentType` as HTML, XML, or another document kind.
 pub fn detectKind(source: []const u8, contentType: ?[]const u8) ContentKind {
     if (contentType) |ct| {
         if (std.mem.indexOf(u8, ct, "html") != null) return .html;

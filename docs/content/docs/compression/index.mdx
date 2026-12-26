@@ -1,0 +1,77 @@
+---
+title: Compression
+description: Gzip, Zlib, Deflate, Brotli, and Zstd encoding and decoding with HTTP content negotiation outside the codecs.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Compression"
+  - "httpx.compression"
+  - "Gzip"
+  - "Deflate"
+  - "Brotli"
+  - "Zstd"
+---
+
+`httpx.compression` provides the codec layer used by the HTTP client for response decoding and by the HTTP server for response compression. HTTP header parsing and `Accept-Encoding` negotiation live in `common/http/negotiate.zig`, and server response coding lives in `server/http/encoding.zig`, so compression can also be used independently of HTTP.
+
+## Codecs
+
+The library supports:
+
+- Gzip (`httpx.compression.gzip`, RFC 1952)
+- Zlib (`httpx.compression.zlib`, RFC 1950; used by HTTP `Content-Encoding: deflate`)
+- Deflate (`httpx.compression.deflate`, raw RFC 1951)
+- Brotli (`httpx.compression.brotli`, backed by the `brotli` dependency)
+- Zstd (`httpx.compression.zstd`, backed by the `zstd` dependency)
+
+Each algorithm has its own focused module. `flate.zig` shares the DEFLATE-family window and bounded decompression logic, while `common.zig` holds `Error`, `Algorithm`, `Config`, `Compressed`, and validation. The high-level API exposes `compress`, `compressWithConfig`, `decompress`, and `decompressLimited`; codec-specific `Options`, streaming types, and dependency contexts remain available from the algorithm modules. All operations take an explicit allocator and clear ownership is returned to the caller.
+
+## Client behavior
+
+Clients advertise supported encodings and decode matching responses when the response carries `Content-Encoding`. To request compression explicitly use the `Accept-Encoding` header:
+
+```zig
+var res = try client.get("https://example.com/data", .{
+    .headers = &.{
+        .{ .name = "Accept-Encoding", .value = "gzip, deflate, br" },
+    },
+});
+defer res.deinit();
+```
+
+Compressed responses are exposed decoded through `res.bytes()` and `res.text()`. Response size limits apply to the decompressed output so a small compressed body cannot expand beyond configured bounds unchecked.
+
+## Server behavior
+
+Server responses are compressed when all conditions hold:
+
+- The request advertises an encoding in `Accept-Encoding`.
+- The response is compressible (text, JSON, XML, JS, CSS, and similar types).
+- `compression.enable` is true in the server configuration.
+- The response body does not exceed `.maxCompressionInput` (default 128 KiB).
+
+```zig
+var server = try httpx.Server.init(allocator, io, .{
+    .host = "127.0.0.1",
+    .port = 8080,
+    .compression = .{ .enable = true },
+    .maxCompressionInput = 128 * 1024,
+});
+defer server.deinit();
+```
+
+The server sets `Content-Encoding` and `Vary: Accept-Encoding` appropriately and skips compression for already compressed media, `HEAD`, 204/304 responses, and range responses.
+
+## Request bodies
+
+`Content-Encoding` on request bodies can be decoded by the server/parsing layer where supported. Client requests do not compress bodies automatically; encode the payload and set `Content-Encoding` yourself when required.
+
+## Related guides
+
+- [Client responses](/httpx.zig/docs/client/responses/)
+- [Server configuration](/httpx.zig/docs/server/configuration/)
+- [Protocols: HTTP/2](/httpx.zig/docs/protocols/http2/)
+
+## Source
+
+- [Compression codecs (`src/compression/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/compression/)

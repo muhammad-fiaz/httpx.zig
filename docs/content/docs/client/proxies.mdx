@@ -1,0 +1,63 @@
+---
+title: Proxies
+description: Route requests through HTTP CONNECT, SOCKS4, SOCKS5, and SOCKS5h proxies with authentication and remote DNS.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Proxies"
+  - "client"
+  - "CONNECT"
+  - "TlsOptions"
+  - "error.InvalidProxy"
+  - "error.InvalidRequestOptions"
+---
+
+The client supports proxy URLs at client level (`.proxy`) and per request (`.proxy`).
+
+```zig
+var client = httpx.Client.init(allocator, io, .{
+    .proxy = "socks5h://127.0.0.1:1080",
+});
+defer client.deinit();
+
+var res = try client.get("https://example.com/", .{});
+defer res.deinit();
+```
+
+## Supported proxy schemes
+
+<auto-type-table path="../../../src/lib/schemas/core.ts" name="ProxyUrlStrategy" />
+
+Credentials can be embedded in the URL (`socks5://user:pass@host:1080`, `http://user:pass@host:8080`). The client selects the proxy scheme automatically from the URL.
+
+## Per-request override
+
+```zig
+var res = try client.get("https://example.com/", .{
+    .proxy = "socks5h://127.0.0.1:1080",
+});
+defer res.deinit();
+```
+
+Overrides apply only to that request. TLS to the destination is still negotiated end-to-end through the CONNECT or SOCKS tunnel, with the same `TlsOptions` verification rules.
+
+## Direct proxy helpers
+
+The `httpx.net` module exposes the tunnel implementations for direct use: `httpx.net.proxy`, `httpx.net.socks4`, and `httpx.net.socks5`. They handle greeting, authentication, connect requests, and address type selection. The high-level client uses these helpers when `.proxy` is set.
+
+## Blocked or invalid proxy URLs
+
+An invalid proxy URL or unsupported scheme fails the request with `error.InvalidProxy` (or `error.InvalidRequestOptions` when the option value is empty). Proxy connection failures surface as transport errors and can be retried when retry policy allows.
+
+HTTP/1.x and HTTP/2 requests support `http://` CONNECT tunnels as well as `socks4://`, `socks4a://`, `socks5://`, and `socks5h://`. HTTP/3 requests with `.proxy` set return `error.Http3ProxyUnsupported`, because CONNECT-UDP (RFC 9298) tunneling over QUIC datagrams is not implemented.
+
+## Next steps
+
+- [Networking: proxies and SOCKS](/httpx.zig/docs/networking/proxies-and-socks/)
+- [Client requests](/httpx.zig/docs/client/requests/)
+- [Examples](/httpx.zig/docs/examples/client/)
+
+## Source
+
+- [HTTP client (`src/client/http/core.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/core.zig)
+- [Request builder (`src/client/http/request.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/request.zig)

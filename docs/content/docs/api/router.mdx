@@ -1,0 +1,66 @@
+---
+title: Router API
+description: Router, Context, Response, Result(T), route options, path patterns, groups, mounting, and URL reversal.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Router API"
+  - "api"
+  - "get"
+  - "post"
+  - "put"
+  - "patch"
+  - "delete"
+---
+
+`httpx.router` is the routing and request/response layer used by `httpx.Server`. A standalone `httpx.Router.init(allocator, .{})` can be mounted into a server or used directly.
+
+## Router configuration and options
+
+`Router.init(allocator, config)` accepts `.trailingSlash` and routes accept `RouteOptions`:
+
+<auto-type-table path="../../../src/lib/schemas/server.ts" name="RouterConfig" />
+
+<auto-type-table path="../../../src/lib/schemas/server.ts" name="RouteOptions" />
+
+`GroupOptions` and `MountOptions` accept `.middleware = &.{ ... }`.
+
+`RouteError`: `DuplicateRoute`, `DuplicateName`, `InvalidPattern`, `UnknownRoute`, `MissingParam`, `UnknownParam`, `InvalidParamValue`, `OutOfMemory`.
+
+## Path patterns
+
+- `{name}`: single segment.
+- `{id:int}`: integer converter.
+- `{slug:slug}`: slug segment.
+- `{path:path}`: catch-all including `/`.
+- `/*rest`: wildcard catch-all.
+
+Invalid converter values do not match. Wrong method on an existing path returns 405 with an `Allow` header.
+
+## Context
+
+<auto-type-table path="../../../src/lib/schemas/server.ts" name="RouterContextApi" />
+
+## Response
+
+`router.Response` fields: `status: u16 = 200`, `body: []const u8 = ""`, `contentType: ?[]const u8`, `headers: []const Header`.
+
+Constructors: `html`, `text`, `jsonRaw`, `xml`, `rss`, `atom`, `robots`, `sitemap`, `binary`, `custom`, `empty`.
+
+## Result(T)
+
+`httpx.router.Result(T)` fields: `status` (default `.ok`), `body`, `headers`, `mediaType`. Used by typed REST handlers registered through lowercase server verbs with metadata.
+
+## Middleware
+
+`MiddlewareFn` is `(ctx: *Context, next: NextFn) anyerror!Response`. Call `next(ctx)` to continue. `NextFn` is the continuation type. Built-in middleware lives in `httpx.middleware`; see [Middleware](/httpx.zig/docs/server/middleware/).
+
+## Related docs
+
+- [Server routing guide](/httpx.zig/docs/server/routing/)
+- [Handlers and responses](/httpx.zig/docs/server/handlers-and-responses/)
+- [REST and OpenAPI](/httpx.zig/docs/server/rest-and-openapi/)
+
+## Source
+
+- [Root public facade (`src/httpx.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/httpx.zig)

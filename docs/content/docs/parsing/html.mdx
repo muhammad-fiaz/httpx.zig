@@ -1,0 +1,109 @@
+---
+title: HTML Parsing
+description: Parse HTML documents into an arena-backed Document, extract metadata, links, images, and forms, and perform incremental edits.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "HTML Parsing"
+  - "parseHtml"
+  - "Document"
+  - "metadata"
+  - "incrementalUpdate"
+---
+
+`httpx.parsing.init(allocator, config).parseHtml(source)` tokenizes and builds an arena-backed `Document` with bounded recursion, node count, and input size limits.
+
+## Parse HTML and extract metadata
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const html =
+        \\<!DOCTYPE html>
+        \\<html lang="en">
+        \\  <head>
+        \\    <title>httpx.zig Docs</title>
+        \\    <meta name="description" content="Native Zig HTTP library">
+        \\    <link rel="canonical" href="https://example.com/docs">
+        \\    <link rel="stylesheet" href="/app.css">
+        \\  </head>
+        \\  <body>
+        \\    <a href="https://example.com/guide">Guide</a>
+        \\    <img src="/logo.png" alt="Logo">
+        \\    <form action="/login" method="POST">
+        \\      <input name="email" type="email">
+        \\    </form>
+        \\    <script src="/app.js"></script>
+        \\  </body>
+        \\</html>
+    ;
+
+    var doc = try httpx.parsing.init(allocator, .{}).parseHtml(html);
+    defer doc.deinit();
+
+    const meta = try doc.metadata();
+    const links = try doc.links();
+    const images = try doc.images();
+    const forms = try doc.forms();
+
+    std.debug.print("title={s}\n", .{try doc.title()});
+    std.debug.print("desc={s} canonical={s}\n", .{ meta.description orelse "", meta.canonical orelse "" });
+    std.debug.print("links={d} images={d} forms={d}\n", .{ links.len, images.len, forms.len });
+}
+```
+
+```text
+title=httpx.zig Docs
+desc=Native Zig HTTP library canonical=https://example.com/docs
+links=1 images=1 forms=1
+```
+
+## Fetch and parse over HTTP
+
+`client.html.fetch(url, opts)` and `client.document.fetch(url, opts)` download the response body and parse it in a single call. The returned `Document` owns its arena; call `defer doc.deinit()`.
+
+```zig
+var doc = try client.html.fetch("https://example.com/", .{ .timeoutMs = 10_000 });
+defer doc.deinit();
+
+std.debug.print("title={s}\n", .{try doc.title()});
+```
+
+## Incremental updates
+
+For live-reload and editor workflows, `Document` supports range-based re-parsing:
+
+- `doc.computeEdit(startByte, oldLen, newLen, newSource)` describes a byte-range edit.
+- `doc.incrementalUpdate(newSource)` re-parses only the affected subtree and returns the count of updated regions.
+
+## Configuration and Document API
+
+<Tabs items={['DocumentMethods', 'ParserConfig', 'ParserLimits']}>
+  <Tab value="DocumentMethods">
+    <auto-type-table path="../../../src/lib/schemas/core.ts" name="DocumentMethods" />
+  </Tab>
+  <Tab value="ParserConfig">
+    <auto-type-table path="../../../src/lib/schemas/core.ts" name="ParserConfig" />
+  </Tab>
+  <Tab value="ParserLimits">
+    <auto-type-table path="../../../src/lib/schemas/core.ts" name="ParserLimits" />
+  </Tab>
+</Tabs>
+
+## Next steps
+
+- [XML Parsing](/httpx.zig/docs/parsing/xml/)
+- [DOM and CSS Selectors](/httpx.zig/docs/parsing/dom-and-selectors/)
+- [Client connectivity and parsing](/httpx.zig/docs/client/connectivity-and-parsing/)
+
+## Source
+
+- [HTML parser (`src/parsing/html.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/parsing/html.zig)
+- [Document (`src/parsing/document.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/parsing/document.zig)

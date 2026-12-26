@@ -1,0 +1,94 @@
+---
+title: Live Reload and Watching
+description: Watch files for changes, inject the live-reload client, and trigger browser reloads through Server-Sent Events.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Live Reload and Watching"
+  - "server"
+  - "enabled"
+  - "false"
+  - "watch"
+  - "watchDir"
+  - "path"
+---
+
+The server can watch a directory and notify browsers when files change. Live reload is intended for development, not production.
+
+## Server configuration
+
+```zig
+var server = try httpx.Server.init(allocator, io, .{
+    .host = "127.0.0.1",
+    .port = 8080,
+    .liveReload = .{
+        .enabled = true,
+        .watch = true,
+        .watchDir = "public",
+        .path = "/__httpx_liveReload",
+    },
+});
+defer server.deinit();
+```
+
+<auto-type-table path="../../../src/lib/schemas/server.ts" name="LiveReloadConfig" />
+
+The static file mount and SPA mount also have `liveReload` and `reloadSsePath` options so reload can be attached to a specific mount.
+
+## How it works
+
+1. When `liveReload.enabled = true`, HTML responses include a small script that opens an `EventSource` to the reload path.
+2. When watched files change, the server emits an SSE event on the reload stream.
+3. The browser reloads the page (or updates CSS when supported).
+
+The reload stream uses the same `httpx.sse` writer as application SSE routes. Clients that are not HTML receive the response unchanged.
+
+## Watcher API
+
+For custom tooling, use `httpx.Watcher` directly:
+
+```zig
+var watcher = try httpx.Watcher.init(allocator, io, .{
+    .dirPath = "public",
+    .debounceMs = 50,
+    .pollMs = 50,
+});
+defer watcher.deinit();
+
+try watcher.start();
+defer watcher.stop();
+```
+
+- `debounceMs` coalesces bursts of filesystem events.
+- `pollMs` controls fallback polling when native events are unavailable or for tests.
+- Backends exist for Linux, Windows, and macOS; event delivery is debounced and dependency-aware.
+- `watcher.stop()` halts the background watcher thread and releases resources.
+- The watcher tracks a dependency graph (`watcherDependency`) so templates and includes can be re-rendered when an included file changes.
+
+<auto-type-table path="../../../src/lib/schemas/web.ts" name="WatcherConfig" />
+
+## Static and SPA integration
+
+Static mounts can enable reload per mount:
+
+```zig
+try server.static(.{
+    .root = "public",
+    .liveReload = true,
+    .reloadSsePath = "/__httpx_liveReload",
+});
+```
+
+When using a reverse proxy in development, make sure the reload path is not buffered and is not cached. Exclude `/__httpx_liveReload` from authentication redirects and SPA fallbacks.
+
+## Production guidance
+
+- Set `.liveReload.enabled = false` and `.liveReload.watch = false` in production.
+- Avoid watching large directories such as build outputs, `node_modules`, or `.git`; point `watchDir` at the source you edit.
+- For production cache headers, use hashed asset names with long-lived caching and short caching for HTML.
+
+## Next steps
+
+- [Static Files](/httpx.zig/docs/server/static-files/) and [SPA Hosting](/httpx.zig/docs/server/spa/)
+- [Server-Sent Events (SSE)](/httpx.zig/docs/server/sse/)
+- [Development server example](/httpx.zig/docs/examples/server/)

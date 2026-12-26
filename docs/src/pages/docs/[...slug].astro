@@ -1,0 +1,73 @@
+---
+import type { GetStaticPaths, InferGetStaticPropsType } from 'astro';
+import Layout from '@/layouts/Layout.astro';
+import { Docs } from '@/components/docs';
+import { source } from '@/lib/source';
+import {
+  canonicalUrl,
+  docsPageKeywords,
+  getPageImageUrl,
+  gitConfig,
+} from '@/lib/shared';
+import { buildDocsBreadcrumbs, buildDocsJsonLd } from '@/lib/seo';
+
+export const prerender = true;
+
+export const getStaticPaths = (() => {
+  return source.getPages().map((page) => ({
+    params: { slug: decodeURI(page.slugs.join('/')) || undefined },
+    props: { page },
+  }));
+}) satisfies GetStaticPaths;
+
+type Props = InferGetStaticPropsType<typeof getStaticPaths>;
+
+const { page } = Astro.props;
+const { body: Content, toc } = await page.data.load();
+const pageTree = await source.serializePageTree(source.getPageTree());
+const markdownUrl = `${page.url}.md`;
+const keywords = docsPageKeywords(
+  page.data.title,
+  page.data.description,
+  page.slugs,
+  page.data.keywords ?? [],
+);
+const breadcrumbs = buildDocsBreadcrumbs(page);
+const ogImage = getPageImageUrl(page).absoluteUrl;
+const jsonLd = buildDocsJsonLd({
+  title: page.data.title,
+  description: page.data.description ?? 'httpx.zig technical documentation',
+  url: page.url,
+  image: ogImage,
+  breadcrumbs,
+  keywords,
+  lastModified: page.data.lastModified,
+});
+---
+
+<Layout
+  title={page.data.title}
+  description={page.data.description}
+  image={ogImage}
+  canonical={canonicalUrl(page.url)}
+  keywords={keywords}
+  type="article"
+  markdownUrl={markdownUrl}
+  lastModified={page.data.lastModified}
+  jsonLd={jsonLd}
+>
+  <Docs
+    client:load
+    pathname={Astro.url.pathname}
+    params={Astro.params}
+    tree={pageTree}
+    title={page.data.title}
+    description={page.data.description}
+    toc={toc}
+    markdownUrl={markdownUrl}
+    githubUrl={`https://github.com/${gitConfig.user}/${gitConfig.repo}/blob/${gitConfig.branch}/docs/content/docs/${encodeURI(page.path)}`}
+    lastModified={page.data.lastModified}
+  >
+    <Content />
+  </Docs>
+</Layout>

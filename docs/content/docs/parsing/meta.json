@@ -1,0 +1,13 @@
+{
+  "title": "Parsing",
+  "description": "HTML, XML, DOM and CSS selectors, RSS/Atom/JSON feeds, robots.txt, and XML sitemaps.",
+  "pages": [
+    "index",
+    "html",
+    "xml",
+    "dom-and-selectors",
+    "feeds",
+    "robots",
+    "sitemaps"
+  ]
+}

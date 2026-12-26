@@ -1,0 +1,97 @@
+---
+title: Configuration Reference
+description: Consolidated default values for the client, server, TLS, downloads, static/SPA, templates, docs UI, rate limiter, and site host.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Configuration Reference"
+  - "reference"
+  - "Client.init"
+  - "method"
+  - "headers"
+  - "query"
+  - "body"
+---
+
+All options are anonymous struct literals passed at initialization or call time. Internally, `httpx.zig` defines configuration schemas with `zigantic` so omitted fields receive type-safe defaults, unknown fields fail at compile time, and out-of-range values are rejected at runtime with typed errors (`error.InvalidConfig` / `error.InvalidRequestOptions`).
+
+## Client and TLS defaults
+
+<Tabs items={['Client.init', 'TlsOptions', 'CacheConfig', 'Downloads', 'VerifyOptions']}>
+  <Tab value="Client.init">
+    <auto-type-table path="../../../src/lib/schemas/client.ts" name="ClientInitConfig" />
+  </Tab>
+  <Tab value="TlsOptions">
+    <auto-type-table path="../../../src/lib/schemas/client.ts" name="ClientTlsOptions" />
+  </Tab>
+  <Tab value="CacheConfig">
+    <auto-type-table path="../../../src/lib/schemas/client.ts" name="CacheConfig" />
+  </Tab>
+  <Tab value="Downloads">
+    <auto-type-table path="../../../src/lib/schemas/downloads.ts" name="DownloadOptions" />
+  </Tab>
+  <Tab value="VerifyOptions">
+    <auto-type-table path="../../../src/lib/schemas/downloads.ts" name="VerifyOptions" />
+  </Tab>
+</Tabs>
+
+Per-request overrides: `method`, `headers`, `query`, `body`, `json`, `form`, `text`, `contentType`, `multipart`, `followRedirects`, `maxRedirects`, `allowLfLineEndings`, `httpVersion`, `http10`, `http11`, `http2`, `http3`, `tls`, `cookie`, `cache`, `basicAuth`, `bearerAuth`, `timeoutMs`, `maxResponseSize`, `maxRetries`, `retryMs`, `retryStatusCodes`, `retryUnsafeMethods`, `proxy`, `proxyChain`, `earlyData`, `cancel`.
+
+### TLS configuration notes
+
+- Native TLS defaults to `minVersion = .tls13`, `maxVersion = .tls13`, `verify = .caBundle`, `allowTruncation = false`, `requestOcspStaple = true`, and `requestSct = true`.
+- RSA keys up to 8192 bits are supported with constant-time RSA-CRT signing, CSPRNG multiplicative blinding, and Bellcore fault-attack verification (`src/protocols/tls/common/rsa.zig`).
+- Handshake verification checks chain signatures, validity window, CA constraints, hostname/IP SANs, stapled OCSP responses (enforce strictly with `requireOcspStaple = true`), and SCT lists; see [Native TLS 1.3 and TLS 1.2](/httpx.zig/docs/protocols/tls/).
+
+## Server and Web defaults
+
+<Tabs items={['Server.init', 'StaticFiles', 'SPA', 'Templates', 'SiteHost']}>
+  <Tab value="Server.init">
+    <auto-type-table path="../../../src/lib/schemas/server.ts" name="ServerConfig" />
+  </Tab>
+  <Tab value="StaticFiles">
+    <auto-type-table path="../../../src/lib/schemas/web.ts" name="StaticFilesConfig" />
+  </Tab>
+  <Tab value="SPA">
+    <auto-type-table path="../../../src/lib/schemas/web.ts" name="SpaConfig" />
+  </Tab>
+  <Tab value="Templates">
+    <auto-type-table path="../../../src/lib/schemas/web.ts" name="TemplateEngineConfig" />
+  </Tab>
+  <Tab value="SiteHost">
+    <auto-type-table path="../../../src/lib/schemas/web.ts" name="SiteHostConfig" />
+  </Tab>
+</Tabs>
+
+## Docs UI (`docs.mount`)
+
+Defaults: `enabled = true`, `openapi.enabled = true` with `route = "/openapi.json"`, `swagger.enabled = true` with `route = "/docs"`, `redoc.enabled = true` with `route = "/redoc"`, `scalar.enabled = true` with `route = "/scalar"`, `graphiql.enabled = true` with `route = "/graphiql"` and `graphqlEndpoint = "/graphql"`.
+
+## Rate limiter
+
+Policy defaults: `limit = 100`, `windowMs = 60_000`, `burst = 0`, `ttlMs = 300_000`; `maxEntries = 10_000`.
+
+## GraphQL mount
+
+Defaults: `endpoint = "/graphql"`, `maxBodySize = 2 MiB`, `cors = true`, `allowGet = true`.
+
+## WebSocket
+
+Client config defaults: `headers = .{}`, `subprotocols = .{}`, `compression = false`, `connectMs = 10_000`, `maxHead = 32 KiB`, `verify = .caBundle`.
+
+Session config defaults: `maxMsgBytes = 16 MiB`, `maxFrame = 16 MiB`, `readBuf = 8 KiB`, `readMs = 30_000`, `writeMs = 30_000`, `closeMs = 5_000`, `autoPong = true`, `maxInflate = 16 MiB`.
+
+## FTP client (`httpx.client.ftp`)
+
+Defaults: `port = 21`, `user = "anonymous"`, `password = "anonymous@"`, `secure = false`, `tlsVerify = .caBundle`, `tlsCaPem = null`, `protPrivate = true`, `timeoutMs = 30_000`, `autoLogin = false`; `host` defaults to `"127.0.0.1"`.
+
+## Next steps
+
+- [Client configuration guide](/httpx.zig/docs/client/configuration/)
+- [Server configuration guide](/httpx.zig/docs/server/configuration/)
+- [Troubleshooting](/httpx.zig/docs/reference/troubleshooting/)
+
+## Source
+
+- [Build configuration (`build.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/build.zig)
+- [Public exports (`src/httpx.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/httpx.zig)

@@ -1,0 +1,53 @@
+---
+title: RPC Overview
+description: Native Zig RPC dispatchers, HTTP clients, and wire codecs for JSON-RPC 2.0, gRPC, gRPC-Web, ConnectRPC, tRPC, XML-RPC, and WebTransport framing.
+keywords:
+  - "httpx.zig"
+  - "RPC"
+  - "JSON-RPC 2.0"
+  - "gRPC"
+  - "gRPC-Web"
+  - "ConnectRPC"
+  - "tRPC"
+  - "XML-RPC"
+  - "WebTransport"
+---
+
+`httpx.rpc` provides instance-owned, zero-global-state RPC server dispatchers and HTTP clients built directly on `httpx.Client`, `httpx.Router`, `std.json`, `httpx.compression`, and `protocols.quic.varint`.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Client["httpx.rpc.*.Client"] --> HttpClient["httpx.Client"]
+    HttpClient -->|"HTTP POST / GET"| HttpServer["httpx.Server + httpx.Router"]
+    HttpServer -->|"ctx.userData"| Dispatcher["httpx.rpc.*.Dispatcher"]
+    Dispatcher --> Codec["JSON / XML / 5-byte Envelope / Gzip"]
+```
+
+## Submodules
+
+<auto-type-table path="../../../../src/lib/schemas/protocols.ts" name="RpcSubmodules" />
+
+## Dependency injection and ownership
+
+- Every `Dispatcher` is initialized with `init(allocator)` and released with `deinit()`. It stores no `std.Io` handle and no global state.
+- Pass the dispatcher pointer via `server.router.add(..., .{ .userData = &dispatcher })` so multiple independent servers and dispatchers can run concurrently.
+- Keep each `Dispatcher` alive at a stable address until after `server.stop()` returns.
+- Every RPC `Client` borrows an `*httpx.Client` and base URL; it does not own or close the underlying HTTP client.
+
+## Pages in this section
+
+<Cards>
+  <Card title="JSON-RPC 2.0" description="Single calls, notifications, batches, error codes, and HTTP client/server." href="/httpx.zig/docs/protocols/rpc/jsonrpc/" />
+  <Card title="gRPC" description="5-byte envelope framing, gzip compression, status codes, health checks, and reflection helpers." href="/httpx.zig/docs/protocols/rpc/grpc/" />
+  <Card title="gRPC-Web" description="Binary and base64 text modes with 0x80 trailer frames and unary HTTP client/server." href="/httpx.zig/docs/protocols/rpc/grpc-web/" />
+  <Card title="ConnectRPC" description="Unary JSON client/server, ErrorCode HTTP status mapping, and 0x02 end-of-stream envelopes." href="/httpx.zig/docs/protocols/rpc/connect/" />
+  <Card title="tRPC" description="HTTP v10/v11 queries, mutations, and ?batch=1 batching." href="/httpx.zig/docs/protocols/rpc/trpc/" />
+  <Card title="XML-RPC" description="Recursive Value types, arrays, structs, serialization, faults, and HTTP client/server." href="/httpx.zig/docs/protocols/rpc/xmlrpc/" />
+  <Card title="WebTransport Framing" description="Extended CONNECT request validation and RFC 9297 quarter-stream-id datagram framing." href="/httpx.zig/docs/protocols/rpc/webtransport/" />
+</Cards>
+
+## Current limitations
+
+- Full bidirectional HTTP/2 gRPC streaming, `.proto` schema code generation, and live HTTP/3 WebTransport session management are not implemented.

@@ -1,0 +1,3 @@
+@scalar/api-reference 1.89.0
+Source: https://registry.npmjs.org/@scalar/api-reference/-/api-reference-1.89.0.tgz
+License: MIT

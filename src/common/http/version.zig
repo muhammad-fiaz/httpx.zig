@@ -1,0 +1,305 @@
+//! Canonical HTTP version selector — requested vs supported vs negotiated.
+//!
+//! `auto` is a *negotiation directive*, never a protocol. It resolves
+//! through transport capabilities (TCP/TLS-ALPN/QUIC) to an actual engine.
+//! Explicit selections never silently downgrade: requesting `h3` on a host
+//! without QUIC is a hard error, not a fallback.
+//!
+//! Wire identifiers follow TLS ALPN (RFC 7301): "http/1.0", "http/1.1",
+//! "h2", "h3". `auto` has no wire identifier.
+//!
+//! References:
+//!   - RFC 9110 Section 2.3 — Version Numbering
+//!   - RFC 9112 Section 2.3 — HTTP/1.1 Upgrade
+//!   - RFC 9113 — HTTP/2 (h2 ALPN identification)
+//!   - RFC 9114 Section 3.1 — HTTP/3 over QUIC (h3 ALPN)
+//!   - RFC 7301 — TLS Application-Layer Protocol Negotiation (ALPN)
+
+const std = @import("std");
+const z = @import("zigantic");
+
+/// HTTP version errors.
+pub const Error = error{
+    /// Text is not a recognized version identifier.
+    InvalidVersionString,
+    /// An explicitly requested protocol cannot be established on this
+    /// connection/transport/build. Never produced for `auto`.
+    VersionUnsupported,
+    /// `auto` negotiation found no usable common protocol.
+    NegotiationFailed,
+};
+
+/// HTTP protocol version selection and identification.
+pub const HttpVersion = enum {
+    /// Negotiates the version automatically.
+    auto,
+    /// HTTP/1.0.
+    http10,
+    /// HTTP/1.1.
+    http11,
+    /// HTTP/2.
+    http2,
+    /// HTTP/3.
+    http3,
+    /// Returns the wire-format name, or `null` when not applicable.
+    pub fn wireName(self: HttpVersion) ?[]const u8 {
+        return switch (self) {
+            .auto => null,
+            .http10 => "http/1.0",
+            .http11 => "http/1.1",
+            .http2 => "h2",
+            .http3 => "h3",
+        };
+    }
+    /// Returns the wire-format name, resolving `.auto` to HTTP/1.1.
+    pub fn wireNameResolved(self: HttpVersion) []const u8 {
+        return self.wireName() orelse "http/1.1";
+    }
+    /// Parses the value from its wire representation, or returns `null`.
+    pub fn fromWire(name: []const u8) ?HttpVersion {
+        if (std.mem.eql(u8, name, "http/1.0")) return .http10;
+        if (std.mem.eql(u8, name, "http/1.1")) return .http11;
+        if (std.mem.eql(u8, name, "h2")) return .http2;
+        if (std.mem.eql(u8, name, "h3")) return .http3;
+        return null;
+    }
+    /// Parses the value from its input representation.
+    pub fn parse(text: []const u8) Error!HttpVersion {
+        const eq = std.mem.eql;
+        if (eq(u8, text, "auto")) return .auto;
+        if (fromWire(text)) |v| return v;
+        if (eq(u8, text, "1") or eq(u8, text, "1.0") or eq(u8, text, "http1") or eq(u8, text, "http/1")) return .http10;
+        if (eq(u8, text, "1.1") or eq(u8, text, "http11") or eq(u8, text, "http1.1") or eq(u8, text, "http/1.1")) return .http11;
+        if (eq(u8, text, "2") or eq(u8, text, "http2") or eq(u8, text, "http/2") or eq(u8, text, "h2")) return .http2;
+        if (eq(u8, text, "3") or eq(u8, text, "http3") or eq(u8, text, "http/3") or eq(u8, text, "h3")) return .http3;
+        return Error.InvalidVersionString;
+    }
+    /// Returns the preference rank used for negotiation.
+    pub fn rank(self: HttpVersion) u8 {
+        return switch (self) {
+            .http3 => 4,
+            .http2 => 3,
+            .http11 => 2,
+            .http10 => 1,
+            .auto => 0,
+        };
+    }
+};
+
+// Capability model
+
+/// Validation schema for `Capabilities`.
+const CapabilitiesSchema = z.objectOf(.{
+    .http10 = z.withDefault(z.boolean(.{}), true),
+    .http11 = z.withDefault(z.boolean(.{}), true),
+    .http2 = z.withDefault(z.boolean(.{}), false),
+    .http3 = z.withDefault(z.boolean(.{}), false),
+}, .{});
+/// What this build/runtime can actually establish. Compile-time feature
+/// availability belongs here so the selector never advertises a disabled
+/// protocol as available.
+pub const Capabilities = CapabilitiesSchema.Value;
+
+/// True when `caps` can run `v`.
+pub fn supports(caps: Capabilities, v: HttpVersion) bool {
+    return switch (v) {
+        .auto => true,
+        .http10 => caps.http10,
+        .http11 => caps.http11,
+        .http2 => caps.http2,
+        .http3 => caps.http3,
+    };
+}
+
+/// Best available concrete protocol by preference order.
+pub fn bestAvailable(caps: Capabilities) ?HttpVersion {
+    const order = [_]HttpVersion{ .http3, .http2, .http11, .http10 };
+    for (order) |v| {
+        if (supports(caps, v)) return v;
+    }
+    return null;
+}
+
+/// Validation schema for `Negotiation`.
+const NegotiationSchema = z.objectOf(.{
+    .active = z.enumType(HttpVersion, .{}),
+    // True when ALPN decided the outcome (client must verify it offered
+    // the returned identifier; server must have selected it).
+    .viaAlpn = z.withDefault(z.boolean(.{}), false),
+}, .{});
+/// Outcome of negotiation: the single protocol the connection will run.
+pub const Negotiation = NegotiationSchema.Value;
+
+/// Resolves the requested version against capabilities.
+///
+/// Rules:
+///   * explicit + supported  -> that protocol (identity).
+///   * explicit + unsupported-> error.VersionUnsupported (NO downgrade).
+///   * auto                  -> ALPN result if provided and supported;
+///                              otherwise the best capability available.
+pub fn negotiate(
+    requested: HttpVersion,
+    caps: Capabilities,
+    alpnSelected: ?[]const u8,
+) Error!Negotiation {
+    if (requested != .auto) {
+        if (!supports(caps, requested)) return Error.VersionUnsupported;
+        // If ALPN ran, its result constrains us: an explicit request that
+        // contradicts the negotiated ALPN is a mismatch, not a downgrade.
+        if (alpnSelected) |sel| {
+            if (HttpVersion.fromWire(sel)) |v| {
+                if (v != requested) return Error.VersionUnsupported;
+            } else {
+                return Error.VersionUnsupported;
+            }
+        }
+        return .{ .active = requested };
+    }
+
+    // auto path
+    if (alpnSelected) |sel| {
+        const v = HttpVersion.fromWire(sel) orelse return Error.NegotiationFailed;
+        if (!supports(caps, v)) return Error.NegotiationFailed;
+        return .{ .active = v, .viaAlpn = true };
+    }
+    const best = bestAvailable(caps) orelse return Error.NegotiationFailed;
+    return .{ .active = best };
+}
+
+// Tests
+
+test "canonical wire names" {
+    try std.testing.expectEqualStrings("http/1.0", HttpVersion.http10.wireName().?);
+    try std.testing.expectEqualStrings("http/1.1", HttpVersion.http11.wireName().?);
+    try std.testing.expectEqualStrings("h2", HttpVersion.http2.wireName().?);
+    try std.testing.expectEqualStrings("h3", HttpVersion.http3.wireName().?);
+    try std.testing.expectEqual(@as(?[]const u8, null), HttpVersion.auto.wireName());
+}
+
+test "wire parsing and roundtrips" {
+    const httpVersionInfo = @typeInfo(HttpVersion).@"enum";
+    inline for (httpVersionInfo.field_names, httpVersionInfo.field_values) |fname, fvalue| {
+        _ = fname;
+        const v: HttpVersion = @fromBackingInt(@intCast(fvalue));
+        if (v.wireName()) |w| {
+            try std.testing.expectEqual(v, HttpVersion.fromWire(w).?);
+            try std.testing.expectEqual(v, try HttpVersion.parse(w));
+        }
+    }
+}
+
+test "aliases parse to canonical values" {
+    try std.testing.expectEqual(HttpVersion.auto, try HttpVersion.parse("auto"));
+    try std.testing.expectEqual(HttpVersion.http10, try HttpVersion.parse("1.0"));
+    try std.testing.expectEqual(HttpVersion.http10, try HttpVersion.parse("http1"));
+    try std.testing.expectEqual(HttpVersion.http11, try HttpVersion.parse("1.1"));
+    try std.testing.expectEqual(HttpVersion.http2, try HttpVersion.parse("2"));
+    try std.testing.expectEqual(HttpVersion.http2, try HttpVersion.parse("http2"));
+    try std.testing.expectEqual(HttpVersion.http2, try HttpVersion.parse("http/2"));
+    try std.testing.expectEqual(HttpVersion.http3, try HttpVersion.parse("3"));
+    try std.testing.expectEqual(HttpVersion.http3, try HttpVersion.parse("http3"));
+}
+
+test "every documented alias resolves" {
+    // The alias list is part of the public contract, so each entry is
+    // checked rather than assumed. "http/1.1" is the form a user is most
+    // likely to type, and "http1.1" the one most likely to be missed.
+    const cases = [_]struct { text: []const u8, want: HttpVersion }{
+        .{ .text = "1", .want = .http10 },
+        .{ .text = "1.0", .want = .http10 },
+        .{ .text = "http1", .want = .http10 },
+        .{ .text = "http/1", .want = .http10 },
+        .{ .text = "http/1.0", .want = .http10 },
+        .{ .text = "1.1", .want = .http11 },
+        .{ .text = "http11", .want = .http11 },
+        .{ .text = "http1.1", .want = .http11 },
+        .{ .text = "http/1.1", .want = .http11 },
+        .{ .text = "2", .want = .http2 },
+        .{ .text = "http2", .want = .http2 },
+        .{ .text = "http/2", .want = .http2 },
+        .{ .text = "h2", .want = .http2 },
+        .{ .text = "3", .want = .http3 },
+        .{ .text = "http3", .want = .http3 },
+        .{ .text = "http/3", .want = .http3 },
+        .{ .text = "h3", .want = .http3 },
+    };
+    for (cases) |c| {
+        try std.testing.expectEqual(c.want, try HttpVersion.parse(c.text));
+    }
+}
+
+test "invalid version strings error, never fall back" {
+    try std.testing.expectError(Error.InvalidVersionString, HttpVersion.parse(""));
+    try std.testing.expectError(Error.InvalidVersionString, HttpVersion.parse("HTTP/9"));
+    try std.testing.expectError(Error.InvalidVersionString, HttpVersion.parse("quic"));
+    try std.testing.expectError(Error.InvalidVersionString, HttpVersion.parse("spdy/3"));
+}
+
+test "negotiate: auto picks best capability" {
+    var caps = Capabilities{};
+    // Default build: HTTP/1 only.
+    try std.testing.expectEqual(HttpVersion.http11, (try negotiate(.auto, caps, null)).active);
+
+    caps.http2 = true;
+    try std.testing.expectEqual(HttpVersion.http2, (try negotiate(.auto, caps, null)).active);
+
+    caps.http3 = true;
+    try std.testing.expectEqual(HttpVersion.http3, (try negotiate(.auto, caps, null)).active);
+}
+
+test "negotiate: ALPN result wins for auto" {
+    var caps = Capabilities{ .http2 = true };
+    caps.http11 = true;
+    // Server selects h2 even though our best would be h2 anyway...
+    const n = try negotiate(.auto, caps, "h2");
+    try std.testing.expectEqual(HttpVersion.http2, n.active);
+    try std.testing.expect(n.viaAlpn);
+    // ...and can also pick http/1.1 when only that overlaps.
+    const n2 = try negotiate(.auto, caps, "http/1.1");
+    try std.testing.expectEqual(HttpVersion.http11, n2.active);
+    try std.testing.expect(n2.viaAlpn);
+}
+
+test "negotiate: explicit identity when supported" {
+    const caps = Capabilities{ .http2 = true, .http3 = true };
+    try std.testing.expectEqual(HttpVersion.http3, (try negotiate(.http3, caps, null)).active);
+    try std.testing.expectEqual(HttpVersion.http2, (try negotiate(.http2, caps, null)).active);
+    try std.testing.expectEqual(HttpVersion.http11, (try negotiate(.http11, caps, null)).active);
+    try std.testing.expectEqual(HttpVersion.http10, (try negotiate(.http10, caps, null)).active);
+}
+
+test "negotiate: explicit never silently downgrades" {
+    const caps = Capabilities{}; // h1-only build
+    try std.testing.expectError(Error.VersionUnsupported, negotiate(.http2, caps, null));
+    try std.testing.expectError(Error.VersionUnsupported, negotiate(.http3, caps, null));
+}
+
+test "negotiate: explicit contradicted by ALPN is a hard failure" {
+    var caps = Capabilities{ .http2 = true, .http11 = true };
+    caps.http11 = true;
+    // We asked for h2 but the server ALPN-selected http/1.1: refuse.
+    try std.testing.expectError(Error.VersionUnsupported, negotiate(.http2, caps, "http/1.1"));
+}
+
+test "negotiate: unknown ALPN result fails loudly" {
+    const caps = Capabilities{};
+    try std.testing.expectError(Error.NegotiationFailed, negotiate(.auto, caps, "spdy/3.1"));
+    try std.testing.expectError(Error.NegotiationFailed, negotiate(.auto, caps, "h4"));
+}
+
+test "capabilities: nothing available yields negotiation failure" {
+    const caps = Capabilities{
+        .http10 = false,
+        .http11 = false,
+        .http2 = false,
+        .http3 = false,
+    };
+    try std.testing.expect(bestAvailable(caps) == null);
+    try std.testing.expectError(Error.NegotiationFailed, negotiate(.auto, caps, null));
+}
+
+test "rank ordering prefers h3 > h2 > h1.1 > h1.0" {
+    try std.testing.expect(HttpVersion.http3.rank() > HttpVersion.http2.rank());
+    try std.testing.expect(HttpVersion.http2.rank() > HttpVersion.http11.rank());
+    try std.testing.expect(HttpVersion.http11.rank() > HttpVersion.http10.rank());
+}

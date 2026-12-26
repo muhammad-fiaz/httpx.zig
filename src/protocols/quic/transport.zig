@@ -18,11 +18,12 @@
 //!   - RFC 9001 — Using TLS to Secure QUIC
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
-const udpMod = @import("../../sockets/udp.zig");
+const udpMod = @import("../../sockets/root.zig").udp;
 const connMod = @import("connection.zig");
-const syncMod = @import("../../common/sync.zig");
-const clockMod = @import("../../common/clock.zig");
+const syncMod = @import("../../common/root.zig").sync;
+const clockMod = @import("../../common/root.zig").clock;
 const z = @import("zigantic");
 const Connection = connMod.Connection;
 
@@ -47,12 +48,15 @@ pub const Pump = struct {
     allocator: Allocator = undefined,
     thread: std.Thread = undefined,
     running: bool = false,
+    /// Set when shutdown is requested.
     stopFlag: std.atomic.Value(bool) = .init(false),
     /// Set by `stop()`: in-flight and future `next()` calls fail fast
     /// with `error.PumpStopped` instead of polling to their deadline.
     /// This is what makes server-thread teardown instant.
     dead: std.atomic.Value(bool) = .init(false),
+    /// Lock protecting shared mutable state.
     mu: syncMod.Spinlock = .{},
+    /// Queued deliverable events.
     queue: std.ArrayList(Queued) = .empty,
     /// Hard cap: beyond this, newest datagrams drop (receive path has no
     /// loss recovery yet, so shedding under flood matches wire reality).
@@ -63,7 +67,9 @@ pub const Pump = struct {
         from: std.Io.net.IpAddress,
     };
 
+    /// Starts the background QUIC pump thread.
     pub fn start(self: *Pump, ep: *Endpoint, allocator: Allocator) !void {
+        if (comptime builtin.cpu.arch == .wasm32) return error.Unsupported;
         if (self.running) return error.AlreadyRunning;
         self.* = .{
             .ep = ep,
@@ -75,6 +81,7 @@ pub const Pump = struct {
         self.running = true;
     }
 
+    /// Queued stream data ready for delivery.
     pub const Deliverable = struct {
         /// Owned datagram bytes (caller frees).
         data: []u8,
@@ -163,6 +170,7 @@ pub const Pump = struct {
 
 pub const MAX_DATAGRAM: usize = 1500;
 
+/// QUIC endpoint with background datagram pump.
 pub const Endpoint = struct {
     conn: *Connection,
     sock: udpMod.Socket,
@@ -176,6 +184,7 @@ pub const Endpoint = struct {
     const OptionsSchema = z.objectOf(.{
         .port = z.withDefault(z.integer(u16, .{}), 0),
     }, .{});
+    /// QUIC endpoint transport options.
     pub const Options = OptionsSchema.Value;
 
     /// Binds `options.port` (0 = ephemeral by default) for `conn`. Servers bind a known
@@ -191,10 +200,12 @@ pub const Endpoint = struct {
         return .{ .conn = conn, .sock = sock, .io = io };
     }
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *Endpoint) void {
         self.sock.close();
     }
 
+    /// Returns the port to which the server is bound.
     pub fn localPort(self: *const Endpoint) u16 {
         return switch (self.sock.socket.address) {
             .ip4 => |v| v.port,
@@ -344,7 +355,7 @@ test "quic datagram splitter never coalesces packets after a short header" {
 
 test "quic pump rejects a duplicate start without losing its reader" {
     const a = std.testing.allocator;
-    var ctx = try @import("../../sockets/tcp.zig").IoContext.init(a);
+    var ctx = try @import("../../sockets/root.zig").tcp.IoContext.init(a);
     defer ctx.deinit();
     var conn = try connMod.Connection.init(a, ctx.io, .{});
     defer conn.deinit();
@@ -363,7 +374,7 @@ test "quic pump rejects a duplicate start without losing its reader" {
 
 test "quic endpoints exchange protected initial packets over real udp" {
     const a = std.testing.allocator;
-    var ctx = try @import("../../sockets/tcp.zig").IoContext.init(a);
+    var ctx = try @import("../../sockets/root.zig").tcp.IoContext.init(a);
 
     defer ctx.deinit();
 
@@ -379,7 +390,7 @@ test "quic endpoints exchange protected initial packets over real udp" {
     try client.installInitialKeys();
     const PingC = struct {
         fn build(gpa: Allocator, payload: *std.ArrayList(u8)) connMod.Error!void {
-            @import("../quic/frames.zig").encode(payload, gpa, .ping) catch
+            @import("frames.zig").encode(payload, gpa, .ping) catch
                 return connMod.Error.OutOfMemory;
         }
     };
@@ -406,7 +417,7 @@ test "quic endpoints exchange protected initial packets over real udp" {
     // Server -> client reply (ACK-bearing ping injected via sendFrames).
     const Ping = struct {
         fn build(gpa: Allocator, payload: *std.ArrayList(u8)) connMod.Error!void {
-            @import("../quic/frames.zig").encode(payload, gpa, .ping) catch return connMod.Error.OutOfMemory;
+            @import("frames.zig").encode(payload, gpa, .ping) catch return connMod.Error.OutOfMemory;
         }
     };
     try server.sendFrames(.initial, Ping.build, 150);
@@ -442,7 +453,7 @@ test "coalesced packets are never split across datagrams" {
     // A QUIC datagram carries whole packets only (RFC 9000 Section 12.2).
     // Splitting a packet in half makes the peer discard the datagram.
     const a = std.testing.allocator;
-    var ctx = try @import("../../sockets/tcp.zig").IoContext.init(a);
+    var ctx = try @import("../../sockets/root.zig").tcp.IoContext.init(a);
     defer ctx.deinit();
 
     var client = try connMod.Connection.init(a, ctx.io, .{});
@@ -462,7 +473,7 @@ test "coalesced packets are never split across datagrams" {
 
     const PingC = struct {
         fn build(gpa: Allocator, payload: *std.ArrayList(u8)) connMod.Error!void {
-            @import("../quic/frames.zig").encode(payload, gpa, .ping) catch
+            @import("frames.zig").encode(payload, gpa, .ping) catch
                 return connMod.Error.OutOfMemory;
         }
     };

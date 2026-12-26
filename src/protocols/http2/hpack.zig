@@ -17,6 +17,7 @@ const Allocator = std.mem.Allocator;
 const pint = @import("../common/integer.zig");
 const huff = @import("../common/huffman.zig");
 
+/// HPACK decoding and encoding errors.
 pub const Error = pint.Error || huff.Error || error{
     InvalidIndex,
     InvalidTableSize,
@@ -35,6 +36,7 @@ const huffman_stack_size = 512;
 
 // Static table (RFC 7541 Appendix A) — indices are 1-based on the wire.
 
+/// Static entry record.
 pub const StaticEntry = struct { name: []const u8, value: []const u8 };
 
 pub const staticTable = [_]StaticEntry{
@@ -149,6 +151,7 @@ const DynTable = struct {
     allocator: Allocator,
     entries: std.ArrayList(Entry) = .empty,
     size: usize = 0,
+    /// Maximum size. Defaults to `DEFAULT_TABLE_SIZE`.
     maxSize: usize = DEFAULT_TABLE_SIZE,
 
     /// Name and value live back-to-back in a single allocation, so an
@@ -158,10 +161,12 @@ const DynTable = struct {
         /// Byte length of the name inside `buf`.
         name_len: usize,
 
+        /// Returns the header name for this HPACK entry.
         pub fn nameOf(e: Entry) []const u8 {
             return e.buf[0..e.name_len];
         }
 
+        /// Returns the header value for this HPACK entry.
         pub fn valueOf(e: Entry) []const u8 {
             return e.buf[e.name_len..];
         }
@@ -215,8 +220,10 @@ const DynTable = struct {
 
 // Decoder
 
+/// HPACK header name/value pair.
 pub const HeaderField = struct { name: []const u8, value: []const u8 };
 
+/// HPACK or QPACK decoder state.
 pub const Decoder = struct {
     allocator: Allocator,
     dyn: DynTable,
@@ -229,12 +236,15 @@ pub const Decoder = struct {
     /// Set when the peer shrinks below the current maximum: the next block
     /// MUST open with a table size update (RFC 7541 Section 4.2).
     requireSizeUpdate: bool = false,
+    /// Maximum header list. Defaults to `0xffffffff`.
     maxHeaderList: usize = 0xFFFFFFFF,
 
+    /// Creates a new `Decoder`.
     pub fn init(allocator: Allocator) Decoder {
         return .{ .allocator = allocator, .dyn = DynTable.init(allocator) };
     }
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *Decoder) void {
         self.dyn.deinit();
     }
@@ -318,6 +328,7 @@ pub const Decoder = struct {
         if (s.owned) self.allocator.free(s.data);
     }
 
+    /// Result result.
     pub const Result = struct {
         fields: []HeaderField,
         /// Total decompressed list size for SETTINGS_MAX_HEADER_LIST_SIZE checks.
@@ -485,15 +496,17 @@ fn appendCopy(list: *std.ArrayList(HeaderField), gpa: Allocator, f: HeaderField)
 
 // Encoder
 
+/// HPACK indexing behavior for a header field.
 pub const Indexing = enum {
-    /// 01xxxxxx — stored in dynamic table.
+    /// Indexes the header incrementally in the dynamic table.
     incremental,
-    /// 0000xxxx — not stored.
+    /// Encodes the header without modifying the dynamic table.
     without,
-    /// 0001xxxx — never indexed (sensitive).
+    /// Marks sensitive headers as never indexed.
     never,
 };
 
+/// HPACK or QPACK encoder state.
 pub const Encoder = struct {
     allocator: Allocator,
     dyn: DynTable,
@@ -510,10 +523,12 @@ pub const Encoder = struct {
         "if-modified-since", "if-none-match", "location",       "set-cookie",
     };
 
+    /// Creates a new `Encoder`.
     pub fn init(allocator: Allocator) Encoder {
         return .{ .allocator = allocator, .dyn = DynTable.init(allocator) };
     }
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *Encoder) void {
         self.dyn.deinit();
     }

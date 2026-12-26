@@ -10,7 +10,7 @@ Thank you for your interest in contributing to httpx.zig.
 
 ## Development Setup
 
-1. Install Zig 0.17.0 or newer.
+1. Install Zig 0.17.0 or newer (`0.17.1` is tested in CI).
 2. Clone the repository.
 3. From the repository root, run:
 
@@ -19,7 +19,13 @@ zig build
 zig build test --summary all
 ```
 
-## Build and Test Commands
+## Build, Format, and Test Commands
+
+- Check formatting:
+
+```bash
+zig fmt --check src/ examples/
+```
 
 - Build project:
 
@@ -27,16 +33,22 @@ zig build test --summary all
 zig build
 ```
 
-- Run tests:
+- Run unit and integration tests:
 
 ```bash
 zig build test --summary all
 ```
 
-- Build all supported targets:
+- Cross-compile for a specific target:
 
 ```bash
-zig build build-all-targets
+zig build -Dtarget=aarch64-linux
+```
+
+- Build all runnable examples:
+
+```bash
+zig build build-all-examples -j2 --summary all
 ```
 
 - Run benchmarks:
@@ -45,10 +57,10 @@ zig build build-all-targets
 zig build bench
 ```
 
-- Run all runnable examples:
+- Generate native Zig autodocs (`zig-out/docs/`):
 
 ```bash
-zig build run-all-examples  # Runs sequentially to prevent parallel compiler OOM / PC crashes
+zig build docs
 ```
 
 ## Contribution Workflow
@@ -58,7 +70,7 @@ zig build run-all-examples  # Runs sequentially to prevent parallel compiler OOM
 3. Make focused changes with clear commit messages.
 4. Add or update tests for behavior changes.
 5. Update docs when public behavior changes.
-6. Run build and test commands locally.
+6. Run formatting, build, and test commands locally.
 7. Open a pull request with a clear summary.
 
 ## Pull Request Guidelines
@@ -70,11 +82,19 @@ zig build run-all-examples  # Runs sequentially to prevent parallel compiler OOM
 
 ## Documentation Updates
 
-If your change affects behavior, update the relevant files under `docs/` and API guides so examples stay correct.
+If your change affects behavior, update the relevant files under `docs/content/docs/` so guides, API tables, Mermaid diagrams, and runnable examples stay synchronized with `src/`.
 
-## Versioning Notes
+The documentation site in `docs/` uses Astro, Fumadocs, React islands, shadcn UI, Tailwind CSS, and Bun:
 
-- `0.0.1` is the initial release.
-- `0.0.2` includes compatibility fixes and maintenance updates.
+```bash
+cd docs
+bun install --frozen-lockfile
+bun run types:check
+bun run build
+```
 
-For release history, see [GitHub Releases](https://github.com/muhammad-fiaz/httpx.zig/releases).
+For local interactive development, run `bun run dev` from `docs/` and open `http://127.0.0.1:4321/httpx.zig/`.
+
+## Versioning
+
+Package version metadata is maintained in `build.zig.zon`. See [GitHub Releases](https://github.com/muhammad-fiaz/httpx.zig/releases) for release history and changelogs.

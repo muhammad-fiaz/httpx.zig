@@ -1,0 +1,100 @@
+---
+title: Client Configuration
+description: Client-wide defaults passed to Client.init and per-request options accepted by every request method.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Client Configuration"
+  - "client"
+  - "timeoutMs"
+  - "null"
+  - "maxRedirects"
+  - "followRedirects"
+  - "true"
+---
+
+`httpx.Client.init(allocator, io, config)` accepts an anonymous struct literal. Every field has a default, so `.{}` is a complete configuration. Unknown fields are rejected at compile time.
+
+## Client config
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="ClientInitConfig" />
+
+### Pool defaults
+
+```zig
+.pool = .{
+    .maxConnections = 256,
+    .maxPerHost = 16,
+    .idleMs = 30_000,
+    .maxParkedMs = 300_000,
+},
+```
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="PoolConfig" />
+
+### DNS cache defaults
+
+```zig
+.dnsCache = .{
+    .enable = true,
+    .ttlMs = 60_000,
+    .negativeTtlMs = 5_000,
+    .maxEntries = 1024,
+},
+```
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="DnsCacheOptions" />
+
+### Cookie jar defaults
+
+```zig
+.cookies = .{
+    .enabled = true,
+    .maxCookies = 4096,
+    .domainPolicy = null,
+},
+```
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="CookieOptions" />
+
+### HTTP response cache defaults
+
+```zig
+.cache = .{
+    .enabled = false,
+    .maxEntries = 256,
+    .maxBytes = 16 * 1024 * 1024,
+    .maxBodyBytes = 2 * 1024 * 1024,
+    .shared = false,
+},
+```
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="CacheConfig" />
+
+## Per-request options
+
+Every request helper (`get`, `post`, `put`, `patch`, `delete`, `head`, `options`, `request`, `fetch`, `requestStream`, `builder(...).send()`, `download`) accepts a partial struct literal. Per-request fields override client defaults.
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="ClientRequestOptions" />
+
+### Early-data options
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="EarlyDataOptions" />
+
+Conflicting body options (for example `.json` and `.text` together) return `error.InvalidRequestOptions`. The same applies to invalid values such as `maxRetries > 100` or an unknown field, which fails compilation.
+
+## TlsOptions
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="ClientTlsOptions" />
+
+See [TLS and certificates](/httpx.zig/docs/client/tls-and-certificates/) for details.
+
+## Next steps
+
+- [Requests](/httpx.zig/docs/client/requests/)
+- [Request options reference](/httpx.zig/docs/reference/configuration/)
+
+## Source
+
+- [HTTP client (`src/client/http/core.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/core.zig)
+- [Request builder (`src/client/http/request.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/request.zig)

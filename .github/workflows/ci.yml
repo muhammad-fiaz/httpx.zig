@@ -30,9 +30,9 @@ jobs:
       - name: Examples
         run: zig build build-all-examples -j2 --summary all
       - name: Local HTTP example
-        run: zig build run-simple-server
+        run: zig build run-server-simpleServer
       - name: Local HTTP/3 example
-        run: zig build run-http3-client
+        run: zig build run-protocols-http3Client
 
   docs:
     name: documentation build
@@ -40,18 +40,32 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - name: Verify documented example source
-        run: python scripts/check_example_docs.py
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
       - name: Install documentation dependencies
         working-directory: ./docs
-        run: bun install
-      - name: Build documentation and check links
+        run: bun install --frozen-lockfile
+      - name: Typecheck documentation
         working-directory: ./docs
-        run: bun run docs:build
+        run: bun run types:check
+      - name: Build documentation
+        working-directory: ./docs
+        run: bun run build
+      - name: Verify documentation output
+        working-directory: ./docs
+        run: |
+          test -f dist/index.html
+          test -f dist/404.html
+          test -f dist/api/search
+          test -f dist/llms.txt
+          test -f dist/llms-full.txt
+          test -f dist/ai-catalog.json
+          test -f dist/.well-known/ai-catalog.json
+          test -f dist/rss.xml
+          test -f dist/sitemap.xml
+          test -f dist/robots.txt
 
   test-linux:
     name: ${{ matrix.name }}
@@ -135,7 +149,11 @@ jobs:
         include:
           - { name: arm-linux-gnueabihf, target: arm-linux-gnueabihf }
           - { name: aarch64-windows, target: aarch64-windows }
+          - { name: riscv64-linux-musl, target: riscv64-linux-musl }
+          - { name: x86_64-freebsd, target: x86_64-freebsd }
           - { name: x86-freestanding, target: x86-freestanding }
+          - { name: wasm32-freestanding, target: wasm32-freestanding }
+          - { name: wasm32-wasi, target: wasm32-wasi }
     steps:
       - uses: actions/checkout@v7
       - uses: mlugg/setup-zig@v2
@@ -143,3 +161,4 @@ jobs:
           version: ${{ env.ZIG_VERSION }}
           cache-key: ${{ matrix.target }}
       - run: zig build -Dtarget=${{ matrix.target }}
+

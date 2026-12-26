@@ -1,0 +1,41 @@
+---
+title: Server API
+description: Members and signatures of httpx.Server, server configuration, route registration, lifecycle, middleware, static/SPA, REST, GraphQL, and docs integration.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Server API"
+  - "api"
+  - "Server.init"
+  - "serve"
+  - "run"
+  - "start"
+  - "pauseAccepting"
+---
+
+`httpx.Server.init(allocator, io, config) !Server` validates configuration, binds the listener, and prepares enabled subsystems. `server.deinit()` releases everything.
+
+## Server API
+
+<auto-type-table path="../../../src/lib/schemas/server.ts" name="ServerMethods" />
+
+## Configuration fields (`Server.init`)
+
+<auto-type-table path="../../../src/lib/schemas/server.ts" name="ServerConfig" />
+
+See [Server configuration](/httpx.zig/docs/server/configuration/) for defaults and [Reference: configuration](/httpx.zig/docs/reference/configuration/) for the consolidated table.
+
+## Testing variant
+
+`httpx.testing.Server.init(allocator, io, cfg)` uses the same schema with defaults `host = "127.0.0.1"` and `port = 0`. Methods: `start`, `stop`, `deinit`, `route` helpers, `url`, `capture`, `requestCount`, `requests`, `lastRequest`, `resetRequests`.
+
+## Related docs
+
+- [Server guide](/httpx.zig/docs/server/)
+- [Routing](/httpx.zig/docs/server/routing/)
+- [REST and OpenAPI](/httpx.zig/docs/server/rest-and-openapi/)
+- [Docs UI](/httpx.zig/docs/server/docs-ui/)
+
+## Source
+
+- [Root public facade (`src/httpx.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/httpx.zig)

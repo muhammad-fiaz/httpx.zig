@@ -15,6 +15,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const varint = @import("varint.zig");
 
+/// QUIC frame errors.
 pub const Error = error{
     Truncated,
     InvalidFrame,
@@ -22,33 +23,59 @@ pub const Error = error{
     BufferTooSmall,
 };
 
+/// QUIC frame type identifiers.
 pub const FrameType = enum(u64) {
+    /// PADDING frame.
     padding = 0x00,
+    /// PING frame.
     ping = 0x01,
+    /// ACK frame.
     ack = 0x02,
+    /// ACK frame with ECN counts.
     ackEcn = 0x03,
+    /// RESET_STREAM frame.
     resetStream = 0x04,
+    /// STOP_SENDING frame.
     stopSending = 0x05,
+    /// CRYPTO frame.
     crypto = 0x06,
+    /// NEW_TOKEN frame.
     newToken = 0x07,
+    /// STREAM frame.
     streamBase = 0x08, // 0x08..0x0F with FIN/LEN/OFF bits
+    /// MAX_DATA frame.
     maxData = 0x10,
+    /// MAX_STREAM_DATA frame.
     maxStreamData = 0x11,
+    /// MAX_STREAMS frame for bidirectional streams.
     maxStreamsBidi = 0x12,
+    /// MAX_STREAMS frame for unidirectional streams.
     maxStreamsUni = 0x13,
+    /// DATA_BLOCKED frame.
     dataBlocked = 0x14,
+    /// STREAM_DATA_BLOCKED frame.
     streamDataBlocked = 0x15,
+    /// STREAMS_BLOCKED frame for bidirectional streams.
     streamsBlockedBidi = 0x16,
+    /// STREAMS_BLOCKED frame for unidirectional streams.
     streamsBlockedUni = 0x17,
+    /// NEW_CONNECTION_ID frame.
     newConnectionId = 0x18,
+    /// RETIRE_CONNECTION_ID frame.
     retireConnectionId = 0x19,
+    /// PATH_CHALLENGE frame.
     pathChallenge = 0x1A,
+    /// PATH_RESPONSE frame.
     pathResponse = 0x1B,
+    /// CONNECTION_CLOSE frame for transport errors.
     connectionCloseTransport = 0x1C,
+    /// CONNECTION_CLOSE frame for application errors.
     connectionCloseApplication = 0x1D,
+    /// HANDSHAKE_DONE frame.
     handshakeDone = 0x1E,
+    /// Unknown QUIC frame type.
     _,
-
+    /// Decodes STREAM frame flags into `fin`, `len`, and `off`.
     pub fn streamFlags(t: u8) struct { fin: bool, len: bool, off: bool } {
         return .{ .fin = t & 0x01 != 0, .len = t & 0x02 != 0, .off = t & 0x04 != 0 };
     }
@@ -56,55 +83,74 @@ pub const FrameType = enum(u64) {
 
 // Decoded frame view
 
+/// Contiguous acknowledged packet-number range.
 pub const AckRange = struct { gap: u64, length: u64 };
 
+/// Tagged union for frame.
 pub const Frame = union(enum) {
+    /// Consecutive padding bytes consumed.
     padding: u64, // count of consecutive pad bytes consumed
+    /// PING frame.
     ping,
+    /// ACK frame.
     ack: Ack,
+    /// RESET_STREAM frame.
     resetStream: struct {
         streamId: u64,
         errorCode: u64,
         finalSize: u64,
     },
+    /// STOP_SENDING frame.
     stopSending: struct { streamId: u64, errorCode: u64 },
+    /// CRYPTO frame.
     crypto: struct { offset: u64, data: []const u8 },
+    /// NEW_TOKEN frame.
     newToken: struct { token: []const u8 },
+    /// STREAM frame.
     stream: struct {
         id: u64,
         offset: u64,
-        /// True when the frame carried the OFF bit. RFC 9000 Section 19.8:
-        /// a STREAM frame without OFF uses the stream's current offset, so
-        /// the receiver substitutes it; the wire offset alone is not enough.
         offPresent: bool = false,
         data: []const u8,
         fin: bool,
     },
+    /// MAX_DATA frame.
     maxData: struct { maximum: u64 },
+    /// MAX_STREAM_DATA frame.
     maxStreamData: struct { streamId: u64, maximum: u64 },
+    /// MAX_STREAMS frame.
     maxStreams: struct { maximum: u64, bidi: bool },
+    /// DATA_BLOCKED frame.
     dataBlocked: struct { limit: u64 },
+    /// STREAM_DATA_BLOCKED frame.
     streamDataBlocked: struct { streamId: u64, limit: u64 },
+    /// STREAMS_BLOCKED frame.
     streamsBlocked: struct { limit: u64, bidi: bool },
+    /// NEW_CONNECTION_ID frame.
     newConnectionId: struct {
         sequence: u64,
         retirePriorTo: u64,
         cid: []const u8,
         statelessResetToken: [16]u8,
     },
+    /// RETIRE_CONNECTION_ID frame.
     retireConnectionId: struct { sequence: u64 },
+    /// PATH_CHALLENGE frame.
     pathChallenge: struct { data: [8]u8 },
+    /// PATH_RESPONSE frame.
     pathResponse: struct { data: [8]u8 },
+    /// CONNECTION_CLOSE frame.
     connectionClose: struct {
         errorCode: u64,
-        /// 0 for transport variant's frame type field; ignored either way.
         triggeringFrameType: u64,
         reason: []const u8,
         application: bool,
     },
+    /// HANDSHAKE_DONE frame.
     handshakeDone,
 };
 
+/// Decoded QUIC ACK frame.
 pub const Ack = struct {
     largestAcknowledged: u64,
     ackDelay: u64,
@@ -113,8 +159,10 @@ pub const Ack = struct {
     /// Alternating gap/range pairs below the first range (ascending gaps).
     rangesBuf: [64]AckRange = undefined,
     rangeCount: usize = 0,
+    /// ECN counters carried by the ACK frame.
     ecn: ?struct { ect0: u64, ect1: u64, ce: u64 } = null,
 
+    /// Returns the acknowledged packet-number ranges.
     pub fn ranges(self: *const Ack) []const AckRange {
         return self.rangesBuf[0..self.rangeCount];
     }
@@ -141,6 +189,7 @@ fn take(data: []const u8, pos: *usize, length: u64) Error![]const u8 {
     return result;
 }
 
+/// Decodes one QUIC frame and advances `pos`.
 pub fn decode(data: []const u8, pos: *usize) Error!Frame {
     if (pos.* >= data.len) return Error.Truncated;
     const raw = data[pos.*];
@@ -442,6 +491,7 @@ fn putV(out: *std.ArrayList(u8), gpa: Allocator, v: u64) !void {
 /// One contiguous acknowledged block, highest packet number first.
 pub const AckBlock = struct { highest: u64, len: u64 };
 
+/// Encodes ack From Blocks.
 pub fn encodeAckFromBlocks(
     out: *std.ArrayList(u8),
     gpa: Allocator,

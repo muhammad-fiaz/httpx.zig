@@ -1,0 +1,56 @@
+---
+title: Fundamentals
+description: "Core concepts: architecture, ownership, allocators, I/O, errors, and request lifecycle."
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Fundamentals"
+  - "fundamentals"
+  - "std.mem.Allocator"
+  - "std.Io"
+---
+
+These pages explain how `httpx.zig` is organized and how it manages memory, I/O, errors, and request flow. Read them before you build a large client or server.
+
+## Core rules
+
+- Every stateful type takes an explicit `std.mem.Allocator` and `std.Io` in its initializer.
+- Options are anonymous struct literals such as `.{ .timeoutMs = 5_000 }`. Unknown fields fail at compile time.
+- Client responses and server responses are separate types: `httpx.Response` and `httpx.router.Response`.
+- Values you receive are owned by you unless the API says they are borrowed. Call `deinit()` on owned values.
+
+## Guides in this section
+
+<Cards>
+  <Card
+    title="Architecture"
+    description="Public module map, client and server architecture, and source layout."
+    href="/httpx.zig/docs/fundamentals/architecture/"
+  />
+  <Card
+    title="Allocators and I/O"
+    description="Pass std.mem.Allocator and std.Io, use DebugAllocator, and clean up deterministically."
+    href="/httpx.zig/docs/fundamentals/allocators-and-io/"
+  />
+  <Card
+    title="Errors and Ownership"
+    description="Typed errors, ownership rules, borrowed slices, and cleanup patterns."
+    href="/httpx.zig/docs/fundamentals/errors-and-ownership/"
+  />
+  <Card
+    title="Request Lifecycle"
+    description="The exact path of client requests and server requests through the library."
+    href="/httpx.zig/docs/fundamentals/request-lifecycle/"
+  />
+</Cards>
+
+## Next steps
+
+- [Architecture](/httpx.zig/docs/fundamentals/architecture/)
+- [Request lifecycle](/httpx.zig/docs/fundamentals/request-lifecycle/)
+- [API reference](/httpx.zig/docs/api/)
+
+## Source
+
+- [Root public facade (`src/httpx.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/httpx.zig)
+- [Error sets (`src/common/errors.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/common/errors.zig)

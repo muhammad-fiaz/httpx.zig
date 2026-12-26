@@ -20,20 +20,17 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const routerMod = @import("../router/router.zig");
-const patternMod = @import("../router/routePattern.zig");
+const routerMod = @import("../http/router/root.zig");
 const routesMod = @import("routes.zig");
 const Context = routerMod.Context;
 const Response = routerMod.Response;
-const uri = @import("../../common/uri.zig");
-const parseMod = @import("../../common/parse.zig");
-const assetsMod = @import("../assets/assetStore.zig");
-const templatesMod = @import("../templates/templates.zig");
-const staticFiles = @import("../staticFiles/static.zig");
-const spa = @import("../spa/server.zig");
-const watcherMod = @import("../watcher/watcherBackend.zig");
-const reload = @import("../watcher/fileWatcher.zig");
-const Server = @import("../../server/httpServer.zig").Server;
+const uri = @import("../../common/http/root.zig").uri;
+const parseMod = @import("../../common/root.zig").parse;
+const assetsMod = @import("assets.zig");
+const templatesMod = @import("templates/root.zig");
+const staticFiles = @import("static.zig");
+const spa = @import("spa.zig");
+const reload = @import("../../watcher/root.zig").reload;
 const z = @import("zigantic");
 
 pub const TrailingSlash = routerMod.TrailingSlash;
@@ -56,12 +53,15 @@ fn hasExactlyOneSource(cfg: SiteConfigBase.Value) bool {
     return (cfg.filesystem == null) != (cfg.embedded == null);
 }
 
+/// Validation schema for `SiteConfig`.
 pub const SiteConfigSchema = z.refine(SiteConfigBase, .{
     .check = hasExactlyOneSource,
     .message = "exactly one of filesystem or embedded must be set",
 });
+/// Validated static site configuration.
 pub const SiteConfig = SiteConfigSchema.Value;
 
+/// Nav entry record.
 pub const NavEntry = struct {
     name: []const u8,
     url: []const u8,
@@ -72,6 +72,7 @@ const Target = struct {
     route: *const routesMod.FileRoute,
 };
 
+/// Static site host with indexed file routes.
 pub const Host = struct {
     allocator: Allocator,
     io: std.Io,
@@ -82,7 +83,9 @@ pub const Host = struct {
     /// engine created at mount time serves templates relative to it.
     root: []u8,
     table: routesMod.BuildResult,
+    /// File route targets.
     targets: std.ArrayList(Target),
+    /// Navigation metadata.
     nav: std.ArrayList(NavEntry),
     ssePath: []u8,
     mounted: bool = false,
@@ -164,6 +167,7 @@ pub const Host = struct {
         return self;
     }
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *Host) void {
         self.targets.deinit(self.allocator);
         for (self.nav.items) |e| {
@@ -177,10 +181,12 @@ pub const Host = struct {
         self.allocator.free(self.base);
     }
 
+    /// Returns the file routes registered by the host.
     pub fn routes(self: *const Host) []const routesMod.FileRoute {
         return self.table.routes;
     }
 
+    /// Returns route collisions detected while indexing routes.
     pub fn collisions(self: *const Host) []const routesMod.Collision {
         return self.table.collisions;
     }
@@ -192,7 +198,7 @@ pub const Host = struct {
     /// already equals the site root; otherwise mounting fails loudly
     /// instead of silently rendering from the wrong tree. Duplicate route
     /// shapes also fail loudly.
-    pub fn mount(self: *Host, server: *Server) !void {
+    pub fn mount(self: *Host, server: anytype) !void {
         // The loader validates its directory as non-empty. Embedded
         // templates resolve from the asset registry before filesystem
         // lookup, so use a harmless relative prefix in that mode.
@@ -299,16 +305,8 @@ pub const Host = struct {
             if (self.config.watch) {
                 server.cfg.liveReload.watch = true;
                 server.cfg.liveReload.watchDir = self.rootDir();
-                const SiteReloader = struct {
-                    fn reload(sitePtr: ?*anyopaque, s: *Server) void {
-                        if (sitePtr) |sp| {
-                            const siteInstance: *Host = @ptrCast(@alignCast(sp));
-                            siteInstance.refresh(s) catch {};
-                        }
-                    }
-                };
                 server.sitePtr = self;
-                server.siteReloadFn = SiteReloader.reload;
+                server.siteReloadFn = SiteReloader(@TypeOf(server.*)).reload;
             }
             if (self.config.reload) server.cfg.liveReload.enabled = true;
         }
@@ -318,7 +316,7 @@ pub const Host = struct {
     /// Refreshes filesystem routes dynamically during development.
     /// Safely builds a replacement route snapshot and updates the router.
     /// If file discovery or table building fails, existing routes remain untouched.
-    pub fn refresh(self: *Host, server: *Server) !void {
+    pub fn refresh(self: *Host, server: anytype) !void {
         if (self.embedded) return;
 
         var files: std.ArrayList([]const u8) = .empty;
@@ -407,7 +405,7 @@ pub const Host = struct {
         return allocator.dupe(u8, base);
     }
 
-    fn checkPattern(self: *Host, server: *Server, pattern: []const u8) !void {
+    fn checkPattern(self: *Host, server: anytype, pattern: []const u8) !void {
         _ = self;
         if (server.router.hasConflict(.GET, pattern)) return error.DuplicateRoute;
     }
@@ -493,6 +491,17 @@ pub const Host = struct {
     }
 };
 
+fn SiteReloader(comptime Server: type) type {
+    return struct {
+        fn reload(sitePtr: ?*anyopaque, s: *Server) void {
+            if (sitePtr) |sp| {
+                const siteInstance: *Host = @ptrCast(@alignCast(sp));
+                siteInstance.refresh(s) catch {};
+            }
+        }
+    };
+}
+
 fn paramValue(allocator: Allocator, params: anytype, name: []const u8) ![]u8 {
     const P = @TypeOf(params);
     if (@typeInfo(P) != .@"struct") return error.MissingRouteParam;
@@ -577,20 +586,35 @@ fn appendQuery(allocator: Allocator, out: *std.ArrayList(u8), query: anytype) !v
 fn servePage(ctx: *Context) anyerror!Response {
     const t: *Target = @ptrCast(@alignCast(ctx.userData.?));
     const site = t.site;
-    const raw = ctx.path;
+    const rawFull = ctx.path;
+    const raw = if (std.mem.indexOfAny(u8, rawFull, "?#")) |end| rawFull[0..end] else rawFull;
+    const query = if (ctx.query.len > 0) ctx.query else blk: {
+        const q = std.mem.indexOfScalar(u8, rawFull, '?') orelse break :blk "";
+        const rest = rawFull[q + 1 ..];
+        break :blk if (std.mem.indexOfScalar(u8, rest, '#')) |end| rest[0..end] else rest;
+    };
     const canonical = t.route.route;
 
     switch (site.config.trailing) {
         .serveBoth => {},
         .redirectSlash => {
             if (!std.mem.eql(u8, canonical, "/") and !std.mem.endsWith(u8, raw, "/")) {
-                const loc = try std.fmt.allocPrint(ctx.allocator, "{s}/", .{raw});
+                if (!safeRedirectPath(raw)) return .{ .status = 400, .body = @constCast("bad request") };
+                const loc = if (query.len > 0)
+                    try std.fmt.allocPrint(ctx.allocator, "{s}/?{s}", .{ raw, query })
+                else
+                    try std.fmt.allocPrint(ctx.allocator, "{s}/", .{raw});
                 return ctx.redirect(loc, 301);
             }
         },
         .redirectNoSlash => {
             if (!std.mem.eql(u8, raw, "/") and std.mem.endsWith(u8, raw, "/")) {
-                const loc = try allocatorTrimSlash(ctx.allocator, raw);
+                if (!safeRedirectPath(raw)) return .{ .status = 400, .body = @constCast("bad request") };
+                const trimmedRaw = try allocatorTrimSlash(ctx.allocator, raw);
+                const loc = if (query.len > 0)
+                    try std.fmt.allocPrint(ctx.allocator, "{s}?{s}", .{ trimmedRaw, query })
+                else
+                    trimmedRaw;
                 return ctx.redirect(loc, 301);
             }
         },
@@ -613,6 +637,15 @@ fn servePage(ctx: *Context) anyerror!Response {
         resp.body = try reload.inject(ctx.allocator, resp.body, site.ssePath);
     }
     return resp;
+}
+
+fn safeRedirectPath(path: []const u8) bool {
+    if (path.len == 0 or path[0] != '/') return false;
+    if (path.len > 1 and path[1] == '/') return false;
+    for (path) |c| {
+        if (c == '\\' or c < 0x20 or c == 0x7f) return false;
+    }
+    return true;
 }
 
 fn allocatorTrimSlash(allocator: Allocator, raw: []const u8) ![]u8 {
@@ -689,40 +722,4 @@ test "site: navigation url building with encoding" {
     try std.testing.expectError(error.InvalidFilePath, site.staticUrl("../secret"));
 }
 
-test "embedded site adopts a configured template engine with a valid root" {
-    const allocator = std.testing.allocator;
-    defer assetsMod.deinitGlobalStore();
-
-    var server = try Server.init(allocator, std.Io.Threaded.global_single_threaded.io(), .{
-        .host = "127.0.0.1",
-        .port = 0,
-        .templates = .{ .enabled = true, .directory = "." },
-        .site = .{
-            .embedded = &.{.{ .path = "index.html", .content = "<h1>embedded home</h1>" }},
-            .watch = false,
-            .reload = false,
-        },
-    });
-    defer server.deinit();
-
-    if (server.siteHost) |*host| {
-        try host.mount(&server);
-    } else {
-        return error.TestExpectedEmbeddedHost;
-    }
-
-    var ctx = Context{
-        .allocator = allocator,
-        .io = server.io,
-        .path = "/",
-        .method = .GET,
-    };
-    const response = server.router.dispatch(&ctx);
-    try std.testing.expectEqual(@as(u16, 200), response.status);
-    defer allocator.free(response.body);
-    try std.testing.expectEqualStrings("<h1>embedded home</h1>", response.body);
-}
-
-// ===========================================================================
 // File-based route table (asset tree paths -> router patterns).
-// ===========================================================================

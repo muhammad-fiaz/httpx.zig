@@ -21,8 +21,8 @@
 //!     live in `connection.zig`; the TLS Handshake itself is
 //!     version-independent.
 //!   * ACK tracking, PTO/loss recovery, and NewReno congestion control
-//!     live in `connection.zig`, `lossRecovery.zig`, and
-//!     `congestionControl.zig`; key updates are handled there, connection
+//!     live in `connection.zig`, `loss.zig`, and
+//!     `congestion.zig`; key updates are handled there, connection
 //!     migration is not wired yet.
 //!
 //! Thread-safety: thread-confined per connection (one Handshake per side).
@@ -34,23 +34,21 @@ const Connection = connMod.Connection;
 const SpaceKind = connMod.SpaceKind;
 const transportMod = @import("transport.zig");
 const Endpoint = transportMod.Endpoint;
-const tlsEngine = @import("../tls/tlsEngine.zig");
-const qtls = @import("../tls/quicTls.zig");
-const ths = @import("../tls/tlsHandshake.zig");
-const verifyMod = @import("../tls/certificateVerification.zig");
-const transportTls = @import("../tls/tlsTransport.zig");
+const tlsEngine = @import("../tls/root.zig").engine;
+const qtls = @import("../tls/root.zig").quicTls;
+const ths = @import("../tls/root.zig").handshake;
+const verifyMod = @import("../tls/root.zig").verification;
+const transportTls = @import("../tls/root.zig").transport;
 const packetMod = @import("packet.zig");
 const frames = @import("frames.zig");
-const paramsMod = @import("transportParameters.zig");
+const paramsMod = @import("params.zig");
 const quicVarint = @import("varint.zig");
-const clockMod = @import("../../common/clock.zig");
+const clockMod = @import("../../common/root.zig").clock;
 const addressMod = @import("../../net/address.zig");
 
-const sessionMod = @import("../tls/tlsSession.zig");
+const sessionMod = @import("../tls/root.zig").session;
 const z = @import("zigantic");
 
-/// Schema for a value zigantic cannot inspect structurally (function
-/// pointers, opaque pointers, fixed byte arrays). Type-checked only.
 fn typedSchema(comptime T: type) type {
     return z.custom(T, .{ .check = struct {
         fn accept(_: T) bool {
@@ -59,9 +57,7 @@ fn typedSchema(comptime T: type) type {
     }.accept });
 }
 
-/// Handshake configuration. `role` selects the side; client fields and
-/// server-identity fields coexist so `.{}` plus the relevant fields is
-/// the single constructor form for both roles.
+/// Validation schema for `Config`.
 const ConfigSchema = z.objectOf(.{
     .role = z.withDefault(z.enumType(connMod.Role, .{}), .client),
     .host = z.withDefault(z.string(.{ .min = 1 }), "127.0.0.1"),
@@ -76,13 +72,20 @@ const ConfigSchema = z.objectOf(.{
     .maxEarlyData = z.withDefault(z.integer(u32, .{}), 0),
     .replayCache = z.optional(typedSchema(*sessionMod.ReplayCache)),
 }, .{});
+/// Handshake configuration. `role` selects the side; client fields and
+/// server-identity fields coexist so `.{}` plus the relevant fields is
+/// the single constructor form for both roles.
 pub const Config = ConfigSchema.Value;
 
 /// Precise handshake failure cause, preserved across the TlsDriver seam.
 pub const Detail = enum {
+    /// No failure detail.
     none,
+    /// ALPN mismatch.
     alpnMismatch,
+    /// Certificate verification failed.
     certFailed,
+    /// Handshake failed.
     handshakeFailed,
 };
 
@@ -121,6 +124,7 @@ pub const Handshake = struct {
     certChainPem: []const u8 = "",
     privateKeyPem: []const u8 = "",
 
+    /// Creates a new `Handshake` from `cfg`.
     pub fn init(allocator: Allocator, io: std.Io, cfg: Config) Handshake {
         var eng = tlsEngine.Engine.init(allocator, io, .{ .role = switch (cfg.role) {
             .client => tlsEngine.Role.client,
@@ -149,6 +153,7 @@ pub const Handshake = struct {
         conn.tls = .{ .ctx = self, .start = clientStart, .onData = onData };
     }
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *Handshake) void {
         self.engine.deinit();
         self.flight.deinit(self.allocator);
@@ -291,6 +296,7 @@ pub const Handshake = struct {
         return if (addressMod.Address.parseIp(host)) |_| null else |_| host;
     }
 
+    /// Starts the client side of the QUIC handshake.
     pub fn clientStart(ctx: ?*anyopaque, conn: *Connection, nowMs: u64) connMod.Error!void {
         const d: *Handshake = @ptrCast(@alignCast(ctx.?));
         const tp = buildLocalTransportParams(conn.allocator, conn) catch
@@ -326,14 +332,18 @@ pub const Handshake = struct {
         d.flight.appendSlice(conn.allocator, ch) catch return connMod.Error.OutOfMemory;
 
         // If early data was offered, install 0-RTT packet keys immediately!
-        if (d.engine.earlyDataOffered and d.engine.clientEarlyTrafficSecret != null) {
-            conn.installZeroRttKeys(d.engine.clientEarlyTrafficSecret.?, true);
+        // QUIC only negotiates AES-128-GCM/SHA-256, so use the SHA-256 prefix.
+        if (d.engine.earlyDataOffered) {
+            if (d.engine.clientEarlyTrafficSecret) |secret| {
+                conn.installZeroRttKeys(secret[0..32].*, true);
+            }
         }
 
         _ = conn.queueCrypto(.initial, ch) catch return connMod.Error.TlsDriverFailed;
         try sendQueued(conn, .initial, nowMs);
     }
 
+    /// Processes decrypted handshake data received from the peer.
     pub fn onData(ctx: ?*anyopaque, conn: *Connection, data: []const u8, nowMs: u64) connMod.Error!void {
         const d: *Handshake = @ptrCast(@alignCast(ctx.?));
         if (d.role == .client) {
@@ -360,7 +370,7 @@ pub const Handshake = struct {
                     const shared = d.engine.sharedSecret32() orelse return connMod.Error.TlsDriverFailed;
                     const chSh = d.engine.transcript.finish();
                     const hs = if (d.engine.resumptionPsk) |psk|
-                        qtls.handshakeKeysWithEarly(qtls.earlySecret(psk), shared, chSh)
+                        qtls.handshakeKeysWithEarly(qtls.earlySecret(psk[0..32].*), shared, chSh)
                     else
                         qtls.handshakeKeys(shared, chSh);
                     d.hsSecret = hs.hsSecret;
@@ -443,7 +453,7 @@ pub const Handshake = struct {
                 },
                 @backingInt(ths.HandshakeType.new_session_ticket) => {
                     if (d.engine.deriveResumptionMaster()) |rm| {
-                        var session = d.engine.processNewSessionTicket(rec.msg, rm, d.host, @intCast(clockMod.millisNow(d.engine.io))) catch null;
+                        var session = d.engine.processNewSessionTicket(rec.msg, rm[0..], d.host, @intCast(clockMod.millisNow(d.engine.io))) catch null;
                         if (session) |*sess| {
                             if (conn.peerParams) |p| {
                                 sess.quicTransportLimits = .{
@@ -493,7 +503,7 @@ pub const Handshake = struct {
                 // If ticket keys configured, produce NewSessionTicket for client
                 if (d.engine.ticketKeys != null) {
                     if (d.engine.deriveResumptionMaster()) |rm| {
-                        if (d.engine.produceNewSessionTicket(rm, d.engine.selectedSuite, 86400, @intCast(clockMod.millisNow(d.engine.io)))) |nstMsg| {
+                        if (d.engine.produceNewSessionTicket(rm[0..], d.engine.selectedSuite, 86400, @intCast(clockMod.millisNow(d.engine.io)))) |nstMsg| {
                             defer a.free(nstMsg);
                             _ = conn.queueCrypto(.application, nstMsg) catch {};
                         } else |_| {}
@@ -569,10 +579,12 @@ pub const Handshake = struct {
 
         if (d.engine.ticketKeys != null) {
             _ = d.engine.selectPsk(chMsg, @intCast(clockMod.millisNow(d.engine.io)));
-            if (d.engine.earlyDataAccepted and d.engine.clientEarlyTrafficSecret != null) {
-                conn.earlyDataAccepted = true;
-                conn.maxEarlyData = d.engine.maxEarlyData;
-                conn.installZeroRttKeys(d.engine.clientEarlyTrafficSecret.?, false);
+            if (d.engine.earlyDataAccepted) {
+                if (d.engine.clientEarlyTrafficSecret) |secret| {
+                    conn.earlyDataAccepted = true;
+                    conn.maxEarlyData = d.engine.maxEarlyData;
+                    conn.installZeroRttKeys(secret[0..32].*, false);
+                }
             }
         }
 
@@ -588,7 +600,7 @@ pub const Handshake = struct {
 
         const shared = d.engine.sharedSecret32() orelse return connMod.Error.TlsDriverFailed;
         const hs = if (d.engine.resumptionPsk) |psk|
-            qtls.handshakeKeysWithEarly(qtls.earlySecret(psk), shared, flight.hsHash)
+            qtls.handshakeKeysWithEarly(qtls.earlySecret(psk[0..32].*), shared, flight.hsHash)
         else
             qtls.handshakeKeys(shared, flight.hsHash);
         // LevelKeys are client-oriented (tx = client); mirror them.
@@ -676,13 +688,7 @@ fn parseOfferedAlpn(a: Allocator, body: []const u8) ![][]const u8 {
     return out.toOwnedSlice(a);
 }
 
-/// Feeds one pumped datagram into `ep` (if any arrived) and flushes
-/// queued output. `dest` overrides the learned peer (client's first
-/// flight); null flushes to the peer.
-/// The flush is UNCONDITIONAL (even with no inbound datagram): queued
-/// flights must reach the wire without waiting for peer traffic first,
-/// or both sides idle forever. Pumps NEVER block: the reader thread
-/// owns all waiting, so this is purely feed + flush on the owner thread.
+/// Validation schema for `PumpConfig`.
 const PumpConfigSchema = z.objectOf(.{
     .ep = typedSchema(*Endpoint),
     .pump = typedSchema(*transportMod.Pump),
@@ -690,8 +696,16 @@ const PumpConfigSchema = z.objectOf(.{
     .quantumMs = z.withDefault(z.positiveInt(u64, .{}), 100),
     .nowMs = typedSchema(u64),
 }, .{});
+/// Feeds one pumped datagram into `ep` (if any arrived) and flushes
+/// queued output. `dest` overrides the learned peer (client's first
+/// flight); null flushes to the peer.
+/// The flush is UNCONDITIONAL (even with no inbound datagram): queued
+/// flights must reach the wire without waiting for peer traffic first,
+/// or both sides idle forever. Pumps NEVER block: the reader thread
+/// owns all waiting, so this is purely feed + flush on the owner thread.
 pub const PumpConfig = PumpConfigSchema.Value;
 
+/// Pumps transport I/O for a QUIC handshake until completion.
 pub fn feedPumped(cfg: PumpConfig) !void {
     const ep = cfg.ep;
     const pump = cfg.pump;
@@ -730,20 +744,22 @@ pub fn feedPumped(cfg: PumpConfig) !void {
     }
 }
 
-/// Server side of a live handshake over an already-started pump:
-/// bootstraps Initial keys from the first datagram's DCID, then pumps
-/// until `.established` (client Finished verified) or the deadline
-/// passes. `hs` (nullable) is polled for fast failure. The pump is
-/// NOT stopped here — the caller owns its lifetime (handshake, then
-/// request exchange, then stop).
+/// Validation schema for `ServeConfig`.
 const ServeConfigSchema = z.objectOf(.{
     .ep = typedSchema(*Endpoint),
     .pump = typedSchema(*transportMod.Pump),
     .hs = z.optional(typedSchema(*Handshake)),
     .deadlineMs = z.withDefault(z.integer(u64, .{}), 15_000),
 }, .{});
+/// Server side of a live handshake over an already-started pump:
+/// bootstraps Initial keys from the first datagram's DCID, then pumps
+/// until `.established` (client Finished verified) or the deadline
+/// passes. `hs` (nullable) is polled for fast failure. The pump is
+/// NOT stopped here — the caller owns its lifetime (handshake, then
+/// request exchange, then stop).
 pub const ServeConfig = ServeConfigSchema.Value;
 
+/// Runs a QUIC server handshake loop with `cfg`.
 pub fn serve(cfg: ServeConfig) !void {
     const serverEp = cfg.ep;
     const pump = cfg.pump;
@@ -792,7 +808,7 @@ const hsTestKeyPem = @embedFile("../tls/testdata/localhostKey.pem");
 
 test "QUIC v2 live handshake over real UDP loopback establishes both ends" {
     const a = std.testing.allocator;
-    var ctx = try @import("../../sockets/tcp.zig").IoContext.init(a);
+    var ctx = try @import("../../sockets/root.zig").tcp.IoContext.init(a);
     defer ctx.deinit();
 
     var cliConn = try connMod.Connection.init(a, std.Io.Threaded.global_single_threaded.io(), .{ .version = 0x6B3343CF });
@@ -839,7 +855,7 @@ test "QUIC v2 live handshake over real UDP loopback establishes both ends" {
 
 test "live retry handshake over real udp loopback establishes both ends" {
     const a = std.testing.allocator;
-    var ctx = try @import("../../sockets/tcp.zig").IoContext.init(a);
+    var ctx = try @import("../../sockets/root.zig").tcp.IoContext.init(a);
     defer ctx.deinit();
 
     var cliConn = try connMod.Connection.init(a, std.Io.Threaded.global_single_threaded.io(), .{});
@@ -939,6 +955,7 @@ pub fn performHandshakeWithEarlyData(
     }
 }
 
+/// Runs the QUIC handshake until it completes or fails.
 pub fn performHandshake(
     clientEp: *Endpoint,
     clientPump: *transportMod.Pump,
@@ -1072,7 +1089,7 @@ test "server closes unknown alpn with no_application_protocol" {
 
 test "live QUIC 0-RTT resumption over real udp loopback sends early data and establishes" {
     const a = std.testing.allocator;
-    var ctx = try @import("../../sockets/tcp.zig").IoContext.init(a);
+    var ctx = try @import("../../sockets/root.zig").tcp.IoContext.init(a);
     defer ctx.deinit();
 
     const tk = sessionMod.TicketKeys{ .current = (@as([32]u8, @splat(0x5A))) };
@@ -1082,7 +1099,7 @@ test "live QUIC 0-RTT resumption over real udp loopback sends early data and est
     // 1. Initial Connection: Establish full handshake and obtain NewSessionTicket
     var savedSession: sessionMod.ClientSession = .{
         .ticket = &.{},
-        .psk = (@as([32]u8, @splat(0))),
+        .psk = (@as([48]u8, @splat(0))),
         .ageAdd = 0,
         .createdMs = 0,
         .lifetimeSecs = 0,
@@ -1276,7 +1293,7 @@ test "the initial keys are discarded once the handshake moves on" {
     // first sends a Handshake packet and a server discards them when it
     // first processes one. After that no Initial packet may be sent.
     const a = std.testing.allocator;
-    var ctx = try @import("../../sockets/tcp.zig").IoContext.init(a);
+    var ctx = try @import("../../sockets/root.zig").tcp.IoContext.init(a);
     defer ctx.deinit();
 
     var cliConn = try connMod.Connection.init(a, std.Io.Threaded.global_single_threaded.io(), .{});

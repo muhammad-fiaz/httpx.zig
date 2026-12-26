@@ -1,0 +1,11 @@
+{
+  "title": "Fundamentals",
+  "description": "Core concepts: allocators, I/O, errors, ownership, request lifecycle, and module architecture.",
+  "pages": [
+    "index",
+    "allocators-and-io",
+    "errors-and-ownership",
+    "request-lifecycle",
+    "architecture"
+  ]
+}

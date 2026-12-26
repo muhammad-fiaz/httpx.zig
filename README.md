@@ -12,22 +12,24 @@
 <img src="https://img.shields.io/badge/platforms-linux%20%7C%20windows%20%7C%20macos-blue" alt="Supported Platforms">
 <a href="https://github.com/muhammad-fiaz/httpx.zig/actions/workflows/github-code-scanning/codeql"><img src="https://github.com/muhammad-fiaz/httpx.zig/actions/workflows/github-code-scanning/codeql/badge.svg" alt="CodeQL"></a>
 <a href="https://github.com/muhammad-fiaz/httpx.zig/releases/latest"><img src="https://img.shields.io/github/v/release/muhammad-fiaz/httpx.zig?label=Latest%20Release&style=flat-square" alt="Latest Release"></a>
+<a href="https://github.com/sponsors/muhammad-fiaz"><img src="https://img.shields.io/badge/Sponsor-GitHub-pink?style=social&logo=github" alt="GitHub Sponsors"></a>
 <a href="https://hits.sh/muhammad-fiaz/httpx.zig/"><img src="https://hits.sh/muhammad-fiaz/httpx.zig.svg?label=Visitors&extraCount=0&color=green" alt="Repo Visitors"></a>
-<a href="https://github.com/sponsors/muhammad-fiaz"><img src="https://img.shields.io/badge/GitHub%20Sponsors-Sponsor-181717?logo=github" alt="GitHub Sponsors"></a>
 
 <p><em>A Fast, High-Performance HTTP Client and Server Library for Zig.</em></p>
 
-<b><a href="https://muhammad-fiaz.github.io/httpx.zig/">Documentation</a> |
-<a href="https://muhammad-fiaz.github.io/httpx.zig/api/client">API Reference</a> |
-<a href="https://muhammad-fiaz.github.io/httpx.zig/guide/getting-started">Quick Start</a> |
+<b><a href="https://muhammad-fiaz.github.io/httpx.zig/">Website</a> |
+<a href="https://muhammad-fiaz.github.io/httpx.zig/docs/">Documentation</a> |
+<a href="https://muhammad-fiaz.github.io/httpx.zig/docs/api/">API Reference</a> |
+<a href="https://muhammad-fiaz.github.io/httpx.zig/docs/getting-started/">Quick Start</a> |
 <a href="CONTRIBUTING.md">Contributing</a></b>
 
 </div>
 
 `httpx.zig` is a modern, high-performance HTTP library for Zig, providing everything needed to build fast and reliable networked applications, including HTTP clients, servers, APIs, web services, reverse proxies, and full-stack websites.
 
+
 > [!TIP]
-> If you build with httpx.zig, make sure to give it a star.
+> If you build with httpx.zig, make sure to give it a ⭐ star.
 
 ---
 
@@ -49,24 +51,15 @@
 
 ## Why Use httpx.zig?
 
-**One native Zig library for HTTP, networking, and web applications.**
+**One native Zig networking library for HTTP/1.0–HTTP/3, TLS 1.2/1.3, WebSockets, DNS, and web services.**
 
-- **HTTP client and server:** HTTP/1.0, HTTP/1.1, HTTP/2, and HTTP/3 with connection pooling, streaming, lifecycle management, and configurable timeouts.
-- **TLS and secure transport:** HTTPS/1.1 negotiates TLS 1.2 or 1.3 through Zig's standard TLS client; native TLS server, mTLS, HTTP/2 over TLS, and HTTP/3 over QUIC use TLS 1.3. Certificate and hostname verification, custom trust stores, session resumption, and FTP/FTPS are available on their documented paths.
-- **Networking and proxies:** DNS resolution and TTL caching, connectivity checks, HTTP proxies, SOCKS4/4a, SOCKS5/SOCKS5h, remote DNS resolution, and cross-platform TCP/UDP networking.
-- **File transfers and multipart:** Progress-aware downloads, resumable transfers, atomic updates, existing-file policies, size and checksum verification, multipart forms, and bounded streaming uploads.
-- **Built-in web framework:** High-performance routing, typed parameters, route groups, mounts, named routes, reverse routing, 404/405 handling, middleware, CORS, security headers, CSRF protection, rate limiting, and error recovery.
-- **REST and OpenAPI:** Typed REST handlers, OpenAPI 3.1 generation, and locally served Swagger UI, ReDoc, Scalar, and GraphiQL assets without external CDNs.
-- **Web application capabilities:** GraphQL, static files, ETags, SPA fallback, sessions, WebSockets, Server-Sent Events, templates, and multipart request parsing.
-- **Jinja templating:** Template inheritance, blocks, includes, loops, conditionals, filters, macros, call blocks, caching, and live-reload integration.
-- **Parsing and compression:** HTML/XML DOM parsing, CSS selectors, RSS/Atom/JSON feeds, robots.txt, sitemaps, gzip, deflate, Brotli, Zstandard, MIME detection, and content negotiation.
-- **Observability and development tools:** Prometheus metrics, metric snapshots, structured logging, request events, native file watching, CSS hot reload, and application reload workflows.
-- **Explicit resource management:** Allocator and `std.Io` integration, deterministic cleanup, bounded concurrency, and thread-based server lifecycle management.
+- **Full native HTTP & TLS stack:** HTTP/1.0, HTTP/1.1, HTTP/2, HTTP/3 (QUIC), TLS 1.2, TLS 1.3, mTLS, and ALPN implemented natively in Zig with no C TLS runtime or `std.http` delegation.
+- **Client and server in one package:** Connection pooling, persistent RFC 9111 caching (`stale-if-error`, custom backends), streaming uploads/downloads, proxies (HTTP CONNECT, SOCKS4/4a, SOCKS5/5h), and reverse proxy middleware.
+- **Complete web & API toolkit:** Typed routing, middleware (CORS, Helmet, CSRF, rate limiting, JWT, RBAC), OpenAPI 3.1 + offline Swagger UI/ReDoc/Scalar/GraphiQL, GraphQL, RPC (JSON-RPC, gRPC/gRPC-Web, ConnectRPC, tRPC, XML-RPC), WebSockets (with auto-reconnect), SSE, and templates.
+- **Networking, parsing & observability:** Typed DNS records (`A`/`AAAA`/`CNAME`/`MX`/`TXT`/`NS`/`SRV`/`PTR`), DoT/DoH, Happy Eyeballs, CIDR, Unix domain sockets, HTML/XML DOM & streaming SAX parsing, zstd/Brotli/gzip/deflate, Prometheus metrics, and W3C tracing.
+- **Explicit Zig discipline:** Caller-provided allocators, explicit `std.Io`, `zigantic`-validated `.{}` defaults, and 32-bit/64-bit cross-platform support (Windows, Linux, macOS, BSD, and WebAssembly).
 
-> [!NOTE]
-> httpx.zig is actively evolving, and breaking API or behavioral changes may occur between releases. If you're using an older version, consider upgrading and review the release notes and documentation before migrating.
->
-> **Contributions are welcome!** Bug reports, feature suggestions, documentation improvements, and pull requests are appreciated.
+See [Feature Coverage](https://muhammad-fiaz.github.io/httpx.zig/docs/reference/feature-coverage/) for the full `httpx.zig` vs `std.http` matrix.
 
 ---
 
@@ -93,11 +86,11 @@
 - For **data validation and serialization**, check out [zigantic](https://github.com/muhammad-fiaz/zigantic).
 - For **UUID** support, check out [uuid.zig](https://github.com/muhammad-fiaz/uuid.zig).
 - For **key-value database** support, check out [zkv.zig](https://github.com/muhammad-fiaz/zkv.zig).
-- For **terminal colors and text styling**, check out [hint.zig](https://github.com/muhammad-fiaz/hint.zig).
 - For **Brotli compression**, check out [brotli.zig](https://github.com/muhammad-fiaz/brotli.zig).
 - For **Zstandard (Zstd) compression**, check out [zstd.zig](https://github.com/muhammad-fiaz/zstd.zig).
 - For **Tree-sitter** integration, check out [tree-sitter.zig](https://github.com/muhammad-fiaz/tree-sitter.zig).
 - For **regular expressions**, check out [regex.zig](https://github.com/muhammad-fiaz/regex.zig).
+- For **Markdown Parsing & Rendering**, check out [markdown.zig](https://github.com/muhammad-fiaz/markdown.zig)
 
 </details>
 
@@ -106,36 +99,23 @@
 <details>
 <summary><strong>Features</strong> (click to expand)</summary>
 
-| Feature | Description |
-|---------|-------------|
-| **Protocol Support** | HTTP/1.0, HTTP/1.1, and HTTP/2 client/server runtimes; HTTP/3 client/server runtime over QUIC/TLS 1.3. QUIC includes ACK tracking, PTO/loss recovery, NewReno congestion control, flow control, transport parameters, 0-RTT resumption, Retry/token validation, v1/v2 version negotiation, and 1-RTT key updates. `Client.batch` multiplexes same-origin HTTP/2 (`h2c` and TLS `h2`) and HTTP/3 (`h3`) requests concurrently over a shared pooled connection, while `Client.request` pools connections for sequential reuse. |
-| **Header Compression** | HPACK (RFC 7541) for HTTP/2; QPACK (RFC 9204) for HTTP/3 with static and dynamic table management. |
-| **Response Compression** | Automatic `Accept-Encoding` negotiation and on-the-fly compression for zstd, Brotli, gzip, and deflate across HTTP/1.1, HTTP/2, and HTTP/3, with configurable codec levels and input bounds. |
-| **HTTP/2 & HTTP/3 ALPN** | Server-side ALPN negotiation during the TLS handshake with graceful HTTP/1.1 fallback; the native client offers ALPN too, so explicit `.http2` over TLS negotiates `h2` end to end, and `.http3` over QUIC negotiates `h3` end to end. |
-| **Stream Multiplexing** | HTTP/2 and HTTP/3 stream state machines with flow control (WINDOW_UPDATE / MAX_STREAM_DATA), SETTINGS enforcement, GOAWAY/RST_STREAM, and trailers. The HTTP/2 server keeps one state per concurrent stream; the high-level client serializes per pooled connection. |
-| **Connection Pooling** | TCP keep-alive reuse, HTTP/2 and HTTP/3 connection pooling, transport-level stream multiplexing (the high-level client serializes per pooled connection), and TLS session resumption caching. |
-| **Unified DOM & Web Parsing** | DOM parsing and inspection for HTML, XML, RSS/Atom/JSON feeds, robots.txt, sitemaps, and a documented CSS-selector subset with zero-leak arena architecture. |
-| **Streaming Downloader** | Resumable chunked file downloader powered by `loaders.zig` progress bars, ETA calculation, and hash verification. |
-| **Pattern-based Routing** | Intuitive server routing with typed parameters (`/users/{id:int}`), slugs, catch-alls, groups, mounting, named routes + reversing, 404/405 handling, and OpenAPI integration. |
-| **Middleware Stack** | Built-in middleware for CORS, security headers (Helmet), automated CSRF protection, and recovery; rate limiting, server event callbacks, and CSRF token helpers. |
-| **TLS/SSL** | HTTPS/1.1 negotiates TLS 1.2 or 1.3 using `std.crypto.tls`; the native TLS 1.3 client/server paths provide ALPN (RFC 7301), including `h2` and `http/1.1`, while HTTP/3 uses TLS 1.3 over QUIC. Native TLS supports X25519/X25519MLKEM768 key exchange, AEAD record protection, X.509 verification, custom/system trust, mTLS, TLS 1.3 PSK session resumption, HelloRetryRequest, and opt-in 0-RTT with bounded server-side anti-replay policy. The high-level API does not pin the standard HTTPS client's TLS version. |
-| **Static Files & SPA** | High-performance static file serving with ETag, cache control, conditional GET, MIME detection, and SPA HTML5 fallback. |
-| **Interactive API Docs** | Auto-generated OpenAPI 3.1 specifications with embedded Swagger UI, ReDoc, Scalar, and GraphiQL interfaces. |
-| **Streaming & Realtime** | Chunked transfer responses with optional trailers, Server-Sent Events (SSE), and WebSocket frame support. |
-| **Conditional Requests** | ETag and Last-Modified static file serving with `If-None-Match` revalidation. |
-| **DNS Resolution** | Resolution with caching and concurrent resolver coalescing. |
-| **Cookie APIs** | Standalone RFC 6265 cookie jar plus per-request cookie and header helpers for client and server contexts. |
-| **Security & Hardening** | Security headers (Helmet), automated CSRF middleware and token helpers, and CRLF injection defenses. |
-| **Multipart Form Data** | RFC 2046 multipart encoder and parser for text fields and file parts with streaming disk-sink and bounded buffered support. |
-| **FTP & FTPS** | FTP client and server with PASV/EPSV, directory listing, streaming uploads/downloads, and resumption; explicit FTPS (`AUTH TLS`/`PBSZ`/`PROT`) is supported. |
-| **Concurrency & Workers** | Thread-safe bounded `httpx.concurrency.Pool` and concurrent request execution. |
-| **Proxy Support** | Client-side HTTP forward proxy (CONNECT with `Proxy-Authorization` auth, `407` -> `error.ProxyAuthRequired`) and SOCKS4/4a plus SOCKS5/SOCKS5h tunneling with remote-DNS delegation. |
-| **Structured Logging** | Zero-allocation level-filtered structured logger supporting custom sinks and terminal formatting. |
-| **Cross-Platform Sockets** | Robust non-blocking Windows socket handling with `WSAEWOULDBLOCK` retry, plus `MSG_NOSIGNAL` on POSIX. |
-| **Observability & Metrics** | Prometheus text exposition (`/metrics`), live request/duration histograms, status counters, and zero-alloc snapshots. |
-| **File Watcher & Live Reload** | Event-driven directory watching (`next() ?WatchEvent`, `changeCount()`) with bounded event queues, cross-platform notifications, and hot/warm reload. |
+| Feature | Documentation | Description |
+|---------|---------------|-------------|
+| **HTTP/1.0 – HTTP/3** | [Protocols](https://muhammad-fiaz.github.io/httpx.zig/docs/protocols/) | Native HTTP/1.0, HTTP/1.1, HTTP/2 (HPACK, multiplexing), and HTTP/3 (QUIC, QPACK, 0-RTT) client and server runtimes. |
+| **TLS 1.2 & TLS 1.3** | [TLS](https://muhammad-fiaz.github.io/httpx.zig/docs/protocols/tls/) | Native Zig TLS 1.3 and TLS 1.2 client/server, mTLS, ALPN, configurable cipher suites, session tickets, and PSK resumption. |
+| **HTTP Client & Pooling** | [Client](https://muhammad-fiaz.github.io/httpx.zig/docs/client/) | Connection pooling, retries, redirects, cookies, streaming uploads/downloads, and `Client.batch` multiplexing. |
+| **HTTP Caching** | [Caching](https://muhammad-fiaz.github.io/httpx.zig/docs/client/caching/) | RFC 9111 private/shared cache with `ETag`/`304` revalidation, `Vary`, `stale-if-error`, JSON/file persistence, and pluggable `StorageBackend`. |
+| **Server & Routing** | [Server](https://muhammad-fiaz.github.io/httpx.zig/docs/server/) | Pattern routing, typed parameters, groups, static files, SPA fallback, templates, and `ReverseProxy` middleware. |
+| **Auth & Security** | [Security](https://muhammad-fiaz.github.io/httpx.zig/docs/security/) | Basic, Bearer, Digest, JWT (HS256/384/512), RBAC policies, CORS, Helmet, CSRF, rate limiting, and webhook HMAC verification. |
+| **WebSockets & SSE** | [WebSockets](https://muhammad-fiaz.github.io/httpx.zig/docs/server/websockets/) | RFC 6455 WebSocket client/server with permessage-deflate and `ReconnectingClient`, plus Server-Sent Events. |
+| **DNS & Networking** | [DNS](https://muhammad-fiaz.github.io/httpx.zig/docs/networking/dns/) | Typed DNS (`A`/`AAAA`/`CNAME`/`MX`/`TXT`/`NS`/`SRV`/`PTR`), DoT (RFC 7858), DoH (RFC 8484), Happy Eyeballs, CIDR, TCP, UDP, and Unix domain sockets. |
+| **Proxies & SOCKS** | [Proxies](https://muhammad-fiaz.github.io/httpx.zig/docs/networking/proxies-and-socks/) | HTTP CONNECT proxy with `Proxy-Authorization` and SOCKS4/4a/5/5h tunneling with remote DNS delegation. |
+| **Parsing & Compression** | [Parsing](https://muhammad-fiaz.github.io/httpx.zig/docs/parsing/) | HTML/XML DOM, incremental SAX `StreamParser`, CSS selectors, RSS/Atom/JSON feeds, sitemaps, and gzip/deflate/Brotli/Zstandard codecs. |
+| **REST, OpenAPI & RPC** | [REST & OpenAPI](https://muhammad-fiaz.github.io/httpx.zig/docs/server/rest-and-openapi/) | OpenAPI 3.1, offline Swagger UI/ReDoc/Scalar/GraphiQL, GraphQL, and JSON-RPC/gRPC/ConnectRPC/tRPC/XML-RPC codecs. |
+| **Observability & Testing** | [Observability](https://muhammad-fiaz.github.io/httpx.zig/docs/observability/) | Prometheus `/metrics`, W3C Trace Context, structured logging, `httpx.testing.Server`, and mock/recording transports. |
 
 </details>
+
 
 ---
 
@@ -148,11 +128,11 @@
 
 | Requirement | Version | Notes |
 |-------------|---------|-------|
-| **Zig** | **0.17.0** (required) | Download from [ziglang.org](https://ziglang.org/download/) |
+| **Zig** | **0.17.0+** (`0.17.1` tested in CI) | Download from [ziglang.org](https://ziglang.org/download/) |
 | **Operating System** | Windows 10+, Linux, macOS | Cross-platform networking support |
 
 > [!IMPORTANT]
-> **Zig 0.17.0 is required.** This project targets the stable Zig 0.17.0 release. Please use Zig 0.17.0 for all builds.
+> **Zig 0.17.0 or newer is required.** This library targets Zig 0.17 (`0.17.1` verified in CI) using the `std.Io` interface.
 
 ---
 
@@ -191,10 +171,10 @@ zig build -Dtarget=x86-windows
 
 ### Method 1: Zig Fetch (Recommended)
 
-**Latest Release (v0.2.6)**
+**Latest Release (v0.2.7)**
 
 ```bash
-zig fetch --save https://github.com/muhammad-fiaz/httpx.zig/archive/refs/tags/0.2.6.tar.gz
+zig fetch --save https://github.com/muhammad-fiaz/httpx.zig/archive/refs/tags/0.2.7.tar.gz
 ```
 
 > [!NOTE]
@@ -222,10 +202,10 @@ zig fetch --save git+https://github.com/muhammad-fiaz/httpx.zig.git
 
 ```zig
 .dependencies = .{
- .httpx = .{
- .url = "https://github.com/muhammad-fiaz/httpx.zig/archive/refs/tags/0.2.6.tar.gz",
- .hash = "...", // Run `zig fetch --save <url>` to generate the hash.
- },
+    .httpx = .{
+        .url = "https://github.com/muhammad-fiaz/httpx.zig/archive/refs/tags/0.2.7.tar.gz",
+        .hash = "...", // Run `zig fetch --save <url>` to generate the hash.
+    },
 },
 ```
 
@@ -246,9 +226,9 @@ To use a local checkout from another project:
 
 ```zig
 .dependencies = .{
- .httpx = .{
- .path = "../httpx.zig",
- },
+    .httpx = .{
+        .path = "../httpx.zig",
+    },
 },
 ```
 
@@ -260,8 +240,8 @@ To use a local checkout from another project:
 
 ```zig
 const httpx_dep = b.dependency("httpx", .{
- .target = target,
- .optimize = optimize,
+    .target = target,
+    .optimize = optimize,
 });
 exe.root_module.addImport("httpx", httpx_dep.module("httpx"));
 ```
@@ -276,157 +256,76 @@ const std = @import("std");
 const httpx = @import("httpx");
 
 fn hello(_: *httpx.router.Context) anyerror!httpx.router.Response {
- return .{
- .status = 200,
- .body = "hello from httpx.zig",
- .contentType = "text/plain",
- };
+    return .{
+        .status = 200,
+        .body = "hello from httpx.zig",
+        .contentType = "text/plain",
+    };
 }
 
 fn echo(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
- return .{
- .status = 200,
- .body = ctx.body,
- .contentType = "application/json",
- };
+    return .{
+        .status = 200,
+        .body = ctx.body,
+        .contentType = "application/json",
+    };
 }
 
 pub fn main() !void {
- var gpa: std.heap.DebugAllocator(.{}) = .init;
- defer _ = gpa.deinit();
- const allocator = gpa.allocator();
- const io = std.Io.Threaded.global_single_threaded.io();
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
 
- // Start HTTP server on an ephemeral port
- var server = try httpx.Server.init(allocator, io, .{
- .host = "127.0.0.1",
- .port = 0,
- });
- defer server.deinit();
+    // Start HTTP server on an ephemeral port
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+    });
+    defer server.deinit();
 
- try server.router.add(.GET, "/hello", hello, .{});
- try server.router.add(.POST, "/echo", echo, .{});
+    try server.router.add(.GET, "/hello", hello, .{});
+    try server.router.add(.POST, "/echo", echo, .{});
 
- const port = server.localPort();
- const thread = try server.start();
- defer {
- server.requestShutdown();
- thread.join();
- }
+    const port = server.localPort();
+    const thread = try server.start();
+    defer {
+        server.requestShutdown();
+        thread.join();
+    }
 
- // Initialize HTTP client
- var client = httpx.Client.init(allocator, io, .{});
- defer client.deinit();
+    // Initialize HTTP client
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
 
- var urlBuf: [64]u8 = undefined;
+    var urlBuf: [64]u8 = undefined;
 
- // GET request
- const get_url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/hello", .{port});
- var res1 = try client.get(get_url, .{});
- defer res1.deinit();
- std.debug.print("GET {s} -> {d}: {s}\n", .{ get_url, res1.status, res1.bytes() });
+    // GET request
+    const get_url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/hello", .{port});
+    var res1 = try client.get(get_url, .{});
+    defer res1.deinit();
+    std.debug.print("GET {s} -> {d}: {s}\n", .{ get_url, res1.status, res1.bytes() });
 
- // POST request with JSON
- const post_url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/echo", .{port});
- var res2 = try client.post(post_url, .{
- .json = .{ .message = "hello", .status = "ok" },
- });
- defer res2.deinit();
- std.debug.print("POST {s} -> {d}: {s}\n", .{ post_url, res2.status, res2.bytes() });
+    // POST request with JSON
+    const post_url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/echo", .{port});
+    var res2 = try client.post(post_url, .{
+        .json = .{ .message = "hello", .status = "ok" },
+    });
+    defer res2.deinit();
+    std.debug.print("POST {s} -> {d}: {s}\n", .{ post_url, res2.status, res2.bytes() });
 }
 ```
-
----
-
-## Performance
-
-Run the benchmarks with:
-
-```bash
-zig build bench
-```
----
-
-<details>
-<summary><strong>Benchmarks</strong> (click to expand)</summary>
-
-Benchmark target: `x86_64-windows`, `ReleaseFast`. Measurements recorded on November 8, 2026.
-
-| Benchmark | Category | Average Latency | Throughput |
-| :--- | :--- | :---: | :---: |
-| `headers_parse` | Core Operations | 221.49 ns/op | **4514882 ops/sec** |
-| `uri_parse` | Core Operations | 68.36 ns/op | **14629208 ops/sec** |
-| `status_lookup` | Core Operations | 2.35 ns/op | **426368322 ops/sec** |
-| `method_lookup` | Core Operations | 14.10 ns/op | **70926462 ops/sec** |
-| `http1_request_head` | Core Operations | 20.30 ns/op | **49253077 ops/sec** |
-| `http1_header_block` | Core Operations | 193.31 ns/op | **5173027 ops/sec** |
-| `authority_parse` | Core Operations | 11.01 ns/op | **90813324 ops/sec** |
-| `percent_decode` | Core Operations | 30.32 ns/op | **32984902 ops/sec** |
-| `percent_encode` | Core Operations | 22.21 ns/op | **45022331 ops/sec** |
-| `cookie_param_iter` | Core Operations | 78.80 ns/op | **12689936 ops/sec** |
-| `token_list_scan` | Core Operations | 28.72 ns/op | **34819911 ops/sec** |
-| `query_param_lookup` | Core Operations | 39.31 ns/op | **25440178 ops/sec** |
-| `router_static_match` | Routing | 286.30 ns/op | **3492798 ops/sec** |
-| `router_param_match` | Routing | 331.05 ns/op | **3020703 ops/sec** |
-| `router_dispatch` | Routing | 283.97 ns/op | **3521482 ops/sec** |
-| `router_typed_match` | Routing | 328.54 ns/op | **3043773 ops/sec** |
-| `router_miss_404` | Routing | 460.00 ns/op | **2173910 ops/sec** |
-| `router_reverse` | Routing | 59.07 ns/op | **16928035 ops/sec** |
-| `json_stringify` | Serialization | 190.77 ns/op | **5241977 ops/sec** |
-| `json_parse` | Serialization | 279.62 ns/op | **3576328 ops/sec** |
-| `basic_auth_encode` | Security | 24.54 ns/op | **40753615 ops/sec** |
-| `basic_auth_decode` | Security | 13.80 ns/op | **72442770 ops/sec** |
-| `bearer_token_parse` | Security | 1.06 ns/op | **947292637 ops/sec** |
-| `gzip_compress` | Compression | 15.46 µs/op | **64674 ops/sec** |
-| `gzip_decompress` | Compression | 4.26 µs/op | **234965 ops/sec** |
-| `deflate_compress` | Compression | 14.10 µs/op | **70932 ops/sec** |
-| `deflate_decompress` | Compression | 4.30 µs/op | **232776 ops/sec** |
-| `html_parse` | Parsing | 12.00 µs/op | **83305 ops/sec** |
-| `html_parse_large` | Parsing | 20.50 ms/op | **48 pages/sec** |
-| `template_parse` | Parsing | 2.49 µs/op | **401097 ops/sec** |
-| `template_render` | Parsing | 1.40 µs/op | **716827 ops/sec** |
-| `template_incremental` | Parsing | 44.49 µs/op | **22475 ops/sec** |
-| `json_feed_parse` | Parsing | 3.35 µs/op | **298141 ops/sec** |
-| `live_reload_inject` | Parsing | 224.73 ns/op | **4449817 ops/sec** |
-| `watcher_scan` | Watcher | 650.99 µs/op | **1536 ops/sec** |
-| `watcher_deps` | Watcher | 3.41 µs/op | **292948 ops/sec** |
-| `static_safe_join` | Static Files | 92.25 ns/op | **10839673 ops/sec** |
-| `spa_fallback_policy` | SPA | 94.22 ns/op | **10613590 ops/sec** |
-| `worker_pool_submit` | Concurrency | 211.88 ns/op | **4719654 ops/sec** |
-| `concurrency_queue` | Concurrency | 23.03 ns/op | **43413329 ops/sec** |
-| `dns_cache_hit` | DNS | 87.81 ns/op | **11387939 ops/sec** |
-| `h2_frame_header` | Protocols | 2.32 ns/op | **431721142 ops/sec** |
-| `hpack_int_encode` | Protocols | 3.37 ns/op | **296837199 ops/sec** |
-| `hpack_int_decode` | Protocols | 8.76 ns/op | **114207791 ops/sec** |
-| `qpack_int_encode` | Protocols | 3.39 ns/op | **295036599 ops/sec** |
-| `qpack_int_decode` | Protocols | 2.15 ns/op | **464634355 ops/sec** |
-| `h3_frame_header` | Protocols | 2.40 ns/op | **416396009 ops/sec** |
-| `h3_varint_encode` | Protocols | 3.15 ns/op | **317430086 ops/sec** |
-| `h3_varint_decode` | Protocols | 2.96 ns/op | **338002271 ops/sec** |
-| `tls_record_seal` | TLS | 1.09 µs/op | **919299 ops/sec** |
-| `tls_cert_parse` | TLS | 993.24 ns/op | **1006806 ops/sec** |
-| `client_server_get` | Network | 80.86 µs/op | **12366 req/sec** |
-| `h2_pooled_get` | Network | 51.48 µs/op | **19423 req/sec** |
-| `h3_get` | Network | 203.15 ms/op | **4 req/sec** |
-| `tls_full_handshake` | TLS | 3.42 ms/op | **292 ops/sec** |
-| `tls_resumed_handshake` | TLS | 2.78 ms/op | **359 ops/sec** |
-
-For the full benchmark methodology, measurement details, and analysis, see [Benchmark Documentation](docs/reference/benchmarks.md).
-
-**Note:** These are recorded measurements for the specified platform and build mode, not universal performance guarantees. Results may vary with hardware, compiler version, workload, and system configuration.
-
-</details>
 
 ---
 
 ## Contributing
 
-Contributions are welcome! Please:
+Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, formatting, test commands, and documentation workflows:
 
 1. Fork the repository
 2. Create a feature branch
 3. Add tests for new functionality
-4. Ensure all tests pass: `zig build test`
+4. Ensure formatting and tests pass (`zig fmt --check src/ examples/` and `zig build test --summary all`)
 5. Submit a pull request
 
 ---
@@ -434,7 +333,3 @@ Contributions are welcome! Please:
 ## License
 
 MIT License - see [LICENSE](LICENSE) for details.
-
-## Support
-
-If this project helps you, support its development through [GitHub Sponsors](https://github.com/sponsors/muhammad-fiaz).

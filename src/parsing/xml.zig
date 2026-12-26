@@ -70,6 +70,7 @@ const XmlToken = struct {
 
 const XmlScanResult = struct {
     tokens: []XmlToken,
+    /// Whether error is present.
     hasError: bool,
 };
 
@@ -184,6 +185,7 @@ fn scanXmlTokens(allocator: Allocator, source: []const u8) Allocator.Error!XmlSc
     };
 }
 
+/// XML parsing errors.
 pub const ParseError = error{
     OutOfMemory,
     TooManyNodes,
@@ -191,26 +193,41 @@ pub const ParseError = error{
     TooManyAttributes,
     MalformedXml,
     InputTooLarge,
+    InvalidLimits,
 };
 
 const OptionsSchema = z.objectOf(.{
+    // Accept malformed XML and mark the tree as erroneous instead of failing.
+    // Defaults to `true`.
     .lenient = z.withDefault(z.boolean(.{}), true),
+    // Maximum source size in bytes. Defaults to 64 MiB.
     .maxInputSize = z.withDefault(z.positiveInt(usize, .{}), 64 * 1024 * 1024),
+    // Maximum number of nodes. Defaults to `dom.MAX_NODES`.
     .maxNodes = z.withDefault(z.integer(u32, .{ .min = 1, .max = dom.MAX_NODES }), dom.MAX_NODES),
+    // Maximum element nesting depth. Defaults to `dom.MAX_DEPTH`.
     .maxDepth = z.withDefault(z.integer(u32, .{ .min = 1, .max = dom.MAX_DEPTH }), dom.MAX_DEPTH),
+    // Maximum attributes per element. Defaults to `256`.
     .maxAttrs = z.withDefault(z.positiveInt(u32, .{}), 256),
+    // Maximum size of one attribute value in bytes. Defaults to `8192`.
     .maxAttrValue = z.withDefault(z.positiveInt(usize, .{}), 8192),
 }, .{});
+/// XML parser limits and leniency options.
 pub const Options = OptionsSchema.Value;
 
+/// Parses XML into a DOM tree allocated from `arena`.
+///
+/// No per-node cleanup is required; `arena` owns the returned tree. Returns
+/// `error.InvalidLimits` when `opts` violates `OptionsSchema`,
+/// `error.InputTooLarge` when `xmlSrc` exceeds `maxInputSize`, and
+/// `error.MalformedXml` on syntax errors in strict mode.
 pub fn parse(arena: Allocator, xmlSrc: []const u8, opts: Options) ParseError!Tree {
-    if (xmlSrc.len > opts.maxInputSize) return error.InputTooLarge;
     {
         var scratch: [4096]u8 = undefined;
         const issue = z.checkFirst(OptionsSchema, opts, &scratch, .{}) catch
-            return error.TooManyNodes;
-        if (issue != null) return error.TooManyNodes;
+            return error.InvalidLimits;
+        if (issue != null) return error.InvalidLimits;
     }
+    if (xmlSrc.len > opts.maxInputSize) return error.InputTooLarge;
     const capacity = @min(@min(xmlSrc.len / 12 + 4, opts.maxNodes), dom.MAX_NODES);
     var tree = try Tree.initCapacity(arena, capacity);
     errdefer tree.deinit(arena);
@@ -468,6 +485,12 @@ test "xml parser enforces configured node limit" {
     try std.testing.expectError(error.TooManyAttributes, parse(arena3.allocator(), "<a x=\"1\" y=\"2\"/>", .{ .maxAttrs = 1 }));
 }
 
+test "xml parser reports invalid limits" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectError(error.InvalidLimits, parse(arena.allocator(), "<root/>", .{ .maxInputSize = 0 }));
+}
+
 test "xml parser enforces configured input size before parsing" {
     const a = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -478,6 +501,95 @@ test "xml parser enforces configured input size before parsing" {
     defer arena2.deinit();
     const tree = try parse(arena2.allocator(), "<root/>", .{ .maxInputSize = 7 });
     try std.testing.expectEqual(@as(u32, 2), tree.len());
+}
+
+fn appendEscapedXml(out: *std.ArrayList(u8), allocator: Allocator, text: []const u8, isAttr: bool) !void {
+    for (text) |c| {
+        switch (c) {
+            '&' => try out.appendSlice(allocator, "&amp;"),
+            '<' => try out.appendSlice(allocator, "&lt;"),
+            '>' => try out.appendSlice(allocator, "&gt;"),
+            '"' => if (isAttr) try out.appendSlice(allocator, "&quot;") else try out.append(allocator, c),
+            '\'' => if (isAttr) try out.appendSlice(allocator, "&apos;") else try out.append(allocator, c),
+            else => try out.append(allocator, c),
+        }
+    }
+}
+
+fn serializeNode(out: *std.ArrayList(u8), allocator: Allocator, tree: *const Tree, idx: u32) !void {
+    const n = tree.get(idx);
+    switch (n.kind) {
+        .document => {
+            var child = n.firstChild;
+            while (child != dom.NO_NODE) : (child = tree.get(child).nextSibling) {
+                try serializeNode(out, allocator, tree, child);
+            }
+        },
+        .element => {
+            try out.append(allocator, '<');
+            try out.appendSlice(allocator, n.tag);
+            for (n.attrs) |attr| {
+                try out.append(allocator, ' ');
+                try out.appendSlice(allocator, attr.name);
+                try out.appendSlice(allocator, "=\"");
+                try appendEscapedXml(out, allocator, attr.value, true);
+                try out.append(allocator, '"');
+            }
+            if (n.firstChild == dom.NO_NODE) {
+                try out.appendSlice(allocator, "/>");
+            } else {
+                try out.append(allocator, '>');
+                var child = n.firstChild;
+                while (child != dom.NO_NODE) : (child = tree.get(child).nextSibling) {
+                    try serializeNode(out, allocator, tree, child);
+                }
+                try out.appendSlice(allocator, "</");
+                try out.appendSlice(allocator, n.tag);
+                try out.append(allocator, '>');
+            }
+        },
+        .text => try appendEscapedXml(out, allocator, n.data, false),
+        .comment => {
+            try out.appendSlice(allocator, "<!--");
+            try out.appendSlice(allocator, n.data);
+            try out.appendSlice(allocator, "-->");
+        },
+        .cdata => {
+            try out.appendSlice(allocator, "<![CDATA[");
+            try out.appendSlice(allocator, n.data);
+            try out.appendSlice(allocator, "]]>");
+        },
+        else => {},
+    }
+}
+
+/// Serializes an entire XML `Tree` to an owned UTF-8 XML document string,
+/// optionally prepending `<?xml version="1.0" encoding="UTF-8"?>`.
+pub fn serializeDocument(allocator: Allocator, tree: *const Tree, includeDeclaration: bool) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    if (includeDeclaration) {
+        try out.appendSlice(allocator, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+    }
+    if (tree.len() > 0) {
+        try serializeNode(&out, allocator, tree, 0);
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+test "xml serializeDocument round-trips elements, attributes, text, comments, and CDATA" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const src = "<root id=\"1\"><item>Tom &amp; Jerry</item><empty/><!--ok--><![CDATA[raw]]></root>";
+    const tree = try parse(arena.allocator(), src, .{ .lenient = false });
+
+    const serialized = try serializeDocument(a, &tree, true);
+    defer a.free(serialized);
+    try std.testing.expect(std.mem.startsWith(u8, serialized, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+    try std.testing.expect(std.mem.indexOf(u8, serialized, "Tom &amp; Jerry") != null);
+    try std.testing.expect(std.mem.indexOf(u8, serialized, "<empty/>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, serialized, "<![CDATA[raw]]>") != null);
 }
 
 test "xml strict mode requires one document element and whitespace outside it" {

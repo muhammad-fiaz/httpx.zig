@@ -27,6 +27,7 @@ const Allocator = std.mem.Allocator;
 const varint = @import("../quic/varint.zig");
 const huff = @import("../common/huffman.zig");
 
+/// QPACK errors.
 pub const Error = error{
     InvalidIndex,
     InvalidInstruction,
@@ -90,6 +91,7 @@ fn decodeStringBytes(allocator: Allocator, encoded: []const u8, huffman: bool, m
     return allocator.realloc(decoded, n) catch return Error.OutOfMemory;
 }
 
+/// Static entry record.
 pub const StaticEntry = struct { name: []const u8, value: []const u8 };
 
 /// QPACK static table (RFC 9204 Appendix A) - first entries shown; full list encoded.
@@ -203,6 +205,7 @@ pub const staticTable = [_]StaticEntry{
 
 // Integer primitives shared with HPACK-style prefixes
 
+/// Encodes int.
 pub fn encodeInt(buf: []u8, prefixBits: u4, value: u64) Error!usize {
     if (buf.len < 1) return Error.BufferTooSmall;
     const maxPrefix: u64 = (@as(u64, 1) << prefixBits) - 1;
@@ -226,6 +229,7 @@ pub fn encodeInt(buf: []u8, prefixBits: u4, value: u64) Error!usize {
     return pos + 1;
 }
 
+/// Decodes int.
 pub fn decodeInt(data: []const u8, offset: *usize, prefixBits: u4) Error!u64 {
     if (offset.* >= data.len) return Error.Truncated;
     const maxPrefix: u64 = (@as(u64, 1) << prefixBits) - 1;
@@ -260,6 +264,7 @@ pub fn decodeInt(data: []const u8, offset: *usize, prefixBits: u4) Error!u64 {
 // mix the two (an early revision offset dynamic indexes by the static
 // table size and was wire-incompatible with compliant peers).
 
+/// Dyn entry record.
 pub const DynEntry = struct {
     name: []const u8,
     value: []const u8,
@@ -267,8 +272,10 @@ pub const DynEntry = struct {
     totalSize: usize,
 };
 
+/// QPACK dynamic table.
 pub const DynTable = struct {
     entries: std.ArrayList(DynEntry),
+    /// Maximum size.
     maxSize: usize,
     currentSize: usize = 0,
     /// Absolute index of the oldest retained dynamic entry.
@@ -276,13 +283,15 @@ pub const DynTable = struct {
     /// Absolute index assigned to the next insertion (= insert count).
     nextIndex: u64 = 0,
 
-    pub fn init(_: Allocator, maxSize: usize) DynTable {
+    /// Creates a new `DynTable` with `maxSize` bytes capacity.
+    pub fn init(maxSize: usize) DynTable {
         return .{
             .entries = std.ArrayList(DynEntry).empty,
             .maxSize = maxSize,
         };
     }
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *DynTable, allocator: Allocator) void {
         for (self.entries.items) |e| {
             allocator.free(e.name);
@@ -352,6 +361,7 @@ pub const DynTable = struct {
 
 // Encoder
 
+/// HPACK or QPACK encoder state.
 pub const Encoder = struct {
     allocator: Allocator,
     dyn: ?DynTable = null,
@@ -377,12 +387,16 @@ pub const Encoder = struct {
     /// Set while encoding a section whenever a dynamic reference is
     /// emitted. Builders read it via `sectionRic` to size the prefix.
     sectionUsedDynamic: bool = false,
+    /// Optional section minimum Ref. Defaults to `null`.
     sectionMinRef: ?u64 = null,
+    /// Allows blocking for section. Defaults to `true`.
     allowBlockingForSection: bool = true,
+    /// Outstanding encoder stream entries.
     outstanding: std.ArrayList(OutstandingSection) = .empty,
 
     const OutstandingSection = struct {
         streamId: u64,
+        /// Minimum ref.
         minRef: u64,
         requiredInsertCount: u64,
     };
@@ -391,6 +405,7 @@ pub const Encoder = struct {
     /// bytes forever is a stream error, not unbounded memory.
     pub const MAX_DECODER_BUF: usize = 64 * 1024;
 
+    /// Creates a new `Encoder`.
     pub fn init(allocator: Allocator) Encoder {
         return .{ .allocator = allocator };
     }
@@ -419,11 +434,12 @@ pub const Encoder = struct {
         self.dyn = null;
         self.peerMaxCapacity = capacity;
         if (capacity != 0) {
-            self.dyn = DynTable.init(self.allocator, capacity);
+            self.dyn = DynTable.init(capacity);
         }
         self.pending.appendSliceAssumeCapacity(ib[0..n]);
     }
 
+    /// Sets maximum Blocked Streams.
     pub fn setMaxBlockedStreams(self: *Encoder, n: u64) void {
         self.peerMaxBlocked = n;
     }
@@ -455,6 +471,7 @@ pub const Encoder = struct {
         self.allowBlockingForSection = streamAlreadyBlocked or blockedStreams < self.peerMaxBlocked;
     }
 
+    /// Sets evict Barrier.
     pub fn setEvictBarrier(self: *Encoder, absIndex: u64) void {
         self.evictBarrier = absIndex;
     }
@@ -684,9 +701,14 @@ pub const Encoder = struct {
         var tmp: [16]u8 = undefined;
         const n = try encodeInt(&tmp, 8, encRic);
         try out.appendSlice(self.allocator, tmp[0..n]);
-        const delta = ric - base;
+        // RFC 9204 Section 4.5.1: S=0 encodes Base = RIC + Delta, S=1
+        // encodes Base = RIC - Delta - 1. Choose the sign from the actual
+        // relationship so any Base round-trips (Base == RIC is the common
+        // Delta=0, S=0 case).
+        const below = base < ric;
+        const delta = if (below) ric - base - 1 else base - ric;
         const m = try encodeInt(&tmp, 7, delta);
-        // S=0 (Base >= ... encoded as RIC + delta); top bit stays clear.
+        if (below) tmp[0] |= 0x80;
         try out.appendSlice(self.allocator, tmp[0..m]);
     }
 
@@ -825,8 +847,10 @@ const FieldLineSchema = z.objectOf(.{
     .value = z.string(.{}),
     .allocated = z.withDefault(z.boolean(.{}), false),
 }, .{});
+/// QPACK header field line and ownership flag.
 pub const FieldLine = FieldLineSchema.Value;
 
+/// HPACK or QPACK decoder state.
 pub const Decoder = struct {
     allocator: Allocator,
     dyn: ?DynTable = null,
@@ -847,6 +871,7 @@ pub const Decoder = struct {
     /// bytes forever is a stream error, not unbounded memory.
     pub const MAX_ENCODER_BUF: usize = 128 * 1024;
 
+    /// Creates a new `Decoder`.
     pub fn init(allocator: Allocator) Decoder {
         return .{ .allocator = allocator };
     }
@@ -859,6 +884,7 @@ pub const Decoder = struct {
         self.encOff = 0;
     }
 
+    /// Sets maximum Table Capacity.
     pub fn setMaxTableCapacity(self: *Decoder, capacity: usize) void {
         if (self.dyn) |*d| d.deinit(self.allocator);
         self.dyn = null;
@@ -867,10 +893,11 @@ pub const Decoder = struct {
         self.encBuf.clearRetainingCapacity();
         self.encOff = 0;
         if (capacity != 0) {
-            self.dyn = DynTable.init(self.allocator, capacity);
+            self.dyn = DynTable.init(capacity);
         }
     }
 
+    /// Sets maximum Field Section Size.
     pub fn setMaxFieldSectionSize(self: *Decoder, n: u64) void {
         self.maxFieldSectionSize = n;
     }
@@ -1215,6 +1242,7 @@ pub const Decoder = struct {
         try out.appendSlice(self.allocator, ib[0..m]);
     }
 
+    /// Frees fields.
     pub fn freeFields(self: *Decoder, fields: []FieldLine) void {
         for (fields) |f| {
             if (f.allocated) {
@@ -1328,7 +1356,7 @@ test "qpack dynamic name references fail closed" {
 
 test "qpack dynamic indexes remain monotonic across eviction" {
     const a = std.testing.allocator;
-    var table = DynTable.init(a, 40);
+    var table = DynTable.init(40);
     defer table.deinit(a);
 
     const first = try table.insert(a, "a", "1");
@@ -1342,7 +1370,7 @@ test "qpack dynamic indexes remain monotonic across eviction" {
 
 test "qpack rejects entries larger than dynamic capacity" {
     const a = std.testing.allocator;
-    var table = DynTable.init(a, 40);
+    var table = DynTable.init(40);
     defer table.deinit(a);
     try std.testing.expectError(Error.TableCapacityExceeded, table.insert(a, "oversized-name", "oversized-value"));
     try std.testing.expectEqual(@as(usize, 0), table.entries.items.len);
@@ -1452,6 +1480,35 @@ test "qpack blocked section retries after encoder data arrives" {
     defer dec.freeFields(fields);
     try std.testing.expectEqualStrings("x-blocked", fields[0].name);
     try std.testing.expectEqualStrings("yes", fields[0].value);
+}
+
+test "qpack prefix round-trips a base below the required insert count" {
+    const a = std.testing.allocator;
+    var enc = Encoder.init(a);
+    defer enc.deinit();
+    enc.setMaxTableCapacity(4096);
+    _ = try enc.insertDynamic("x-a", "1");
+    _ = try enc.insertDynamic("x-b", "2");
+    _ = try enc.insertDynamic("x-c", "3");
+    const encBytes = try enc.takeEncoderBytes();
+    defer a.free(encBytes);
+
+    var dec = Decoder.init(a);
+    defer dec.deinit();
+    dec.setMaxTableCapacity(4096);
+    try dec.readEncoderStream(encBytes, true);
+
+    // RIC=3 with Base=0 must use the S=1 form (Delta = RIC - Base - 1);
+    // the S=0 form would decode Base as RIC + Delta and misresolve.
+    var section = std.ArrayList(u8).empty;
+    defer section.deinit(a);
+    try enc.encodePrefix(&section, 3, 0);
+    try section.append(a, 0x10); // indexed post-base, rel 0 -> absolute 0
+    const fields = try dec.decodeSectionCounted(section.items, 0, null);
+    defer dec.freeFields(fields);
+    try std.testing.expectEqual(@as(usize, 1), fields.len);
+    try std.testing.expectEqualStrings("x-a", fields[0].name);
+    try std.testing.expectEqualStrings("1", fields[0].value);
 }
 
 test "qpack post-base references resolve" {

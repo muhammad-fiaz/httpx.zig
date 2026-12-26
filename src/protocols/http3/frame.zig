@@ -14,48 +14,86 @@ const Allocator = std.mem.Allocator;
 /// HTTP/3 error codes (RFC 9114 section 8.1; 0x200 range is RFC 9204).
 /// These values are the QUIC application wire codes verbatim.
 pub const H3Error = enum(u64) {
+    /// No error.
     noError = 0x0100,
+    /// General protocol error.
     generalProtocolError = 0x0101,
+    /// Internal error.
     internalError = 0x0102,
+    /// Stream creation error.
     streamCreationError = 0x0103,
+    /// Critical stream closed.
     closedCriticalStream = 0x0104,
+    /// Unexpected frame.
     frameUnexpected = 0x0105,
+    /// Frame error.
     frameError = 0x0106,
+    /// Excessive load.
     excessiveLoad = 0x0107,
+    /// Identifier error.
     idError = 0x0108,
+    /// Settings error.
     settingsError = 0x0109,
+    /// Missing SETTINGS frame.
     missingSettings = 0x010A,
+    /// Request rejected.
     requestRejected = 0x010B,
+    /// Request cancelled.
     requestCancelled = 0x010C,
+    /// Request incomplete.
     requestIncomplete = 0x010D,
+    /// Message error.
     messageError = 0x010E,
+    /// CONNECT request error.
     connectError = 0x010F,
+    /// Version fallback.
     versionFallback = 0x0110,
+    /// QPACK general error.
     qpackGeneralError = 0x0200,
+    /// QPACK encoder stream error.
     qpackEncoderStreamError = 0x0201,
+    /// QPACK decoder stream error.
     qpackDecoderStreamError = 0x0202,
 };
 
 /// Stream type identifiers for unidirectional streams.
 pub const UniStreamType = struct {
+    /// Control stream: carries SETTINGS, GOAWAY and other connection frames.
     pub const control: u64 = 0x00;
+    /// Push stream: one per server push, carries a response.
     pub const push: u64 = 0x01;
+    /// QPACK encoder stream: carries encoder instructions (RFC 9204).
     pub const qpackEncoder: u64 = 0x02;
+    /// QPACK decoder stream: carries decoder instructions (RFC 9204).
     pub const qpackDecoder: u64 = 0x03;
 };
 
+/// HTTP/3 frame types (RFC 9114 section 7.2, RFC 9218 section 7).
+///
+/// The enum is non-exhaustive: GREASE and extension frame types are
+/// representable and are skipped by length.
 pub const FrameType = enum(u64) {
+    /// DATA frame.
     data = 0x0,
+    /// HEADERS frame.
     headers = 0x1,
+    /// CANCEL_PUSH frame.
     cancelPush = 0x3,
+    /// SETTINGS frame.
     settings = 0x4,
+    /// PUSH_PROMISE frame.
     pushPromise = 0x5,
+    /// GOAWAY frame.
     goaway = 0x7,
+    /// MAX_PUSH_ID frame.
     maxPushId = 0xD,
+    /// PRIORITY_UPDATE frame.
     priorityUpdate = 0x0F0700,
+    /// PRIORITY_UPDATE frame for a push stream.
     priorityUpdatePush = 0x0F0701,
+    /// Unknown HTTP/3 frame type.
     _,
-
+    /// Converts the integer representation, or returns `null` when unknown.
     pub fn fromInt(v: u64) FrameType {
         return @fromBackingInt(@intCast(v));
     }
@@ -80,10 +118,15 @@ pub fn isGreaseFrameType(v: u64) bool {
 /// 7.2). QPACK unidirectional streams carry instructions, not HTTP/3
 /// frames; any HTTP/3 frame parsed there is a QPACK stream error.
 pub const StreamKind = enum {
+    /// Control stream.
     control,
+    /// Bidirectional request stream.
     requestBidi,
+    /// QPACK encoder stream.
     qpackEncoder,
+    /// QPACK decoder stream.
     qpackDecoder,
+    /// Push stream.
     push,
 };
 
@@ -129,13 +172,16 @@ pub fn mapCodecError(err: Error) H3Error {
     };
 }
 
+/// HTTP/3 frame errors.
 pub const Error = error{ Truncated, InvalidFrame, OutOfMemory, BufferTooSmall, TooLarge };
 
+/// Decoded HTTP/3 frame header.
 pub const FrameHeader = struct {
     frameType: u64,
     length: u64,
 };
 
+/// Decoded HTTP/3 frame.
 pub const ParsedFrame = struct {
     frameType: u64,
     payload: []const u8,
@@ -246,12 +292,17 @@ pub fn encodeFrameHeader(buf: []u8, frameType: u64, length: u64) Error!usize {
 
 /// SETTINGS parameter IDs (RFC 9114 section 7.2.4).
 pub const SettingsId = enum(u64) {
+    /// QPACK maximum table capacity.
     qpackMaxTableCapacity = 0x1,
+    /// Maximum field section size.
     maxFieldSectionSize = 0x6,
+    /// Maximum blocked QPACK streams.
     qpackBlockedStreams = 0x7,
+    /// Unknown HTTP/3 setting.
     _,
 };
 
+/// Setting entry record.
 pub const SettingEntry = struct { id: u64, value: u64 };
 
 /// Decodes an HTTP/3 SETTINGS payload.

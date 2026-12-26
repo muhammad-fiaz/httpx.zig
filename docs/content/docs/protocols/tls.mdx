@@ -1,0 +1,143 @@
+---
+title: Native TLS 1.3 and TLS 1.2
+description: Native TLS 1.3 and TLS 1.2 client and server, X.509 verification, custom CA stores, mTLS, ALPN, configurable cipher suites, TLS 1.3 session resumption, and TLS 1.2 RFC 5077 tickets with automatic HTTPS reuse.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "TLS 1.3 and TLS 1.2"
+  - "protocols"
+  - "TlsOptions"
+  - "verify"
+  - "caBundle"
+  - "caPem"
+  - "clientCertPem"
+---
+
+`httpx.tls` implements native TLS 1.3 (RFC 8446) and TLS 1.2 (RFC 5246) client and server paths supporting HTTPS, WSS, FTPS, and QUIC's embedded TLS 1.3 handshake. TLS 1.3 is the default (`minVersion = .tls13`, `maxVersion = .tls13`). Set `minVersion` / `maxVersion` on `httpx.tls.Client`/`Server` or on the HTTP `.tls` options to allow TLS 1.2. The HTTP client and server do not delegate TLS to `std.crypto.tls`.
+
+## Client TLS
+
+```zig
+var client = httpx.Client.init(allocator, io, .{
+    .tls = .{
+        .verify = .caBundle,
+    },
+});
+defer client.deinit();
+```
+
+`TlsOptions`:
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="ClientTlsOptions" />
+
+Client connections support native TLS 1.3 and TLS 1.2, ALPN (`h2`, `http/1.1`), SNI, system trust stores, custom CA bundles, and mutual TLS. Select versions with per-request or client `.tls` options:
+
+```zig
+.tls = .{
+    .verify = .caBundle,
+    .minVersion = .tls12,
+    .maxVersion = .tls13,
+}
+```
+
+TLS 1.3 negotiates `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, and `TLS_CHACHA20_POLY1305_SHA256` (configurable via `tls13CipherSuites`); supports ECDSA P-256, ECDSA P-384, Ed25519, and RSA-PSS (SHA-256/384/512) certificates, X25519MLKEM768 / X25519 / P-256 key shares (including HelloRetryRequest), PSK resumption for all three suites (including 48-byte SHA-384 PSKs), and optional 0-RTT with SHA-256 or SHA-384 early secrets. Native TLS 1.2 uses ECDHE-ECDSA and ECDHE-RSA suites (`AES-128-GCM`, `AES-256-GCM`, `ChaCha20-Poly1305` over X25519 / P-256, configurable via `tls12CipherSuites`), dual-version TLS 1.3 → TLS 1.2 fallback advertising both ECDSA and RSA suites, session-ID resumption, and RFC 5077 stateless session tickets.
+
+```mermaid
+sequenceDiagram
+    participant Client as httpx.tls.Client
+    participant Server as httpx.tls.Server
+    Client->>Server: ClientHello (SNI + ALPN h2/http1.1 + optional PSK)
+    Server-->>Client: ServerHello + EncryptedExtensions (ALPN)
+    opt Full handshake (no PSK)
+        Server-->>Client: Certificate + CertificateVerify + Finished
+        opt clientAuth = .required / .optional
+            Server-->>Client: CertificateRequest
+            Client->>Server: Client Certificate + CertificateVerify
+        end
+    end
+    Client->>Server: Finished (handshake keys -> traffic keys)
+    Server-->>Client: NewSessionTicket (cached in SessionCache)
+```
+
+## Server TLS
+
+Configure `.tls` when starting the server:
+
+```zig
+var server = try httpx.Server.init(allocator, io, .{
+    .host = "0.0.0.0",
+    .port = 8443,
+    .tls = .{
+        .certificatePem = certPem,
+        .privateKeyPem = keyPem,
+        .minVersion = .tls12,
+        .maxVersion = .tls13,
+    },
+});
+defer server.deinit();
+```
+
+<auto-type-table path="../../../src/lib/schemas/protocols.ts" name="TlsServerConfig" />
+
+The server loads the certificate chain and private key (ECDSA P-256/P-384, Ed25519, or RSA), negotiates ALPN for HTTP/2 and HTTP/1.1, supports optional or required client certificate verification (mTLS), and issues TLS 1.3 session resumption tickets for AES-128-GCM/SHA-256, AES-256-GCM/SHA-384, and ChaCha20-Poly1305/SHA-256. When `ticketKeys` is configured, TLS 1.2 handshakes also issue, renew, and accept RFC 5077 session tickets using `ticketLifetimeSecs`. With `minVersion = .tls12`, a single listening socket dispatches TLS 1.2 and TLS 1.3 clients automatically. The default `minVersion` / `maxVersion` is `.tls13`. `server.isTls()` reports whether TLS is configured, and `server.setTls(...)` installs a TLS configuration while preserving the configured version bounds and early-data settings.
+
+## X.509 verification
+
+The certificate module parses X.509 certificates and validates:
+
+- Subject and issuer chains against a trust store.
+- Validity window (not before / not after).
+- Basic constraints, key usage, and extended key usage where relevant.
+- Hostname matching against SAN DNS names or IP addresses.
+- Signature verification using the peer's public key.
+
+`httpx.tls.trustStore` builds a trust store from DER or PEM roots (`TrustStore.addCertDer`, `addCertPem`). `httpx.tls.certificate.CertificateChain` exposes parsed chain entries.
+
+During a TLS handshake, verification checks the chain against the configured trust store, validity window, CA basic constraints, hostname/IP SANs, and signatures. When OCSP stapling (`status_request`, RFC 6066/8446) or Certificate Transparency SCTs (`signed_certificate_timestamp`, RFC 6962) are enabled, the server attaches configured OCSP responses (`ocspResponseDer`) and SCT lists (`sctListBytes`) to the leaf certificate, and the client validates stapled OCSP freshness/status and SCT framing automatically (with optional strict enforcement via `requireOcspStaple = true`).
+
+## Session resumption and 0-RTT
+
+TLS 1.3 `NewSessionTicket` messages for AES-128-GCM/SHA-256, AES-256-GCM/SHA-384, and ChaCha20-Poly1305/SHA-256 are cached per host, port, and ALPN policy (`client.session`). Tickets for `TLS_AES_256_GCM_SHA384` carry a 48-byte SHA-384 PSK and are issued, captured, and resumed like SHA-256 tickets. Resumption uses PSK tickets, and early data is available when the ticket advertises `maxEarlyData`. The 0-RTT client early traffic secret uses the negotiated suite's hash: SHA-256 for 32-byte PSKs and SHA-384 for 48-byte PSKs. The client's `.earlyData` option controls 0-RTT, and `client.close()` releases idle pooled connections so the next connection can resume.
+
+Native TLS 1.2 supports both stateful session-ID resumption (`tls12.server.SessionStore`) and stateless RFC 5077 session tickets (`tls12.ticket.TicketKeys`). The TLS 1.2 client includes the empty `session_ticket` extension by default, offers a stored ticket through `resumeSession`, and captures issued or renewed tickets in `tls12.client.ClientSession`. The TLS 1.2 server issues a ticket in a full handshake when `ticketKeys` is set and the client offered the extension, renews a ticket during abbreviated resumption, and falls back to a full handshake when a ticket is invalid or expired. Unified `httpx.Server` `.tls` options forward `ticketKeys` and `ticketLifetimeSecs` to TLS 1.2 handshakes. The high-level HTTP client session cache (`client.session`) stores and automatically offers TLS 1.2 tickets for HTTPS over HTTP/1.1 and HTTP/2, and the unified TLS client accepts `.tls12Session` and exposes `takeCapturedTls12Session()`. HTTP/3 uses TLS 1.3 tickets only, and TLS 1.2 has no 0-RTT.
+
+## Supported algorithms and interoperability
+
+| Capability | TLS 1.3 (RFC 8446) | TLS 1.2 (RFC 5246) |
+| :--- | :--- | :--- |
+| **AEAD cipher suites** | `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256` (configurable via `tls13CipherSuites`) | `ECDHE-ECDSA` and `ECDHE-RSA` with `AES-128-GCM`, `AES-256-GCM`, and `ChaCha20-Poly1305` (configurable via `tls12CipherSuites`) |
+| **Key exchange / KEM** | `X25519MLKEM768`, `x25519`, `secp256r1` (including `HelloRetryRequest`) | ECDHE over `x25519` and `secp256r1` |
+| **Handshake signatures** | `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384`, `ed25519`, `rsa_pss_rsae_sha256`, `rsa_pss_rsae_sha384`, `rsa_pss_rsae_sha512` | `ecdsa_secp256r1_sha256`, `ecdsa_secp384r1_sha384`, `ed25519`, `rsa_pss_rsae_sha256/384/512`, `rsa_pkcs1_sha256/384/512` |
+| **Session resumption** | PSK `NewSessionTicket` (SHA-256 and SHA-384 PSKs) + opt-in 0-RTT early data with `ReplayCache` | Session-ID (`SessionStore`) and stateless AEAD-sealed RFC 5077 tickets (`TicketKeys`) |
+| **Downgrade & renego** | RFC 8446 §4.1.3 `DOWNGRD\x01` sentinel | Extended Master Secret (RFC 7627), `renegotiation_info` (RFC 5746), `DOWNGRD\x01` enforcement |
+
+| **RSA signing & keys** | Constant-time RSA-CRT with CSPRNG multiplicative blinding and Bellcore fault verification, up to 8192-bit keys | Constant-time RSA-CRT with CSPRNG multiplicative blinding and Bellcore fault verification, up to 8192-bit keys |
+| **OCSP & SCT** | `status_request` OCSP stapling (client/server + `requireOcspStaple`) and `signed_certificate_timestamp` (RFC 6962) | OCSP (`httpx.tls.ocsp`) and SCT (`httpx.tls.sct`) verification helpers |
+
+Native TLS 1.3 and TLS 1.2 handshakes, cipher suites, P-256/X25519/hybrid key exchange, ECDSA P-256/P-384, Ed25519, blinded RSA-CRT (up to 8192-bit), dual-version fallback, OCSP stapling and SCT validation, HTTP/1.1 and HTTP/2 ALPN, 64 KiB streaming payloads, mTLS, and session ticket resumption are verified by unit/loopback tests and a 52-case interoperability matrix against Go `crypto/tls` (`1.27.5`) and OpenSSL (`4.1.0`).
+
+## Low-level client API
+
+```zig
+var tlsClient = httpx.tls.Client.init(allocator, io, .{});
+const conn = try tlsClient.connect(socket, "example.com", .{
+    .verify = .caBundle,
+});
+defer conn.deinit();
+```
+
+`Connection` exposes `read`, `writeAll`, `alpn()`, `resumed()`, `takeCapturedSession()`, `version()`, and `deinit()`. The high-level client uses the same engine internally.
+
+## Examples
+
+`examples/protocols/tlsServer.zig` and `examples/protocols/tlsMtls.zig` demonstrate HTTPS server, TLS client, and mutual TLS flows.
+
+## Next steps
+
+- [Client TLS and certificates](/httpx.zig/docs/client/tls-and-certificates/)
+- [HTTP/3 and QUIC](/httpx.zig/docs/protocols/http3-and-quic/)
+- [Server auth and security](/httpx.zig/docs/server/auth-and-security/)
+
+## Source
+
+- [Protocol engines (`src/protocols/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/protocols/)

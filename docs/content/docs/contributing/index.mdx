@@ -1,0 +1,98 @@
+---
+title: Contributing
+description: Development setup, formatting, tests, examples, and contribution conventions for httpx.zig.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Contributing"
+  - "contributing"
+  - "std.mem.Allocator"
+  - "std.Io"
+  - "init"
+  - "deinit"
+  - "std.testing.allocator"
+---
+
+Contributions are welcome. This guide covers the local workflow for code changes; the [website guide](/httpx.zig/docs/contributing/website/) covers the documentation site.
+
+## Requirements
+
+- Zig `0.17.1` (minimum supported `0.17.0`).
+- A C toolchain if your platform requires one for dependencies.
+- Git.
+
+## Local workflow
+
+```bash
+git clone https://github.com/muhammad-fiaz/httpx.zig.git
+cd httpx.zig
+
+# Check formatting
+zig fmt --check src/ examples/
+
+# Run the test suite
+zig build test --summary all
+
+# Build all examples
+zig build build-all-examples -j2 --summary all
+
+# Run benchmarks
+zig build bench
+```
+
+CI runs formatting checks, native tests, example builds, targeted platform tests, and the documentation build.
+
+## Code conventions
+
+- **Explicit allocator and I/O**: every stateful type takes `std.mem.Allocator` and `std.Io` in `init` and exposes `deinit`.
+- **Options as anonymous struct literals**: validate options with the project's schema helpers so unknown fields fail at compile time and invalid values return typed errors.
+- **No hidden output**: library code must not print to stdout or stderr; use callbacks or return values.
+- **Ownership documentation**: document whether returned slices are borrowed or owned and which cleanup function to call.
+- **Cross-platform**: guard OS-specific code and keep Linux, Windows, and macOS building and testing.
+- **Security**: reject CR/LF in headers, validate sizes and paths, use constant-time comparison for secrets, and keep limits bounded.
+- **Formatting**: run `zig fmt` on `src/` and `examples/`.
+
+## Adding tests
+
+- Add unit tests alongside the module (`test "..."` blocks) for pure logic and parsing.
+- Use `httpx.testing.Server` for integration tests that need a live server; it defaults to loopback and ephemeral ports and provides request capture.
+- Use `std.testing.allocator` in tests so leaks are reported.
+- Avoid fixed sleeps for readiness; use the server start/readiness mechanisms available in the codebase.
+- Keep tests deterministic: inject clocks/timestamps where APIs accept them (for example rate limiter `nowMs`).
+
+## Adding examples
+
+- Place runnable programs in `examples/` as standalone executables.
+- Examples are auto-discovered from `examples/`. Any `.zig` file under that directory is automatically compiled. Nested directories produce hyphenated step names (for example `examples/client/basicGet.zig` becomes `client-basicGet`).
+- Prefer `port = 0` and loopback for self-contained verification, and shut down cleanly with `requestShutdown()`/`join` or `stop()`.
+- Follow the existing ownership style (`DebugAllocator`, `defer deinit()`).
+
+## Adding documentation
+
+- Update the relevant MDX page under `docs/content/docs/`.
+- Keep API details verified against `src/`; prefer real initializer syntax such as `httpx.Client.init(allocator, io, .{ ... })` over invented config types.
+- Use fenced code blocks with the correct language (`zig`, `bash`, `json`) and Mermaid for diagrams.
+- Run the docs checks described in the [website guide](/httpx.zig/docs/contributing/website/).
+
+## Pull requests
+
+1. Keep changes focused; one concern per pull request.
+2. Update tests and docs for behavior changes.
+3. Ensure `zig fmt --check`, `zig build test`, and the docs build pass.
+4. Describe the problem, the change, and how you verified it.
+5. Do not commit generated build artifacts (`zig-out`, `.zig-cache`, `docs/dist`, `docs/.astro`, `docs/.cache`).
+
+## Reporting issues
+
+Include the Zig version, operating system and target, minimal reproduction, expected vs actual behavior, and full error output. Report security vulnerabilities privately.
+
+## Next steps
+
+- [Website guide](/httpx.zig/docs/contributing/website/)
+- [Project information](/httpx.zig/docs/reference/project/)
+- [Architecture](/httpx.zig/docs/fundamentals/architecture/)
+
+## Source
+
+- [Contributing guide (`CONTRIBUTING.md`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/CONTRIBUTING.md)
+- [Documentation source (`docs/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/docs/)

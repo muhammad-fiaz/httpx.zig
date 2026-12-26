@@ -9,9 +9,6 @@ const z = @import("zigantic");
 const common = @import("common.zig");
 const handlerMod = @import("handler.zig");
 
-/// Schema for a value zigantic cannot inspect structurally (function
-/// pointers, slices of runtime types). Type-checked only, matching the
-/// production schemas.
 fn typedSchema(comptime T: type) type {
     return z.custom(T, .{ .check = struct {
         fn accept(_: T) bool {

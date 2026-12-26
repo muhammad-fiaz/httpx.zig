@@ -1,0 +1,86 @@
+---
+title: Security
+description: Transport defaults, HTTP parsing safety, Helmet headers, CORS policies, double-submit CSRF tokens, and bounded rate limiting.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Security"
+  - "TLS"
+  - "CORS"
+  - "CSRF"
+  - "RateLimiter"
+  - "securityHeadersMiddleware"
+  - "corsIsSafe"
+---
+
+`httpx.zig` ships with certificate verification enabled by default, strict CRLF header guards, path-traversal protection, security middleware, and bounded rate limiting.
+
+## Guides in this section
+
+<Cards>
+  <Card
+    title="Security Headers (Helmet)"
+    description="Default defensive headers and custom Content-Security-Policy middleware."
+    href="/httpx.zig/docs/security/headers/"
+  />
+  <Card
+    title="CORS Policy"
+    description="Preflight handling, wildcard/regex origin matching, and credential safety checks."
+    href="/httpx.zig/docs/security/cors/"
+  />
+  <Card
+    title="CSRF Protection"
+    description="Double-submit cookies with CSPRNG tokens and constant-time validation."
+    href="/httpx.zig/docs/security/csrf/"
+  />
+  <Card
+    title="Rate Limiting"
+    description="Bounded fixed-window rate limiter with burst handling and 429 responses."
+    href="/httpx.zig/docs/security/rate-limiting/"
+  />
+</Cards>
+
+## Hardened server setup
+
+```zig
+var server = try httpx.Server.init(allocator, io, .{
+    .host = "0.0.0.0",
+    .port = 8443,
+    .maxBody = 2 * 1024 * 1024,
+    .trustForwardedHeaders = false,
+    .tls = .{
+        .certificatePem = certPem,
+        .privateKeyPem = keyPem,
+    },
+});
+defer server.deinit();
+
+try server.use(httpx.middleware.helmet);
+try server.use(httpx.middleware.recoveryMiddleware);
+```
+
+## Built-in protections
+
+- **Transport**: native TLS 1.3 (default) and TLS 1.2 with `.caBundle` verification by default, truncation rejection (`allowTruncation = false`), mTLS, and conservative 0-RTT defaults (`enabled = false`, `allowUnsafeMethods = false`). See [Native TLS 1.3 and TLS 1.2](/httpx.zig/docs/protocols/tls/).
+- **HTTP parsing**: CR/LF header injection rejection, conflicting `Content-Length`/`Transfer-Encoding` rejection, bounded `.maxBody` (8 MiB) and `maxResponseSize`, and timeouts for slow-header/slow-body protection.
+- **File and path safety**: Canonicalized `safeJoin` checks prevent traversal outside `.root` for static files, templates, watcher, and site host; downloads write atomically with optional checksum verification.
+- **Client safety**: `Authorization` headers are stripped on cross-origin redirects; proxy tunnels preserve end-to-end TLS.
+
+## Application responsibilities
+
+`httpx.zig` is an HTTP and web toolkit, not an identity provider. Applications own session storage, token issuance, password hashing, per-route authorization, secret/certificate rotation, and protecting operational endpoints (`/docs`, `/metrics`, GraphQL introspection) in production.
+
+Report vulnerabilities privately via [GitHub Private Vulnerability Reporting](https://github.com/muhammad-fiaz/httpx.zig/security/advisories/new) or by email at `contact@muhammadfiaz.com` with reproduction steps and the affected version (`0.2.7`).
+
+## Next steps
+
+- [Security Headers (Helmet)](/httpx.zig/docs/security/headers/)
+- [CORS Policy](/httpx.zig/docs/security/cors/)
+- [CSRF Protection](/httpx.zig/docs/security/csrf/)
+- [Rate Limiting](/httpx.zig/docs/security/rate-limiting/)
+- [Server auth and security](/httpx.zig/docs/server/auth-and-security/)
+
+## Source
+
+- [Security middleware (`src/web/http/middleware/security.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/web/http/middleware/security.zig)
+- [TLS implementation (`src/protocols/tls/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/protocols/tls/)

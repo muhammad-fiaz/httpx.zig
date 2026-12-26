@@ -1,0 +1,37 @@
+---
+title: ConnectRPC
+description: ConnectRPC v1 unary JSON client and server, error code HTTP status mapping, and 0x02 end-of-stream envelope framing.
+keywords:
+  - "httpx.zig"
+  - "ConnectRPC"
+  - "end-of-stream"
+---
+
+`httpx.rpc.connect` supports ConnectRPC v1 unary JSON requests/responses, `ErrorCode` to HTTP status mapping (`httpStatus()`), JSON error formatting, and `0x02` end-of-stream envelope framing.
+
+## Protocol flow
+
+```mermaid
+flowchart LR
+    C["connect.Client.callJson"] -->|"POST /svc/Method (application/json)"| S["connect.Dispatcher.handleHttp"]
+    S -->|"200 JSON or mapped HTTP error"| C
+```
+
+## Sample error payload
+
+```json
+{"code":"not_found","message":"item missing"}
+```
+
+## Error code mapping
+
+`connect.ErrorCode.httpStatus()` maps Connect error codes to standard HTTP status codes (for example `.invalid_argument` -> `400`, `.unauthenticated` -> `401`, `.permission_denied` -> `403`, `.not_found` -> `404`, `.resource_exhausted` -> `429`, `.internal` -> `500`, `.unimplemented` -> `501`, `.unavailable` -> `503`, `.deadline_exceeded` -> `504`).
+
+## Ownership and cleanup
+
+Initialize `connect.Dispatcher.init(allocator)` and call `defer dispatcher.deinit()`. `connect.Client.init(&http, baseUrl)` borrows the `*httpx.Client` and returns owned `httpx.Response` values from `callJson()` that must be freed with `defer res.deinit()`.
+
+## Related documentation
+
+- [RPC overview](/httpx.zig/docs/protocols/rpc/)
+- [Client API](/httpx.zig/docs/api/client/)

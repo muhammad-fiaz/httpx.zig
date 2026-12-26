@@ -20,25 +20,23 @@ const Allocator = std.mem.Allocator;
 
 const varint = @import("varint.zig");
 const packetMod = @import("packet.zig");
-const protect = @import("packetProtection.zig");
+const protect = @import("protection.zig");
 const crypto = @import("crypto.zig");
 const frames = @import("frames.zig");
-const acktrMod = @import("ackTracker.zig");
-const lossMod = @import("lossRecovery.zig");
-const ccMod = @import("congestionControl.zig");
-const paramsMod = @import("transportParameters.zig");
+const acktrMod = @import("ack.zig");
+const lossMod = @import("loss.zig");
+const ccMod = @import("congestion.zig");
+const paramsMod = @import("params.zig");
 const pathMod = @import("path.zig");
 const qstream = @import("stream.zig");
-const tlsEngine = @import("../tls/tlsEngine.zig");
-const qtls = @import("../tls/quicTls.zig");
-const ths = @import("../tls/tlsHandshake.zig");
+const tlsEngine = @import("../tls/root.zig").engine;
+const qtls = @import("../tls/root.zig").quicTls;
+const ths = @import("../tls/root.zig").handshake;
 const h3conn = @import("../http3/connection.zig");
 const h3frame = @import("../http3/frame.zig");
 const h3qpack = @import("../http3/qpack.zig");
 const z = @import("zigantic");
 
-/// Schema for a value zigantic cannot inspect structurally (function
-/// pointers, opaque pointers, fixed byte arrays). Type-checked only.
 fn typedSchema(comptime T: type) type {
     return z.custom(T, .{ .check = struct {
         fn accept(_: T) bool {
@@ -47,6 +45,7 @@ fn typedSchema(comptime T: type) type {
     }.accept });
 }
 
+/// QUIC connection errors.
 pub const Error = error{
     ProtocolViolation,
     AuthenticationFailed,
@@ -131,10 +130,13 @@ fn openShortProtected(
     return .{ .pn = pn, .ctLen = ctLen, .aadLen = aadLen, .phase = phaseOut.* };
 }
 
+/// Endpoint role in a QUIC connection.
 pub const Role = enum { client, server };
 
+/// QUIC packet number space.
 pub const SpaceKind = enum(u2) { initial = 0, handshake = 1, application = 2 };
 
+/// Contiguous chunk of crypto stream data.
 pub const CryptoChunk = struct { offset: u64, data: []const u8 };
 const CryptoSegment = struct { offset: u64, data: []u8 };
 
@@ -156,9 +158,13 @@ pub const PnSpace = struct {
     /// ACK-eliciting packets sent and not yet acknowledged, with their
     /// plaintext payloads retained for probe retransmission.
     sent: std.ArrayList(lossMod.SentPacket) = .empty,
+    /// Sent data ranges awaiting acknowledgement.
     sentData: std.ArrayList([]u8) = .empty,
+    /// In flight bytes. Defaults to `0`.
     inFlightBytes: usize = 0,
+    /// In flight ack eliciting. Defaults to `0`.
     inFlightAckEliciting: u64 = 0,
+    /// Optional last Ack Eliciting Ts in milliseconds. Defaults to `null`.
     lastAckElicitingTsMs: ?u64 = null,
     /// Largest peer-acknowledged PN in this space (loss threshold).
     ackedMax: ?u64 = null,
@@ -167,13 +173,17 @@ pub const PnSpace = struct {
     // Outgoing ACK state (acknowledgment frequency).
     ackQueued: bool = false,
     ackElicitingCount: u64 = 0,
+    /// Optional ack Deadline in milliseconds. Defaults to `null`.
     ackDeadlineMs: ?u64 = null,
+    /// Largest recv ts in milliseconds. Defaults to `0`.
     largestRecvTsMs: u64 = 0,
 
+    /// Creates a new `PnSpace` from `kind`.
     pub fn init(allocator: Allocator, kind: SpaceKind) PnSpace {
         return .{ .kind = kind, .acktr = acktrMod.AckTracker.init(allocator), .gpa = allocator };
     }
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *PnSpace) void {
         self.acktr.deinit();
         for (self.sentData.items) |p| self.gpa.free(p);
@@ -187,6 +197,7 @@ pub const PnSpace = struct {
 /// threads the connection clock through so handshake sends carry real
 /// timestamps for loss recovery (never wall-clock-skewed literals).
 pub const Tls = struct {
+    /// Opaque pointer passed through to callbacks.
     ctx: ?*anyopaque = null,
     /// Feed handshake data received from the peer.
     onData: ?*const fn (ctx: ?*anyopaque, conn: *Connection, data: []const u8, nowMs: u64) Error!void = null,
@@ -194,14 +205,19 @@ pub const Tls = struct {
     start: ?*const fn (ctx: ?*anyopaque, conn: *Connection, nowMs: u64) Error!void = null,
 };
 
+/// QUIC connection event callbacks.
 pub const Callbacks = struct {
+    /// Opaque pointer passed through to callbacks.
     ctx: ?*anyopaque = null,
     /// Borrowed slices (`data`, `reason`) alias the packet plaintext
     /// buffer and are valid only for the duration of the callback:
     /// copy anything retained past return.
     onStreamData: ?*const fn (ctx: ?*anyopaque, sid: u64, data: []const u8, fin: bool) void = null,
+    /// Callback invoked when a peer opens a stream.
     onNewStream: ?*const fn (ctx: ?*anyopaque, sid: u64) void = null,
+    /// Callback invoked when the connection closes.
     onClose: ?*const fn (ctx: ?*anyopaque, errCode: u64, reason: []const u8) void = null,
+    /// Callback invoked when the handshake completes.
     onHandshakeDone: ?*const fn (ctx: ?*anyopaque) void = null,
     /// Peer reset a stream. Connection-level `onClose` is reserved for
     /// CONNECTION_CLOSE; stream resets route here.
@@ -211,6 +227,7 @@ pub const Callbacks = struct {
     onStopSending: ?*const fn (ctx: ?*anyopaque, sid: u64, code: u64) void = null,
 };
 
+/// Validation schema for `Config`.
 pub const ConfigSchema = z.objectOf(.{
     .maxIdleMs = z.withDefault(z.integer(u64, .{}), 30_000),
     .initialMaxData = z.withDefault(z.integer(u64, .{ .max = MAX_VARINT }), 1 << 20),
@@ -226,19 +243,32 @@ pub const ConfigSchema = z.objectOf(.{
     .disableActiveMigration = z.withDefault(z.boolean(.{}), false),
     .retryKey = z.optional(typedSchema([32]u8)),
 }, .{});
+/// QUIC connection limits, role, version, and retry settings.
 pub const Config = ConfigSchema.Value;
 
+/// QUIC connection lifecycle state.
 pub const State = enum {
+    /// Initial handshake state.
     initial,
+    /// Handshake state.
     handshake,
+    /// Established state.
     established,
+    /// Closing state.
     closing,
+    /// Draining state.
     draining,
+    /// Closed state.
     closed,
 };
 
 pub const MAX_DATAGRAM = 1500;
 pub const MAX_PEER_CONNECTION_IDS = 16;
+/// Maximum number of pre-handshake application datagrams buffered
+/// while the handshake keys are absent (unauthenticated peer input).
+pub const MAX_PENDING_APP_COUNT = 16;
+/// Maximum total bytes buffered pre-handshake.
+pub const MAX_PENDING_APP_BYTES = 32 * 1024;
 /// Largest value representable as a QUIC varint (RFC 9000 Section 16).
 const MAX_VARINT: u64 = (1 << 62) - 1;
 /// Stream IDs carry a 60-bit stream number, so the count of streams is
@@ -259,14 +289,16 @@ const CidEntrySchema = z.objectOf(.{
     .statelessResetToken = z.withDefault(z.fixedArray(z.integer(u8, .{}), 16, .{}), @as([16]u8, @splat(0))),
     .retired = z.withDefault(z.boolean(.{}), false),
 }, .{});
+/// QUIC connection ID registry entry.
 pub const CidEntry = CidEntrySchema.Value;
 
-/// A control frame waiting for the next outgoing packet. Close reasons
-/// are owned (duped at queue time, freed on drain).
+/// Validation schema for `QueuedControl`.
 const QueuedControlSchema = z.objectOf(.{
     .frame = typedSchema(frames.Frame),
     .ownedReason = z.withDefault(typedSchema(?[]u8), null),
 }, .{});
+/// A control frame waiting for the next outgoing packet. Close reasons
+/// are owned (duped at queue time, freed on drain).
 pub const QueuedControl = QueuedControlSchema.Value;
 
 /// Encryption level of a packet that is serialized but not yet flushed.
@@ -275,12 +307,15 @@ pub const QueuedControl = QueuedControlSchema.Value;
 /// queued 0-RTT packets without touching 1-RTT output.
 pub const QueuedKind = enum { initial, handshake, zero_rtt, application, other };
 
+/// QUIC connection state machine.
 pub const Connection = struct {
     allocator: Allocator,
     io: std.Io,
     role: Role,
     cfg: Config,
+    /// Registered callbacks.
     cbs: Callbacks = .{},
+    /// TLS handshake state.
     tls: Tls = .{},
 
     state: State = .initial,
@@ -297,15 +332,19 @@ pub const Connection = struct {
     versionNegotiated: ?u32 = null,
     vnSent: bool = false,
     retryKey: [32]u8 = undefined,
+    /// Retry token received or issued.
     retryToken: std.ArrayList(u8) = .empty,
     retryOdcid: [20]u8 = undefined,
+    /// Retry odcid length. Defaults to `0`.
     retryOdcidLen: u8 = 0,
     retryPending: bool = false,
 
     // Flow control.
+    /// Maximum data. Defaults to `1 << 20`.
     maxData: u64 = 1 << 20,
     dataSent: u64 = 0,
     dataReceived: u64 = 0,
+    /// Maximum data remote. Defaults to `1 << 20`.
     maxDataRemote: u64 = 1 << 20,
     /// Fallback per-stream send windows (peer's MAX_STREAM_DATA
     /// entries, once known, take precedence per stream). Seeded from
@@ -318,34 +357,47 @@ pub const Connection = struct {
 
     // Connection IDs (RFC 9000 allows CIDs up to 20 bytes).
     dcid: [20]u8 = undefined, // our source cid / peer's destination
+    /// Dcid length. Defaults to `8`.
     dcidLen: u8 = 8,
     scid: [20]u8 = undefined, // what we advertise
+    /// Scid length. Defaults to `8`.
     scidLen: u8 = 8,
     /// The DCID this endpoint first used (client: chosen at init).
     /// Validates the server's originalDestinationConnectionId.
     origDcid: [20]u8 = undefined,
+    /// Orig dcid length. Defaults to `0`.
     origDcidLen: u8 = 0,
     /// DCID used to derive Initial keys (changes after Retry).
     initialDcid: [20]u8 = undefined,
+    /// Initial dcid length. Defaults to `0`.
     initialDcidLen: u8 = 0,
     /// Server SCID received in a Retry packet (client side).
     retryScid: [20]u8 = undefined,
+    /// Retry scid length. Defaults to `0`.
     retryScidLen: u8 = 0,
     /// Client Initial CRYPTO bytes retained for retransmission after Retry.
     initialCryptoLog: std.ArrayList(u8) = .empty,
 
     // Peer CID table (NEW_CONNECTION_ID entries).
+    /// Connection IDs issued by the peer.
     peerCids: std.ArrayList(CidEntry) = .empty,
+    /// Retire prior to. Defaults to `0`.
     retirePriorTo: u64 = 0,
 
     // Stream-level flow control and reorder buffers.
+    /// Peer stream-data flow-control limit.
     maxStreamData: std.AutoHashMap(u64, u64) = undefined,
+    /// Highest received stream offset.
     recvStreamEnd: std.AutoHashMap(u64, u64) = undefined,
+    /// Active streams keyed by stream ID.
     streams: std.AutoHashMap(u64, *qstream.Stream) = undefined,
+    /// Maximum streams bidi remote. Defaults to `0`.
     maxStreamsBidiRemote: u64 = 0,
+    /// Maximum streams uni remote. Defaults to `0`.
     maxStreamsUniRemote: u64 = 0,
 
     // Loss detection.
+    /// Loss recovery state.
     recovery: lossMod.Recovery = .{},
     /// Congestion window gating application-space sends (RFC 9002
     /// NewReno). Handshake and control traffic always flows.
@@ -371,6 +423,7 @@ pub const Connection = struct {
     sendStreamEnd: std.AutoHashMap(u64, u64) = undefined,
     /// Limits we advertise (bumped on STREAMS_BLOCKED).
     maxStreamsBidiLocal: u64 = 128,
+    /// Maximum streams uni local. Defaults to `128`.
     maxStreamsUniLocal: u64 = 128,
 
     // Packet-number spaces.
@@ -384,6 +437,7 @@ pub const Connection = struct {
     keyPhaseRx: bool = false,
     prevAppRxKeys: ?crypto.ProtectionKeys = null,
     prevKeyPhaseRx: bool = false,
+    /// Optional rx Key Update At in milliseconds. Defaults to `null`.
     rxKeyUpdateAtMs: ?u64 = null,
 
     // 0-RTT early data state
@@ -391,17 +445,24 @@ pub const Connection = struct {
     zeroRttKeysRx: ?crypto.ProtectionKeys = null,
     earlyDataAccepted: bool = false,
     earlyDataRejected: bool = false,
+    /// Maximum early data. Defaults to `0`.
     maxEarlyData: u64 = 0,
     earlyDataBytesReceived: u64 = 0,
 
     // Transport parameters (peer's).
+    /// Optional peer parameters. Defaults to `null`.
     peerParams: ?paramsMod.Params = null,
 
     // CRYPTO reassembly per space (offset -> contiguous).
+    /// Buffered crypto stream data.
     cryptoBuf: [3]std.ArrayList(u8) = undefined,
+    /// Next receive offset in the crypto stream.
     cryptoRecvOff: [3]u64 = .{ 0, 0, 0 },
+    /// Next send offset in the crypto stream.
     cryptoSendOff: [3]u64 = .{ 0, 0, 0 },
+    /// Queued outgoing crypto bytes.
     cryptoOut: [3]std.ArrayList(u8) = undefined,
+    /// Pending crypto chunks waiting to be sent.
     cryptoPending: [3]std.ArrayList(CryptoSegment) = undefined,
 
     // Anti-amplification (server side).
@@ -410,6 +471,7 @@ pub const Connection = struct {
     addressValidated: bool = false,
 
     // Timers (ms domain, caller-driven clock).
+    /// Last activity in milliseconds. Defaults to `0`.
     lastActivityMs: u64 = 0,
     /// Tracks RFC 9000 Section 10.1's rule that a send restarts the idle
     /// timer only if no ACK-eliciting packet was sent since the last
@@ -506,6 +568,7 @@ pub const Connection = struct {
         return self;
     }
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *Connection) void {
         for (&self.spaces) |*s| s.deinit();
         self.clearPendingApp();
@@ -610,6 +673,7 @@ pub const Connection = struct {
         self.keyPhaseTx = !self.keyPhaseTx;
     }
 
+    /// Updates keys for testing.
     pub fn updateKeysForTesting(self: *Connection, secret: [32]u8) void {
         self.appTxSecret = secret;
         self.appRxSecret = secret;
@@ -622,6 +686,7 @@ pub const Connection = struct {
         self.rxKeyUpdateAtMs = null;
     }
 
+    /// Installs 0-RTT read or write keys on the connection.
     pub fn installZeroRttKeys(self: *Connection, secret: [32]u8, isTx: bool) void {
         const keys = crypto.deriveProtectionKeysForVersion(secret, self.version);
         if (isTx) {
@@ -631,6 +696,7 @@ pub const Connection = struct {
         }
     }
 
+    /// Discards 0-RTT packet protection keys and state.
     pub fn discardZeroRtt(self: *Connection) void {
         self.zeroRttKeysTx = null;
         self.zeroRttKeysRx = null;
@@ -1808,6 +1874,19 @@ pub const Connection = struct {
             // handshake completes; dropping it would lose the peer's
             // first request (a peer may start sending 1-RTT data as
             // soon as it has the handshake keys).
+            // The buffer is attacker-controlled input before the
+            // handshake completes, so cap the queued datagrams by
+            // count and total bytes; excess short packets are dropped.
+            if (self.pendingApp.items.len >= MAX_PENDING_APP_COUNT) {
+                self.rxConsumed = dgram.len;
+                return;
+            }
+            var pendingBytes: usize = 0;
+            for (self.pendingApp.items) |d| pendingBytes += d.len;
+            if (pendingBytes + dgram.len > MAX_PENDING_APP_BYTES) {
+                self.rxConsumed = dgram.len;
+                return;
+            }
             const copy = self.allocator.dupe(u8, dgram) catch return Error.OutOfMemory;
             self.pendingApp.append(self.allocator, copy) catch {
                 self.allocator.free(copy);
@@ -2015,6 +2094,7 @@ pub const Connection = struct {
                     const Sink = struct {
                         cbs: Callbacks,
                         sid: u64,
+                        /// Forwards stream data to the registered callback.
                         pub fn call(sinkSelf: *@This(), data: []const u8) !void {
                             if (sinkSelf.cbs.onStreamData) |cb| cb(sinkSelf.cbs.ctx, sinkSelf.sid, data, false);
                         }
@@ -2349,6 +2429,7 @@ pub const Connection = struct {
         self.pendingApp.clearRetainingCapacity();
     }
 
+    /// Returns and clears queued connection output allocated with `gpa`.
     pub fn takeOutput(self: *Connection, gpa: Allocator) ![]u8 {
         defer {
             self.outbuf = .empty;
@@ -2921,8 +3002,8 @@ test "quic carries TLS 1.3 handshake end to end" {
     // ECDHE agreement: both engines derived the same secret.
     try std.testing.expectEqualSlices(u8, &cliD.shared.?, &srvD.shared.?);
     // Engine key schedule matches the independent RFC 9001 chain.
-    try std.testing.expectEqualSlices(u8, &cliD.engine.handshakeSecret.?, &cliD.hsSecret.?);
-    try std.testing.expectEqualSlices(u8, &srvD.engine.handshakeSecret.?, &srvD.hsSecret.?);
+    try std.testing.expectEqualSlices(u8, cliD.engine.handshakeSecret.?[0..32], &cliD.hsSecret.?);
+    try std.testing.expectEqualSlices(u8, srvD.engine.handshakeSecret.?[0..32], &srvD.hsSecret.?);
     // Transcripts agree bit-for-bit (Finished HMAC already enforced it).
     var cTr = cliD.engine.transcript;
     var sTr = srvD.engine.transcript;
@@ -3629,7 +3710,9 @@ const CtlRec = struct {
     stopSid: ?u64 = null,
     stopCode: u64 = 0,
     closeCode: ?u64 = null,
+    /// Close reason buffer.
     closeReasonBuf: [64]u8 = undefined,
+    /// Close reason length. Defaults to `0`.
     closeReasonLen: usize = 0,
     closeReason: []const u8 = "",
     streamDataBytes: usize = 0,
@@ -4409,6 +4492,37 @@ test "one rtt data that arrives before the handshake is replayed afterwards" {
     try server.replayPendingApp(102);
     try std.testing.expectEqual(@as(usize, 0), server.pendingApp.items.len);
     try std.testing.expectEqual(@as(u64, 5), server.dataReceived);
+}
+
+test "pre-handshake pending app queue is bounded by count and bytes" {
+    // Before the handshake completes, short-header datagrams are
+    // unauthenticated, so the pre-handshake buffer is capped by
+    // count and total bytes; excess packets are dropped.
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var server = try Connection.init(a, io, .{ .role = .server });
+    defer server.deinit();
+    try std.testing.expect(server.spaces[2].keysRx == null);
+
+    // Count cap: only MAX_PENDING_APP_COUNT datagrams are queued.
+    for (0..MAX_PENDING_APP_COUNT) |_| {
+        try server.receiveShort("x", 1000);
+    }
+    try std.testing.expectEqual(MAX_PENDING_APP_COUNT, server.pendingApp.items.len);
+    try server.receiveShort("x", 1001);
+    try std.testing.expectEqual(MAX_PENDING_APP_COUNT, server.pendingApp.items.len);
+
+    // Byte cap: datagrams are bounded by total buffered size.
+    var server2 = try Connection.init(a, io, .{ .role = .server });
+    defer server2.deinit();
+    var big: [4096]u8 = undefined;
+    @memset(&big, 'x');
+    for (0..8) |_| {
+        try server2.receiveShort(&big, 1000);
+    }
+    try std.testing.expectEqual(@as(usize, 8), server2.pendingApp.items.len);
+    try server2.receiveShort(&big, 1001);
+    try std.testing.expectEqual(@as(usize, 8), server2.pendingApp.items.len);
 }
 
 test "repeated new connection id sequences are ignored" {

@@ -1,0 +1,12 @@
+{
+  "title": "Security",
+  "description": "Security headers, CORS, CSRF protection, rate limiting, and HMAC-SHA256 webhook verification.",
+  "pages": [
+    "index",
+    "headers",
+    "cors",
+    "csrf",
+    "rate-limiting",
+    "webhooks"
+  ]
+}

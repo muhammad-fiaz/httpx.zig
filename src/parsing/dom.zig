@@ -17,12 +17,19 @@ pub const MAX_DEPTH: u32 = 512;
 /// Sentinel: "no node" / null parent.
 pub const NO_NODE: u32 = std.math.maxInt(u32);
 
+/// DOM node kind.
 pub const NodeKind = enum(u8) {
+    /// Document root.
     document,
+    /// Doctype declaration.
     doctype,
+    /// Element node.
     element,
+    /// Text node.
     text,
+    /// Comment node.
     comment,
+    /// CDATA section.
     cdata,
 };
 
@@ -30,12 +37,14 @@ const AttributeSchema = z.objectOf(.{
     .name = z.string(.{ .min = 1 }),
     .value = z.string(.{}),
 }, .{});
+/// Element attribute name and value.
 pub const Attribute = AttributeSchema.Value;
 
 const SourcePointSchema = z.objectOf(.{
     .row = z.withDefault(z.integer(u32, .{}), 0),
     .column = z.withDefault(z.integer(u32, .{}), 0),
 }, .{});
+/// One-based source position.
 pub const SourcePoint = SourcePointSchema.Value;
 
 const SourceRangeSchema = z.objectOf(.{
@@ -44,8 +53,10 @@ const SourceRangeSchema = z.objectOf(.{
     .startPoint = z.withDefault(SourcePointSchema, .{}),
     .endPoint = z.withDefault(SourcePointSchema, .{}),
 }, .{});
+/// Source byte and position range.
 pub const SourceRange = SourceRangeSchema.Value;
 
+/// Parsed DOM node.
 pub const Node = struct {
     kind: NodeKind,
     /// Element tag name (lower-cased for HTML). Empty for non-element nodes.
@@ -119,19 +130,23 @@ const VOID_ELEMENTS = std.StaticStringMap(void).initComptime(.{
 
 /// Flat node store.
 pub const Tree = struct {
+    /// Parsed DOM nodes.
     nodes: std.ArrayList(Node),
 
+    /// Creates a new `Tree`.
     pub fn init(allocator: Allocator) Tree {
         _ = allocator;
         return .{ .nodes = .empty };
     }
 
+    /// Creates an empty DOM tree with capacity for `cap` nodes.
     pub fn initCapacity(allocator: Allocator, cap: usize) Allocator.Error!Tree {
         var t = Tree{ .nodes = .empty };
         try t.nodes.ensureTotalCapacity(allocator, cap);
         return t;
     }
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *Tree, allocator: Allocator) void {
         self.nodes.deinit(allocator);
     }
@@ -144,14 +159,17 @@ pub const Tree = struct {
         return idx;
     }
 
+    /// Returns a shared pointer to node `idx`.
     pub fn get(self: *const Tree, idx: u32) *const Node {
         return &self.nodes.items[idx];
     }
 
+    /// Returns a mutable pointer to node `idx`.
     pub fn getMut(self: *Tree, idx: u32) *Node {
         return &self.nodes.items[idx];
     }
 
+    /// Returns the number of nodes in the tree.
     pub fn len(self: *const Tree) u32 {
         return @intCast(self.nodes.items.len);
     }
@@ -290,13 +308,16 @@ pub const Tree = struct {
     /// Depth-first iteration state.
     pub const WalkState = struct {
         tree: *const Tree,
+        /// Pending node indices for iterative traversal.
         stack: std.ArrayList(u32),
         allocator: Allocator,
 
+        /// Releases resources owned by this instance.
         pub fn deinit(self: *WalkState) void {
             self.stack.deinit(self.allocator);
         }
 
+        /// Returns the next item, or null when exhausted.
         pub fn next(self: *WalkState) ?u32 {
             if (self.stack.items.len == 0) return null;
             const idx = self.stack.pop().?;
@@ -378,6 +399,7 @@ pub const Tree = struct {
         return out.toOwnedSlice();
     }
 
+    /// Serializes node `nodeIdx` and its descendants into `writer`.
     pub fn serializeToWriter(self: *const Tree, allocator: Allocator, nodeIdx: u32, writer: anytype) !void {
         const node = self.get(nodeIdx);
         switch (node.kind) {

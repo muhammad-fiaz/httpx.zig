@@ -1,0 +1,13 @@
+{
+  "title": "Protocols",
+  "description": "Protocol engines and codecs: HTTP/1.x, HTTP/2, HTTP/3, QUIC, TLS, FTP/FTPS, and the RPC suite (JSON-RPC, gRPC, ConnectRPC, tRPC, XML-RPC, WebTransport).",
+  "pages": [
+    "index",
+    "http1",
+    "http2",
+    "http3-and-quic",
+    "tls",
+    "ftp",
+    "rpc"
+  ]
+}

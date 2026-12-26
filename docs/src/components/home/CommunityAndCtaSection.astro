@@ -1,0 +1,65 @@
+---
+import { ArrowRight } from '@lucide/astro';
+import { GitHubIcon } from '@/lib/icons';
+import { author, repositoryUrl, withBase } from '@/lib/shared';
+---
+
+<section
+  id="community"
+  aria-labelledby="community-heading"
+  class="border-t border-fd-border bg-fd-background py-14 sm:py-20"
+>
+  <div class="mx-auto w-full max-w-(--fd-layout-width) px-4 sm:px-6">
+    <div class="rounded-2xl border border-fd-border bg-fd-card p-6 sm:p-10">
+      <div class="flex flex-col gap-6 lg:flex-row lg:items-center lg:justify-between">
+        <div class="max-w-2xl space-y-2.5">
+          <p class="text-xs font-semibold uppercase tracking-wider text-[var(--httpx-gold)]">
+            Get Started
+          </p>
+          <h2 id="community-heading" class="text-2xl font-bold tracking-tight text-fd-foreground sm:text-3xl">
+            Build native HTTP clients and servers in Zig
+          </h2>
+          <p class="text-sm leading-relaxed text-fd-muted-foreground sm:text-base">
+            MIT licensed and maintained by{' '}
+            <a
+              href={author.url}
+              target="_blank"
+              rel="noreferrer noopener"
+              class="font-medium text-fd-foreground underline decoration-fd-border underline-offset-4"
+            >
+              {author.name}
+            </a>
+            . Add <code class="font-mono text-xs sm:text-sm">httpx.zig</code> to{' '}
+            <code class="font-mono text-xs sm:text-sm">build.zig.zon</code> using{' '}
+            <code class="font-mono text-xs sm:text-sm">zig fetch --save</code>, then read the
+            Client, Server, Protocol, and API Reference guides.
+          </p>
+        </div>
+        <div class="flex shrink-0 flex-wrap gap-3">
+          <a
+            href={withBase('/docs/getting-started/')}
+            class="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-fd-primary px-4 text-sm font-medium text-fd-primary-foreground transition-opacity hover:opacity-90"
+          >
+            <span>Get Started</span>
+            <ArrowRight class="size-4" aria-hidden="true" />
+          </a>
+          <a
+            href={withBase('/docs/')}
+            class="inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-fd-border bg-fd-background px-4 text-sm font-medium text-fd-foreground transition-colors hover:bg-fd-accent"
+          >
+            <span>Documentation</span>
+          </a>
+          <a
+            href={repositoryUrl}
+            target="_blank"
+            rel="noreferrer noopener"
+            class="inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-fd-border bg-fd-background px-4 text-sm font-medium text-fd-foreground transition-colors hover:bg-fd-accent"
+          >
+            <GitHubIcon className="size-4" aria-hidden="true" />
+            <span>GitHub</span>
+          </a>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>

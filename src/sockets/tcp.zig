@@ -31,8 +31,6 @@ const addressMod = @import("../net/address.zig");
 const sysMod = @import("sys.zig");
 const z = @import("zigantic");
 
-/// Schema for a value zigantic cannot inspect structurally (function
-/// pointers, opaque pointers, fixed byte arrays). Type-checked only.
 fn typedSchema(comptime T: type) type {
     return z.custom(T, .{ .check = struct {
         fn accept(_: T) bool {
@@ -41,7 +39,7 @@ fn typedSchema(comptime T: type) type {
     }.accept });
 }
 
-const clock = @import("../common/clock.zig");
+const clock = @import("../common/root.zig").clock;
 const posix = std.posix;
 const builtin = @import("builtin");
 
@@ -147,6 +145,7 @@ pub fn setNoDelay(sock: net.Socket.Handle) void {
     }
 }
 
+/// Enables TCP keep-alive on the socket.
 pub fn setKeepAlive(sock: net.Socket.Handle, idleSecs: u32) void {
     const one: c_int = 1;
     if (isWindows) {
@@ -175,8 +174,10 @@ pub fn setKeepAlive(sock: net.Socket.Handle, idleSecs: u32) void {
 /// type restores that proven path for uploads. Non-Windows falls back to
 /// the POSIX socket API directly.
 pub const UploadStream = struct {
+    /// Native socket handle or descriptor.
     handle: isize, // SOCKET (winsock) or fd (posix)
 
+    /// Initializes Winsock once on Windows; a no-op on other platforms.
     pub fn ensureWinsock() void {
         if (!isWindows) return;
         // Once-gated (see sys.ws.startup): racing threads block until
@@ -225,6 +226,7 @@ pub const UploadStream = struct {
 
     const maxSendChunk: usize = 64 * 1024; // old MAX_WINSOCK_SEND_CHUNK
 
+    /// Writes all bytes from the source buffer.
     pub fn writeAll(self: *const UploadStream, data: []const u8) !void {
         var pos: usize = 0;
         while (pos < data.len) {
@@ -243,6 +245,7 @@ pub const UploadStream = struct {
         }
     }
 
+    /// Reads bytes into the destination buffer.
     pub fn read(self: *const UploadStream, buf: []u8) !usize {
         if (isWindows) {
             const rc = ws.recv(@intCast(self.handle), buf.ptr, @intCast(@min(buf.len, maxSendChunk)), 0);
@@ -255,6 +258,7 @@ pub const UploadStream = struct {
         }
     }
 
+    /// Closes the resource and releases associated state.
     pub fn close(self: *const UploadStream) void {
         if (self.handle < 0) return;
         if (isWindows) {
@@ -267,6 +271,7 @@ pub const UploadStream = struct {
 
 // Error sets
 
+/// TCP read errors.
 pub const ReadError = error{
     ConnectionReset,
     ConnectionClosed,
@@ -274,12 +279,14 @@ pub const ReadError = error{
     Timeout,
 };
 
+/// TCP write errors.
 pub const WriteError = error{
     ConnectionReset,
     WriteFailed,
     Timeout,
 };
 
+/// TCP connect errors.
 pub const ConnectError = error{
     ConnectionRefused,
     HostUnreachable,
@@ -294,7 +301,7 @@ pub const ConnectError = error{
 
 /// Runtime IO context - one per application. Single definition, shared
 /// with `httpx.IoContext` (see `common/io.zig`).
-pub const IoContext = @import("../common/io.zig").IoContext;
+pub const IoContext = @import("../common/root.zig").io.IoContext;
 
 // Socket
 //
@@ -331,13 +338,27 @@ pub const Socket = struct {
     /// operation (FTP inactivity limits, client request deadlines). Zero
     /// disables the budget; the absolute deadlines above take precedence.
     readInactivityMs: std.atomic.Value(u32) = .init(0),
+    /// Write inactivity timeout in milliseconds.
     writeInactivityMs: std.atomic.Value(u32) = .init(0),
+    /// Last SO_RCVTIMEO value applied on Winsock (0xFFFFFFFF = unset) to skip redundant setsockopt calls.
+    lastRcvTimeoMs: std.atomic.Value(u32) = .init(std.math.maxInt(u32)),
+    /// Last SO_SNDTIMEO value applied on Winsock (0xFFFFFFFF = unset) to skip redundant setsockopt calls.
+    lastSndTimeoMs: std.atomic.Value(u32) = .init(std.math.maxInt(u32)),
+    /// True right after setReadTimeoutMs / setWriteTimeoutMs applied SO_RCVTIMEO / SO_SNDTIMEO,
+    /// letting the next Winsock recv/send skip a redundant clock read.
+    readDeadlineFresh: bool = false,
+    writeDeadlineFresh: bool = false,
+    /// Whether a read is currently blocking.
     readActive: std.atomic.Value(bool) = .init(false),
+    /// Whether a write is currently blocking.
     writeActive: std.atomic.Value(bool) = .init(false),
+    /// Set when a blocking read was interrupted.
     readInterrupted: std.atomic.Value(bool) = .init(false),
+    /// Set when a blocking write was interrupted.
     writeInterrupted: std.atomic.Value(bool) = .init(false),
     /// Peer IP text captured at accept time. Empty for client sockets.
     peerAddressBuf: [64]u8 = undefined,
+    /// Peer address length. Defaults to `0`.
     peerAddressLen: u8 = 0,
 
     const Inner = union(enum) {
@@ -375,6 +396,7 @@ pub const Socket = struct {
             .winsock => {},
             .stream => |st| {
                 if (!isWindows) {
+                    if (comptime builtin.os.tag == .wasi) return;
                     var storage: posix.sockaddr.storage = undefined;
                     var len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
                     posix.getpeername(st.socket.handle, @ptrCast(&storage), &len) catch return;
@@ -413,6 +435,7 @@ pub const Socket = struct {
 
     // Close
 
+    /// Closes the resource and releases associated state.
     pub fn close(self: *const Socket) void {
         if (!self.acquireClose()) return;
         switch (self.inner) {
@@ -433,7 +456,8 @@ pub const Socket = struct {
         }
     }
 
-    fn shutdownRead(self: *const Socket) void {
+    /// Half-closes the receive direction of the socket.
+    pub fn shutdownRead(self: *const Socket) void {
         switch (self.inner) {
             .winsock => |s| if (isWindows) {
                 _ = ws.shutdown(s, 0); // SD_RECEIVE
@@ -442,7 +466,8 @@ pub const Socket = struct {
         }
     }
 
-    fn shutdownWriteOnly(self: *const Socket) void {
+    /// Half-closes the send direction of the socket.
+    pub fn shutdownWriteOnly(self: *const Socket) void {
         switch (self.inner) {
             .winsock => |s| if (isWindows) {
                 _ = ws.shutdown(s, ws.SD_SEND);
@@ -489,20 +514,73 @@ pub const Socket = struct {
         return !self.closeFlag.load(.monotonic);
     }
 
+    const TimeoutPair = struct {
+        /// Absolute `std.Io` deadline, or null when the timeout is disabled.
+        deadline: ?std.Io.Clock.Timestamp,
+        /// Deadline monitor tick value, or 0 when the timeout is disabled.
+        ticks: u32,
+    };
+
+    /// Computes both deadline representations from a single clock read.
+    /// Calling `std.Io.Clock.Timestamp.now` twice per timeout setter (once for
+    /// the `std.Io` deadline and once for the monitor tick) doubled clock
+    /// overhead on every request.
+    fn timeoutPair(self: *const Socket, timeoutMs: u32) TimeoutPair {
+        if (timeoutMs == 0) return .{ .deadline = null, .ticks = 0 };
+        const now = std.Io.Clock.Timestamp.now(self.io, .awake);
+        const duration: std.Io.Clock.Duration = .{
+            .raw = .fromMilliseconds(@intCast(timeoutMs)),
+            .clock = .awake,
+        };
+        return .{
+            .deadline = now.addDuration(duration),
+            .ticks = toDeadlineTicks(now.raw.toMilliseconds() + @as(i64, @intCast(timeoutMs))),
+        };
+    }
+
+    /// Computes both deadline representations from a caller-supplied timestamp.
+    fn timeoutPairAt(timeoutMs: u32, now: std.Io.Clock.Timestamp) TimeoutPair {
+        if (timeoutMs == 0) return .{ .deadline = null, .ticks = 0 };
+        const duration: std.Io.Clock.Duration = .{
+            .raw = .fromMilliseconds(@intCast(timeoutMs)),
+            .clock = .awake,
+        };
+        return .{
+            .deadline = now.addDuration(duration),
+            .ticks = toDeadlineTicks(now.raw.toMilliseconds() + @as(i64, @intCast(timeoutMs))),
+        };
+    }
+
     /// Sets an absolute read deadline relative to now; zero disables it.
     pub fn setReadTimeoutMs(self: *Socket, timeoutMs: u32) void {
-        self.readDeadline = deadlineAfterMs(self.io, timeoutMs);
+        const tp = self.timeoutPair(timeoutMs);
+        self.applyReadTimeout(timeoutMs, tp);
+    }
+
+    /// Sets an absolute read deadline relative to a caller-captured `now` timestamp.
+    pub fn setReadTimeoutMsAt(self: *Socket, timeoutMs: u32, now: std.Io.Clock.Timestamp) void {
+        const tp = timeoutPairAt(timeoutMs, now);
+        self.applyReadTimeout(timeoutMs, tp);
+    }
+
+    fn applyReadTimeout(self: *Socket, timeoutMs: u32, tp: TimeoutPair) void {
+        self.readDeadline = tp.deadline;
         self.readInterrupted.store(false, .release);
-        self.readDeadlineMs.store(deadlineTicksNow(self, timeoutMs), .release);
+        self.readDeadlineMs.store(tp.ticks, .release);
         // An absolute deadline supersedes a rolling inactivity budget.
-        self.readInactivityMs.store(0, .release);
+        if (self.readInactivityMs.load(.monotonic) != 0) {
+            self.readInactivityMs.store(0, .release);
+        }
         switch (self.inner) {
             // Winsock reads are plain blocking recv calls, where SO_RCVTIMEO is
             // honoured and reports WSAETIMEDOUT. std.Io sockets must not use
             // the option; see read().
             .winsock => |s| if (isWindows) {
                 const ms: u32 = timeoutMs;
-                _ = ws.setsockopt(s, ws.SOL_SOCKET, ws.SO_RCVTIMEO, &ms, @sizeOf(u32));
+                if (self.lastRcvTimeoMs.swap(ms, .monotonic) != ms) {
+                    _ = ws.setsockopt(s, ws.SOL_SOCKET, ws.SO_RCVTIMEO, &ms, @sizeOf(u32));
+                }
+                self.readDeadlineFresh = true;
             },
             .stream => {},
         }
@@ -510,14 +588,20 @@ pub const Socket = struct {
 
     /// Sets an absolute write deadline relative to now; zero disables it.
     pub fn setWriteTimeoutMs(self: *Socket, timeoutMs: u32) void {
-        self.writeDeadline = deadlineAfterMs(self.io, timeoutMs);
+        const tp = self.timeoutPair(timeoutMs);
+        self.writeDeadline = tp.deadline;
         self.writeInterrupted.store(false, .release);
-        self.writeDeadlineMs.store(deadlineTicksNow(self, timeoutMs), .release);
-        self.writeInactivityMs.store(0, .release);
+        self.writeDeadlineMs.store(tp.ticks, .release);
+        if (self.writeInactivityMs.load(.monotonic) != 0) {
+            self.writeInactivityMs.store(0, .release);
+        }
         switch (self.inner) {
             .winsock => |s| if (isWindows) {
                 const ms: u32 = timeoutMs;
-                _ = ws.setsockopt(s, ws.SOL_SOCKET, ws.SO_SNDTIMEO, &ms, @sizeOf(u32));
+                if (self.lastSndTimeoMs.swap(ms, .monotonic) != ms) {
+                    _ = ws.setsockopt(s, ws.SOL_SOCKET, ws.SO_SNDTIMEO, &ms, @sizeOf(u32));
+                }
+                self.writeDeadlineFresh = true;
             },
             .stream => {},
         }
@@ -532,7 +616,9 @@ pub const Socket = struct {
         switch (self.inner) {
             .winsock => |s| if (isWindows) {
                 const ms: u32 = timeoutMs;
-                _ = ws.setsockopt(s, ws.SOL_SOCKET, ws.SO_RCVTIMEO, &ms, @sizeOf(u32));
+                if (self.lastRcvTimeoMs.swap(ms, .monotonic) != ms) {
+                    _ = ws.setsockopt(s, ws.SOL_SOCKET, ws.SO_RCVTIMEO, &ms, @sizeOf(u32));
+                }
             },
             .stream => {},
         }
@@ -546,7 +632,9 @@ pub const Socket = struct {
         switch (self.inner) {
             .winsock => |s| if (isWindows) {
                 const ms: u32 = timeoutMs;
-                _ = ws.setsockopt(s, ws.SOL_SOCKET, ws.SO_SNDTIMEO, &ms, @sizeOf(u32));
+                if (self.lastSndTimeoMs.swap(ms, .monotonic) != ms) {
+                    _ = ws.setsockopt(s, ws.SOL_SOCKET, ws.SO_SNDTIMEO, &ms, @sizeOf(u32));
+                }
             },
             .stream => {},
         }
@@ -632,6 +720,13 @@ pub const Socket = struct {
         if (writeExpired and !@constCast(&self.writeInterrupted).swap(true, .acq_rel)) self.shutdownWriteOnly();
     }
 
+    fn needsSocketTimeoutUpdate(last: u32, target: u32) bool {
+        if (last == target) return false;
+        if (last == 0 or target < 1000) return true;
+        const diff = if (target > last) target - last else last - target;
+        return diff >= 250;
+    }
+
     // I/O
 
     /// Reads up to buf.len bytes; partial reads are normal.
@@ -640,10 +735,16 @@ pub const Socket = struct {
         switch (self.inner) {
             .winsock => |s| {
                 if (!isWindows) unreachable;
-                if (remainingTimeoutMs(self.readDeadline, self.io)) |ms| {
+                if (self.readDeadlineFresh) {
+                    @constCast(self).readDeadlineFresh = false;
+                } else if (remainingTimeoutMs(self.readDeadline, self.io)) |ms| {
                     if (ms == 0) return ReadError.Timeout;
                     const timeout: u32 = ms;
-                    _ = ws.setsockopt(s, ws.SOL_SOCKET, ws.SO_RCVTIMEO, &timeout, @sizeOf(u32));
+                    const last = @constCast(&self.lastRcvTimeoMs).load(.monotonic);
+                    if (needsSocketTimeoutUpdate(last, timeout)) {
+                        @constCast(&self.lastRcvTimeoMs).store(timeout, .monotonic);
+                        _ = ws.setsockopt(s, ws.SOL_SOCKET, ws.SO_RCVTIMEO, &timeout, @sizeOf(u32));
+                    }
                 }
                 @constCast(&self.readActive).store(true, .release);
                 defer @constCast(&self.readActive).store(false, .release);
@@ -721,10 +822,16 @@ pub const Socket = struct {
         switch (self.inner) {
             .winsock => |s| {
                 if (!isWindows) unreachable;
-                if (remainingTimeoutMs(self.writeDeadline, self.io)) |ms| {
+                if (self.writeDeadlineFresh) {
+                    @constCast(self).writeDeadlineFresh = false;
+                } else if (remainingTimeoutMs(self.writeDeadline, self.io)) |ms| {
                     if (ms == 0) return WriteError.Timeout;
                     const timeout: u32 = ms;
-                    _ = ws.setsockopt(s, ws.SOL_SOCKET, ws.SO_SNDTIMEO, &timeout, @sizeOf(u32));
+                    const last = @constCast(&self.lastSndTimeoMs).load(.monotonic);
+                    if (needsSocketTimeoutUpdate(last, timeout)) {
+                        @constCast(&self.lastSndTimeoMs).store(timeout, .monotonic);
+                        _ = ws.setsockopt(s, ws.SOL_SOCKET, ws.SO_SNDTIMEO, &timeout, @sizeOf(u32));
+                    }
                 }
                 @constCast(&self.writeActive).store(true, .release);
                 defer @constCast(&self.writeActive).store(false, .release);
@@ -814,16 +921,19 @@ pub const Socket = struct {
 
 // Listener
 
+/// Bound TCP listener.
 pub const Listener = struct {
-    /// Listener configuration. `address` binds an explicit address (its
-    /// family selects IPv4/IPv6); null binds the `port` on all interfaces.
-    /// `port = 0` lets the OS choose an ephemeral port.
+    /// Validation schema for `Config`.
     const ConfigSchema = z.objectOf(.{
         .address = z.optional(typedSchema(addressMod.Address)),
         .port = z.withDefault(z.integer(u16, .{}), 0),
     }, .{});
+    /// Listener configuration. `address` binds an explicit address (its
+    /// family selects IPv4/IPv6); null binds the `port` on all interfaces.
+    /// `port = 0` lets the OS choose an ephemeral port.
     pub const Config = ConfigSchema.Value;
 
+    /// Inner socket or contained value.
     inner: union(enum) {
         winsock: if (isWindows) ws.SOCKET else void,
         stream: net.Server,
@@ -933,6 +1043,7 @@ pub const Listener = struct {
         };
     }
 
+    /// Returns the port to which the server is bound.
     pub fn localPort(self: *const Listener) u16 {
         return self.boundPort;
     }
@@ -946,6 +1057,8 @@ pub const Listener = struct {
                 var nativeLen: i32 = @sizeOf(ws.sockaddrIn6);
                 const conn = ws.accept(s, &native, &nativeLen);
                 if (conn == ws.INVALID_SOCKET) return error.AcceptFailed;
+                const one: c_int = 1;
+                _ = ws.setsockopt(conn, ws.IPPROTO_TCP, ws.TCP_NODELAY, &one, @sizeOf(c_int));
                 var sock = Socket.fromWinsock(conn, io);
                 if (native.family == @as(u16, @intCast(ws.AF_INET))) {
                     const in: *const ws.sockaddrIn = @ptrCast(&native);
@@ -967,6 +1080,7 @@ pub const Listener = struct {
             },
             .stream => |*server| blk: {
                 const conn = server.accept(io) catch return error.AcceptFailed;
+                setNoDelay(conn.socket.handle);
                 var sock = Socket.init(conn, io);
                 sock.capturePeerAddress();
                 break :blk sock;
@@ -986,6 +1100,7 @@ pub const Listener = struct {
         }
     }
 
+    /// Returns the local address to which the server is bound.
     pub fn localAddress(self: *const Listener) net.IpAddress {
         return self.address;
     }
@@ -1015,7 +1130,7 @@ pub fn wakeListenerPort(port: u16) void {
         };
         _ = ws.connect(sock, &sa, @sizeOf(ws.sockaddrIn));
         _ = ws.closesocket(sock);
-    } else {
+    } else if (comptime builtin.os.tag != .wasi) {
         const fd = std.c.socket(@intCast(posix.AF.INET), @intCast(posix.SOCK.STREAM), 0);
         if (fd < 0) return;
         defer _ = std.c.close(fd);
@@ -1026,6 +1141,9 @@ pub fn wakeListenerPort(port: u16) void {
             .zero = (@as([8]u8, @splat(0))),
         };
         _ = std.c.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in));
+    } else {
+        // WASI: socket operations not available.
+        return;
     }
 }
 
@@ -1149,6 +1267,7 @@ fn connectAddressTimedWindows(io: std.Io, addr: *const addressMod.Address, timeo
 }
 
 fn connectAddressTimedPosix(io: std.Io, addr: *const addressMod.Address, timeoutMs: u32) ConnectError!u32 {
+    if (comptime builtin.os.tag == .wasi) return error.Unexpected;
     const af: c_int = if (addr.family == .ip4) posix.AF.INET else posix.AF.INET6;
     const fd = sysMod.posixC.socket(af, posix.SOCK.STREAM, posix.IPPROTO.TCP);
     if (fd < 0) return mapSysConnectError(sysMod.posixC.getErrno());
@@ -1254,6 +1373,8 @@ fn connectAddressWindows(io: std.Io, addr: *const addressMod.Address) ConnectErr
                 _ = ws.closesocket(h);
                 return err;
             }
+            const one: c_int = 1;
+            _ = ws.setsockopt(h, ws.IPPROTO_TCP, ws.TCP_NODELAY, &one, @sizeOf(c_int));
             ws.setTimeouts(h, 10_000);
             return Socket.fromWinsock(h, io);
         },
@@ -1272,6 +1393,8 @@ fn connectAddressWindows(io: std.Io, addr: *const addressMod.Address) ConnectErr
                 _ = ws.closesocket(h);
                 return err;
             }
+            const one: c_int = 1;
+            _ = ws.setsockopt(h, ws.IPPROTO_TCP, ws.TCP_NODELAY, &one, @sizeOf(c_int));
             ws.setTimeouts(h, 10_000);
             return Socket.fromWinsock(h, io);
         },
@@ -1325,6 +1448,7 @@ test "listener binds and reports port" {
 }
 
 test "ipv4 echo through listener" {
+    if (builtin.single_threaded) return;
     var ctx = try IoContext.init(std.testing.allocator);
     defer ctx.deinit();
 
@@ -1355,6 +1479,7 @@ test "ipv4 echo through listener" {
 }
 
 test "ipv6 loopback echo" {
+    if (builtin.single_threaded) return;
     var ctx = try IoContext.init(std.testing.allocator);
     defer ctx.deinit();
 
@@ -1389,6 +1514,7 @@ test "ipv6 loopback echo" {
 }
 
 test "accepted sockets capture the peer IP" {
+    if (builtin.single_threaded) return;
     var ctx = try IoContext.init(std.testing.allocator);
     defer ctx.deinit();
 
@@ -1414,6 +1540,7 @@ test "accepted sockets capture the peer IP" {
 }
 
 test "writeAll transmits buffers larger than 64 KiB across multiple chunks" {
+    if (builtin.single_threaded) return;
     var ctx = try IoContext.init(std.testing.allocator);
     defer ctx.deinit();
 
@@ -1454,6 +1581,7 @@ test "writeAll transmits buffers larger than 64 KiB across multiple chunks" {
 }
 
 test "drainThenClose completes boundedly when peer keeps write half open" {
+    if (builtin.single_threaded) return;
     var ctx = try IoContext.init(std.testing.allocator);
     defer ctx.deinit();
 

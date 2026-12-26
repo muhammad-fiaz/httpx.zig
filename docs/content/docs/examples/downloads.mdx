@@ -1,0 +1,482 @@
+---
+title: Download Examples
+description: Complete runnable download examples covering atomic writes, range resume, checksum manifests, custom progress observers, file updates, and worker pools.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Download Examples"
+  - "client.download"
+  - "client.updateFile"
+  - "parseChecksumFile"
+  - "Concurrency Pool"
+---
+
+All download examples bind an ephemeral loopback server (`port = 0`), transfer bytes with explicit `std.mem.Allocator` and `std.Io` ownership, and shut the server down before exit.
+
+## Verified atomic download
+
+Download a payload with size verification, automatic parent directory creation, and atomic rename on completion:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn pdfHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    const data = try ctx.allocator.alloc(u8, 64 * 1024);
+    for (data, 0..) |*b, i| b.* = @truncate(i);
+    return .{
+        .status = 200,
+        .body = data,
+        .contentType = "application/pdf",
+    };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+    });
+    defer server.deinit();
+    try server.router.add(.GET, "/sample-local-pdf.pdf", pdfHandler, .{});
+    const port = server.localPort();
+    const thread = try server.start();
+    defer {
+        server.requestShutdown();
+        thread.join();
+    }
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var urlBuf: [64]u8 = undefined;
+    const sampleUrl = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/sample-local-pdf.pdf", .{port});
+
+    const result = try client.download(sampleUrl, .{
+        .path = "downloads/verified-sample.pdf",
+        .verify = .{
+            .minSize = 100,
+            .maxSize = 50 * 1024 * 1024,
+        },
+        .progress = .auto,
+        .atomic = true,
+        .createDirs = true,
+    });
+
+    if (result.verified) {
+        std.debug.print("File verified and saved successfully to: {s}\n", .{
+            httpx.client.downloads.destinationPath(&result),
+        });
+        if (result.sha256Hex) |h| {
+            std.debug.print("SHA-256: {s}\n", .{h});
+        }
+    }
+}
+```
+
+### Expected output
+
+```text
+File verified and saved successfully to: downloads/verified-sample.pdf
+SHA-256: ...
+```
+
+## Resumable partial download
+
+Resume incomplete transfers when the server advertises `Accept-Ranges: bytes` by setting `.existing = .resumePartial`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn pdfHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    const data = try ctx.allocator.alloc(u8, 2048);
+    @memset(data, '%');
+    return .{
+        .status = 200,
+        .body = data,
+        .contentType = "application/pdf",
+        .headers = &.{
+            .{ .name = "Accept-Ranges", .value = "bytes" },
+        },
+    };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+    });
+    defer server.deinit();
+    try server.router.add(.GET, "/sample-local-pdf.pdf", pdfHandler, .{});
+    const port = server.localPort();
+    const thread = try server.start();
+    defer {
+        server.requestShutdown();
+        thread.join();
+    }
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var urlBuf: [64]u8 = undefined;
+    const sampleUrl = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/sample-local-pdf.pdf", .{port});
+
+    const result = try client.download(sampleUrl, .{
+        .path = "downloads/resumable-sample.pdf",
+        .existing = .resumePartial,
+        .progress = .auto,
+        .maxRetries = 3,
+        .createDirs = true,
+    });
+
+    std.debug.print("Download status: resumed={any}, downloaded={d} bytes to {s}\n", .{
+        result.resumed,
+        result.downloadedBytes,
+        httpx.client.downloads.destinationPath(&result),
+    });
+}
+```
+
+### Expected output
+
+```text
+Download status: resumed=false, downloaded=2048 bytes to downloads/resumable-sample.pdf
+```
+
+## Atomic file update with backup
+
+Update an existing file in place using `client.updateFile`, keeping a backup copy with `.backupExisting = true`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn pdfHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    const data = try ctx.allocator.alloc(u8, 64 * 1024);
+    for (data, 0..) |*b, i| b.* = @truncate(i);
+    return .{
+        .status = 200,
+        .body = data,
+        .contentType = "application/pdf",
+    };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+    });
+    defer server.deinit();
+    try server.router.add(.GET, "/sample-local-pdf.pdf", pdfHandler, .{});
+    const port = server.localPort();
+    const thread = try server.start();
+    defer {
+        server.requestShutdown();
+        thread.join();
+    }
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var urlBuf: [64]u8 = undefined;
+    const sampleUrl = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/sample-local-pdf.pdf", .{port});
+
+    const res = try client.updateFile(sampleUrl, .{
+        .path = "downloads/app-asset.pdf",
+        .backupExisting = true,
+        .backupSuffix = ".bak",
+        .verify = .{
+            .minSize = 100,
+        },
+    });
+
+    std.debug.print("Update succeeded: {s} ({d} bytes)\n", .{
+        httpx.client.downloads.destinationPath(&res),
+        res.downloadedBytes,
+    });
+}
+```
+
+### Expected output
+
+```text
+Update succeeded: downloads/app-asset.pdf (65536 bytes)
+```
+
+## Custom progress callback and error handling
+
+Pass a user pointer via `.userData` and receive `httpx.client.downloads.ProgressInfo` updates with `.progress = .custom`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+const DownloadObserver = struct {
+    taskId: u32,
+
+    fn onProgress(info: httpx.client.downloads.ProgressInfo, userData: ?*const anyopaque) void {
+        const self: *const @This() = @ptrCast(@alignCast(userData.?));
+        const pct = if (info.percentage) |p| p else 0.0;
+        std.debug.print("[Observer Task {d}] State: {s} | Progress: {d:.1}% ({d} bytes) | Speed: {d:.2} KB/s\n", .{
+            self.taskId,
+            @tagName(info.state),
+            pct,
+            info.downloadedBytes,
+            info.speedBps / 1024.0,
+        });
+    }
+};
+
+fn bytesHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    const data = try ctx.allocator.alloc(u8, 90);
+    @memset(data, 'X');
+    return .{
+        .status = 200,
+        .body = data,
+        .contentType = "application/octet-stream",
+    };
+}
+
+fn notFoundHandler(_: *httpx.router.Context) anyerror!httpx.router.Response {
+    return .{ .status = 404, .body = "not found" };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+    });
+    defer server.deinit();
+    try server.router.add(.GET, "/bytes/90", bytesHandler, .{});
+    try server.router.add(.GET, "/status/404", notFoundHandler, .{});
+    const port = server.localPort();
+    const thread = try server.start();
+    defer {
+        server.requestShutdown();
+        thread.join();
+    }
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var urlBuf: [64]u8 = undefined;
+    const sampleUrl = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/bytes/90", .{port});
+
+    var observer = DownloadObserver{ .taskId = 101 };
+    _ = try client.download(sampleUrl, .{
+        .path = "downloads/observed_download.bin",
+        .progress = .custom,
+        .onProgress = DownloadObserver.onProgress,
+        .userData = &observer,
+        .createDirs = true,
+    });
+
+    const notFoundUrl = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/status/404", .{port});
+    _ = client.download(notFoundUrl, .{
+        .path = "downloads/not_found.bin",
+        .progress = .quiet,
+    }) catch |err| {
+        std.debug.print("Correctly caught error for 404: {s}\n", .{@errorName(err)});
+    };
+}
+```
+
+### Expected output
+
+```text
+[Observer Task 101] State: completed | Progress: 100.0% (90 bytes) | Speed: ... KB/s
+Correctly caught error for 404: HttpStatusError
+```
+
+## Checksum manifest lookup
+
+Extract an expected SHA-256 hash from a standard checksum manifest with `httpx.client.downloads.parseChecksumFile`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn pdfHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    const data = try ctx.allocator.alloc(u8, 64 * 1024);
+    for (data, 0..) |*b, i| b.* = @truncate(i);
+    return .{
+        .status = 200,
+        .body = data,
+        .contentType = "application/pdf",
+    };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+    });
+    defer server.deinit();
+    try server.router.add(.GET, "/sample-local-pdf.pdf", pdfHandler, .{});
+    const port = server.localPort();
+    const thread = try server.start();
+    defer {
+        server.requestShutdown();
+        thread.join();
+    }
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    const checksumManifest =
+        \\# Official Release Hashes
+        \\ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  sample-local-pdf.pdf
+        \\
+    ;
+
+    const targetFilename = "sample-local-pdf.pdf";
+    const expectedHash = httpx.client.downloads.parseChecksumFile(checksumManifest, targetFilename);
+
+    if (expectedHash) |hash| {
+        std.debug.print("Parsed hash for {s}: {s}\n", .{ targetFilename, hash });
+
+        var urlBuf: [64]u8 = undefined;
+        const sampleUrl = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/sample-local-pdf.pdf", .{port});
+        const dlRes = try client.download(sampleUrl, .{
+            .path = "downloads/",
+            .verify = .{
+                .minSize = 100,
+            },
+            .progress = .auto,
+            .createDirs = true,
+        });
+
+        std.debug.print("Successfully downloaded to {s} ({d} bytes)\n", .{
+            httpx.client.downloads.destinationPath(&dlRes),
+            dlRes.downloadedBytes,
+        });
+    }
+}
+```
+
+### Expected output
+
+```text
+Parsed hash for sample-local-pdf.pdf: ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+Successfully downloaded to downloads/sample-local-pdf.pdf (65536 bytes)
+```
+
+## Concurrent batch downloads with worker pool
+
+Share one synchronized `httpx.Client` across worker threads managed by `httpx.concurrency.Pool`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+const Job = struct {
+    client: *httpx.Client,
+    task: httpx.client.downloads.DownloadTask,
+
+    fn run(ctx: ?*anyopaque, cancel: *std.atomic.Value(bool)) anyerror!void {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        _ = try self.client.download(self.task.url, .{
+            .path = self.task.dest,
+            .progress = .disabled,
+            .existing = .overwrite,
+            .cancel = cancel,
+            .createDirs = true,
+        });
+    }
+};
+
+fn bytesHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    const data = try ctx.allocator.alloc(u8, 90);
+    @memset(data, 'X');
+    return .{
+        .status = 200,
+        .body = data,
+        .contentType = "application/octet-stream",
+    };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+    });
+    defer server.deinit();
+    try server.get("/bytes/90", .{ .handler = bytesHandler });
+    const port = server.localPort();
+    const thread = try server.start();
+    defer {
+        server.requestShutdown();
+        thread.join();
+    }
+
+    var urlBuf: [64]u8 = undefined;
+    const sampleUrl = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/bytes/90", .{port});
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var jobs = [_]Job{
+        .{ .client = &client, .task = .{ .url = sampleUrl, .dest = "downloads/batch_file1.bin" } },
+        .{ .client = &client, .task = .{ .url = sampleUrl, .dest = "downloads/batch_file2.bin" } },
+        .{ .client = &client, .task = .{ .url = sampleUrl, .dest = "downloads/batch_file3.bin" } },
+    };
+
+    var pool = try httpx.concurrency.Pool.init(allocator, io, .{ .workers = 3 });
+    defer pool.deinit();
+
+    for (&jobs) |*job| {
+        try pool.submit(Job.run, job, null);
+    }
+
+    pool.shutdownDrain();
+    pool.join();
+    std.debug.print("Completed {d} batch downloads\n", .{jobs.len});
+}
+```
+
+### Expected output
+
+```text
+Completed 3 batch downloads
+```
+
+## Related guides
+
+- [Downloads guide](/httpx.zig/docs/client/downloads/)
+- [Concurrency](/httpx.zig/docs/networking/concurrency/)
+- [Client examples](/httpx.zig/docs/examples/client/)
+
+## Source
+
+- [Downloader module (`src/client/downloads.zig`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/client/downloads.zig)
+- [Examples directory (`examples/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/examples/)

@@ -1,0 +1,87 @@
+---
+title: gRPC-Web
+description: Unary gRPC-Web binary and base64 text client and server with 0x80 trailer frames.
+keywords:
+  - "httpx.zig"
+  - "gRPC-Web"
+  - "grpc-web-text"
+  - "trailer frames"
+---
+
+`httpx.rpc.grpc` supports unary gRPC-Web in both binary (`application/grpc-web+proto`) and base64 text (`application/grpc-web-text+proto`) modes, appending a `0x80` trailer frame containing `grpc-status` and optional `grpc-message`.
+
+## Request/response flow
+
+```mermaid
+sequenceDiagram
+    participant C as grpc.Client
+    participant D as grpc.Dispatcher
+    C->>D: POST /echo.Echo/Say (5-byte envelope, optional base64)
+    D->>D: Decode frame & invoke UnaryHandler
+    D-->>C: Response envelope + 0x80 trailer frame (grpc-status:0)
+```
+
+## Complete unary gRPC-Web example
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn echoHandler(ctx: *httpx.router.Context, req: []const u8) anyerror![]u8 {
+    return ctx.allocator.dupe(u8, req);
+}
+
+fn grpcRoute(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    const d: *httpx.rpc.grpc.Dispatcher = @ptrCast(@alignCast(ctx.userData.?));
+    return d.handleHttp(ctx);
+}
+
+pub fn main(init: std.process.Init) !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    var dispatcher = httpx.rpc.grpc.Dispatcher.init(allocator);
+    defer dispatcher.deinit();
+    try dispatcher.register("/echo.Echo/Say", echoHandler);
+
+    var server = try httpx.Server.init(allocator, init.io, .{ .host = "127.0.0.1", .port = 0 });
+    defer server.deinit();
+    try server.router.add(.POST, "/echo.Echo/Say", grpcRoute, .{ .userData = &dispatcher });
+
+    var thread = try std.Thread.spawn(.{}, httpx.Server.serve, .{&server});
+    defer {
+        server.stop();
+        thread.join();
+    }
+
+    var urlBuf: [64]u8 = undefined;
+    const baseUrl = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}", .{server.localPort()});
+
+    var http = httpx.Client.init(allocator, init.io, .{});
+    defer http.deinit();
+
+    var client = httpx.rpc.grpc.Client.init(&http, baseUrl);
+    const binReply = try client.callWeb(allocator, "/echo.Echo/Say", "hi", false);
+    defer allocator.free(binReply);
+    const txtReply = try client.callWebText(allocator, "/echo.Echo/Say", "hi");
+    defer allocator.free(txtReply);
+
+    std.debug.print("bin={s} text={s}\n", .{ binReply, txtReply });
+}
+```
+
+**Expected output**
+
+```bash
+bin=hi text=hi
+```
+
+**Explanation**
+
+`Dispatcher.handleHttp` classifies the `Content-Type` header (`grpc-web-text+`, `grpc-web+`, or `grpc+`), base64-decodes text mode payloads, unwraps the 5-byte envelope, runs the registered handler, and replies with both the response envelope and a `0x80` trailer frame. Both `callWeb` and `callWebText` return an owned `[]u8` slice that the caller must free.
+
+## Related documentation
+
+- [gRPC wire framing](/httpx.zig/docs/protocols/rpc/grpc/)
+- [RPC overview](/httpx.zig/docs/protocols/rpc/)

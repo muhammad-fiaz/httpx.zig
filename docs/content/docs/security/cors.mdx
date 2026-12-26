@@ -1,0 +1,64 @@
+---
+title: CORS Policy
+description: Enable cross-origin preflight handling with httpx.middleware.cors or enforce strict origin allowlists with CorsConfig.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "CORS"
+  - "corsMiddleware"
+  - "CorsConfig"
+  - "corsIsSafe"
+  - "isOriginAllowed"
+---
+
+`httpx.middleware.cors` (`corsMiddleware`) is deny-by-default: it allows no cross-origin access until a policy is supplied. Use `httpx.middleware.corsConfig` (`corsMiddlewareConfig`) with a `CorsConfig` origin allowlist. Allowed `OPTIONS` preflights return `204 No Content` with the configured methods and headers; disallowed preflights return `403` and handlers are not invoked. Responses include `Vary` as required by caching rules. Origins that use a trailing `:*` wildcard accept digits only.
+
+## Origin validation example
+
+```zig
+const cors = httpx.middleware.CorsConfig{
+    .allowedOrigins = &.{ "https://example.com", "http://localhost:*" },
+    .allowedOriginPatterns = &.{"^https://app-[0-9]+\\.example\\.com$"},
+    .allowedMethods = &.{ "GET", "POST" },
+    .allowedHeaders = &.{ "Content-Type", "Authorization" },
+    .allowCredentials = true,
+    .maxAgeSeconds = 600,
+};
+
+const safe = httpx.middleware.corsIsSafe(cors);
+const allowed = httpx.middleware.isOriginAllowed(cors, origin)
+    or httpx.middleware.isOriginAllowedAlloc(cors, allocator, origin);
+```
+
+```text
+safe=true
+allowed("https://example.com")=true
+```
+
+`corsIsSafe(cors)` returns `false` if `allowAllOrigins = true` and `allowCredentials = true`, or if an entry in `allowedOrigins` contains a `*` wildcard while `allowCredentials = true`. Wildcard origins with credentials are also rejected at request time.
+
+```zig
+try server.use(struct {
+    fn mw(ctx: *httpx.router.Context, next: httpx.router.NextFn) anyerror!httpx.router.Response {
+        return httpx.middleware.corsConfig(ctx, next, .{
+            .allowedOrigins = &.{"https://example.com"},
+            .allowedMethods = &.{ "GET", "POST" },
+            .allowedHeaders = &.{ "Content-Type", "Authorization" },
+        });
+    }
+}.mw);
+```
+
+## Configuration
+
+<auto-type-table path="../../../src/lib/schemas/web.ts" name="CorsConfig" />
+
+## Next steps
+
+- [CSRF Protection](/httpx.zig/docs/security/csrf/)
+- [Security Headers (Helmet)](/httpx.zig/docs/security/headers/)
+- [Rate Limiting](/httpx.zig/docs/security/rate-limiting/)
+
+## Source
+
+- [Security middleware (`src/web/http/middleware/security.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/web/http/middleware/security.zig)

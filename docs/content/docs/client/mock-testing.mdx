@@ -1,0 +1,84 @@
+---
+title: Mock Testing & Recording
+description: In-memory HTTP request recording, FIFO replay queues, and stubbed mock transports in httpx.testing.mock.
+keywords:
+  - "httpx.zig"
+  - "mock transport"
+  - "request recording"
+  - "replay"
+  - "testing"
+---
+
+`httpx.testing.mock` provides deterministic, socket-free HTTP testing helpers using only a caller-provided `std.mem.Allocator` (no `std.Io` or global state).
+
+## Types
+
+- `Recorder`: records `(method, url, requestBody, status, responseBody)` exchanges (`init`, `deinit`, `record`, `entries`, `count`, `clear`).
+- `MockTransport`: dispatches simulated requests against a FIFO replay queue first, then exact `(method, url)` stubs, recording every exchange automatically (`init`, `deinit`, `stub`, `enqueueReplay`, `loadReplayFrom`, `dispatch`). Returns `error.UnmatchedRequest` on misses.
+
+### `Stub` fields
+
+<auto-type-table path="../../../src/lib/schemas/core.ts" name="MockStub" />
+
+### `Reply` fields
+
+<auto-type-table path="../../../src/lib/schemas/core.ts" name="MockReply" />
+
+## Complete example
+
+Stub a `GET` endpoint, verify automatic recording, and replay a recorded exchange from a `Recorder` into a second `MockTransport`.
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    var mock = httpx.testing.mock.MockTransport.init(allocator);
+    defer mock.deinit();
+
+    try mock.stub(.GET, "https://example.test/ok", 200, "{\"ok\":true}", "application/json");
+    const reply = try mock.dispatch(.GET, "https://example.test/ok", "");
+
+    var recorder = httpx.testing.mock.Recorder.init(allocator);
+    defer recorder.deinit();
+    try recorder.record(.GET, "https://example.test/item", "", 200, "cached");
+
+    var replay = httpx.testing.mock.MockTransport.init(allocator);
+    defer replay.deinit();
+    try replay.loadReplayFrom(&recorder);
+
+    const replayed = try replay.dispatch(.GET, "https://example.test/item", "");
+    std.debug.print("status={d} body={s} recorded={d} replay={s}\n", .{
+        reply.status,
+        reply.body,
+        mock.recorder.count(),
+        replayed.body,
+    });
+}
+```
+
+**Expected output**
+
+```bash
+status=200 body={"ok":true} recorded=1 replay=cached
+```
+
+**Explanation**
+
+`mock.stub()` stores an owned copy of the URL, body, and content type. `mock.dispatch()` checks the FIFO replay queue before exact `(method, url)` stubs, records the exchange into `mock.recorder`, and returns a borrowed `Reply`. `replay.loadReplayFrom(&recorder)` queues recorded entries in order so subsequent `dispatch()` calls play them back deterministically without network access.
+
+## Error handling, ownership, and cleanup
+
+- `dispatch()` returns `error.UnmatchedRequest` when neither the replay queue nor any stub matches `(method, url)`.
+- `Reply.body` and `Reply.contentType` borrow memory owned by `MockTransport` and remain valid until `deinit()`.
+- Always call `defer mock.deinit()` and `defer recorder.deinit()` to free duplicated URLs, bodies, and headers.
+
+## Related documentation
+
+- [Client overview](/httpx.zig/docs/client/)
+- [Server API reference](/httpx.zig/docs/api/server/)
+- Source: [`src/testing/mock.zig`](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/testing/mock.zig)

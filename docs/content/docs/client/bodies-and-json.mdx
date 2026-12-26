@@ -1,0 +1,117 @@
+---
+title: Bodies and JSON
+description: Send JSON, text, form-encoded, and raw bodies, and decode typed JSON responses.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Bodies and JSON"
+  - "client"
+  - "std.json"
+  - "error.InvalidRequestOptions"
+  - "jsonAlloc"
+  - "common.json.Value"
+  - "BodySource"
+---
+
+## JSON request body
+
+Set `.json` to any value that `std.json` can serialize. The client serializes the value and sets `Content-Type: application/json` unless you provide an explicit content type.
+
+```zig
+const Payload = struct {
+    name: []const u8,
+    role: []const u8,
+    active: bool = true,
+};
+
+var res = try client.post("https://example.com/users", .{
+    .json = Payload{ .name = "Alice", .role = "developer" },
+});
+defer res.deinit();
+```
+
+## Text and raw bytes
+
+```zig
+var textRes = try client.post("https://example.com/echo", .{
+    .text = "hello world",
+    .contentType = "text/plain; charset=utf-8",
+});
+defer textRes.deinit();
+
+var rawRes = try client.put("https://example.com/blob", .{
+    .body = &[_]u8{ 0xde, 0xad, 0xbe, 0xef },
+    .contentType = "application/octet-stream",
+});
+defer rawRes.deinit();
+```
+
+## URL-encoded forms
+
+```zig
+var formRes = try client.post("https://example.com/login", .{
+    .form = .{
+        .username = "alice",
+        .password = "secret",
+    },
+});
+defer formRes.deinit();
+```
+
+The client encodes the fields as `application/x-www-form-urlencoded`. Use [multipart](/httpx.zig/docs/client/multipart-and-streaming/) when you need file uploads or binary parts.
+
+## Mutually exclusive body options
+
+Only one of `.json`, `.text`, `.form`, `.multipart`, or `.body` may be present on a request. Supplying more than one returns `error.InvalidRequestOptions`.
+
+## Decoding JSON responses
+
+`res.json(T)` decodes the response body into `T` using the response's internal arena. The result is valid until `res.deinit()`.
+
+```zig
+const User = struct {
+    id: u64,
+    name: []const u8,
+    email: []const u8,
+};
+
+var res = try client.get("https://example.com/users/1", .{});
+defer res.deinit();
+
+const user = try res.json(User);
+std.debug.print("{s} <{s}>\n", .{ user.name, user.email });
+```
+
+For parsed values that must outlive the response, use `jsonAlloc`:
+
+```zig
+var parsed = try res.jsonAlloc(User, allocator);
+defer parsed.deinit();
+
+const name = try allocator.dupe(u8, parsed.value.name);
+defer allocator.free(name);
+```
+
+## Dynamic JSON
+
+Use `res.jsonValue()` when the schema is unknown at compile time. It returns `common.json.Value` backed by the response arena.
+
+```zig
+const value = try res.jsonValue();
+std.debug.print("{s}\n", .{value});
+```
+
+## Streaming request bodies
+
+For large payloads, pass a streaming `BodySource` via `.body` instead of buffering the entire payload in memory. `SliceReader` and `CallbackReader` are exported from `httpx.Client` as building blocks. See [Multipart and streaming](/httpx.zig/docs/client/multipart-and-streaming/).
+
+## Next steps
+
+- [Multipart and streaming](/httpx.zig/docs/client/multipart-and-streaming/)
+- [Responses](/httpx.zig/docs/client/responses/)
+- [GraphQL client](/httpx.zig/docs/client/graphql-client/)
+
+## Source
+
+- [HTTP client (`src/client/http/core.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/core.zig)
+- [Request builder (`src/client/http/request.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/request.zig)

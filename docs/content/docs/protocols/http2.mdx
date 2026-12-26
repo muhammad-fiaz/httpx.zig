@@ -1,0 +1,100 @@
+---
+title: HTTP/2
+description: Multiplexed HTTP/2 with HPACK compression, flow control, ALPN over TLS, h2c, and batch multiplexing.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "HTTP/2"
+  - "protocols"
+  - "WINDOW_UPDATE"
+  - "BatchResult"
+  - "serveTlsConnection"
+  - "serveConnection"
+  - "serveStream"
+---
+
+The HTTP/2 engine implements RFC 9113 for client and server. It is available as `httpx.http2` and is used automatically when HTTP/2 is enabled and negotiated.
+
+## Enabling HTTP/2
+
+Client:
+
+```zig
+var client = httpx.Client.init(allocator, io, .{
+    .http2 = true,
+});
+defer client.deinit();
+
+var res = try client.get("https://example.com/", .{});
+defer res.deinit();
+```
+
+Server:
+
+```zig
+var server = try httpx.Server.init(allocator, io, .{
+    .host = "0.0.0.0",
+    .port = 8080,
+    .protocols = .{
+        .http2 = true,
+    },
+});
+defer server.deinit();
+```
+
+Over TLS, HTTP/2 uses ALPN negotiation (`h2`). Cleartext HTTP/2 (h2c) is supported through the HTTP/1.1 upgrade mechanism and prior-knowledge paths where configured.
+
+```mermaid
+sequenceDiagram
+    participant Client as httpx.http2.Client
+    participant Server as httpx.Server (h2 / h2c)
+    Client->>Server: Preface + SETTINGS (HPACK table, window, max streams)
+    Server-->>Client: SETTINGS + SETTINGS ACK
+    Client->>Server: HEADERS (Stream 1, HPACK) + DATA
+    Client->>Server: HEADERS (Stream 3, HPACK) + DATA
+    Server-->>Client: HEADERS + DATA + WINDOW_UPDATE
+    Client->>Server: GOAWAY (graceful shutdown)
+```
+
+## HTTP/2 `Settings`
+
+<auto-type-table path="../../../src/lib/schemas/protocols.ts" name="Http2Settings" />
+
+## Features
+
+- Stream multiplexing over one connection with per-stream state and flow control.
+- Full HPACK header compression with dynamic table management, including table size updates and eviction.
+- Connection and stream flow-control windows with `WINDOW_UPDATE` handling.
+- Frame handling: DATA, HEADERS, PRIORITY, RST_STREAM, SETTINGS, PING, GOAWAY, WINDOW_UPDATE, CONTINUATION.
+- Stream and connection error handling with protocol error codes and graceful GOAWAY shutdown.
+- Response trailers and large header block continuation.
+- Keep-alive connection reuse through the server and client pools.
+- A `HEAD` response reports the corresponding selected `GET` representation's content coding and length without sending DATA frames ([server response handling](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/server/http/core.zig)).
+- A handler-supplied `Content-Encoding` marks its body as pre-encoded and bypasses automatic response compression.
+
+## Client multiplexing
+
+`client.batch(requests, .{ .httpVersion = .http2 })` multiplexes same-origin requests over a single pooled HTTP/2 connection when retries are disabled. Each request gets its own stream and `BatchResult`. Requests to different origins fall back to individual requests. See [Sending requests](/httpx.zig/docs/client/requests/).
+
+## Limits
+
+The server bounds concurrent streams per connection and header list sizes through HTTP/2 settings and connection limits. Malformed frames, invalid state transitions, and oversized headers close the connection with the appropriate HTTP/2 error code instead of propagating partial state.
+
+## Low-level module
+
+`httpx.http2` includes frame codecs, HPACK encoder/decoder, stream state machine, and transport helpers. The transport module exposes `serveTlsConnection`, `serveConnection`, and `serveStream` helpers for integration and testing.
+
+## Examples
+
+- `examples/protocols/http2.zig`: HTTP/2 (h2c), HPACK compression, and stream multiplexing.
+- `examples/protocols/http2Tls.zig`: HTTP/2 over TLS with ALPN.
+
+## Next steps
+
+- [HTTP/3 and QUIC](/httpx.zig/docs/protocols/http3-and-quic/)
+- [Client connection pooling](/httpx.zig/docs/client/connection-pooling-and-dns/)
+- [TLS](/httpx.zig/docs/protocols/tls/)
+
+## Source
+
+- [Protocol engines (`src/protocols/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/protocols/)

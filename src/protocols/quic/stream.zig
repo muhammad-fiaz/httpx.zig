@@ -9,6 +9,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+/// QUIC stream errors.
 pub const Error = error{
     FlowControlViolation,
     FinalSizeViolation,
@@ -19,6 +20,7 @@ pub const Error = error{
 pub const MAX_BUFFERED_GAPS = 4096;
 pub const ENTRY_OVERHEAD: u64 = 1; // per-byte FC accounting (no HPACK-style overhead)
 
+/// QUIC stream send and receive state.
 pub const Stream = struct {
     allocator: Allocator,
     id: u64,
@@ -44,10 +46,12 @@ pub const Stream = struct {
     pending_head: usize = 0,
 
     // send side
+    /// Send maximum offset. Defaults to `0`.
     sendMaxOffset: u64 = 0, // peer-granted limit
     sentOffset: u64 = 0,
     finQueued: bool = false,
 
+    /// Queued stream data chunk.
     pub const Chunk = struct {
         /// Stream offset of the first live byte.
         offset: u64,
@@ -72,10 +76,12 @@ pub const Stream = struct {
         return self.pending.items.len - self.pending_head;
     }
 
+    /// Creates a new `Stream` from `id`, `bidi`, and `initiator`.
     pub fn init(allocator: Allocator, id: u64, bidi: bool, initiator: bool) Stream {
         return .{ .allocator = allocator, .id = id, .bidi = bidi, .initiator = initiator };
     }
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *Stream) void {
         for (self.pending.items[self.pending_head..]) |c| self.allocator.free(c.data);
         self.pending.deinit(self.allocator);
@@ -241,11 +247,13 @@ pub const Stream = struct {
         self.recvMaxOffset += delta;
     }
 
+    /// Reports whether the stream can accept more incoming data.
     pub fn canReceiveMore(self: *const Stream) bool {
         // Simple half-window policy: grant more once consumed >= 50%.
         return self.maxSeenOffset >= self.recvMaxOffset / 2;
     }
 
+    /// Handles a peer reset of the stream.
     pub fn onReset(self: *Stream, code: u64) void {
         self.resetError = code;
         for (self.pending.items[self.pending_head..]) |c| self.allocator.free(c.data);
@@ -259,6 +267,7 @@ pub const Stream = struct {
         return @min(granted, connAllowance);
     }
 
+    /// Records `n` sent bytes and the final-frame flag on the stream.
     pub fn recordSent(self: *Stream, n: u64, fin: bool) void {
         self.sentOffset += n;
         if (fin) self.finQueued = true;
@@ -267,9 +276,11 @@ pub const Stream = struct {
 
 /// Simple callback sink collecting delivered bytes into an ArrayList.
 pub const CollectSink = struct {
+    /// Owned list.
     list: *std.ArrayList(u8),
     gpa: Allocator,
 
+    /// Invokes the registered stream callback for this batch.
     pub fn call(self: *CollectSink, data: []const u8) !void {
         try self.list.appendSlice(self.gpa, data);
     }
@@ -441,6 +452,7 @@ test "offsetless stream data starts at zero and duplicates are ignored" {
 
     const Sink = struct {
         bytes: usize = 0,
+        /// Invokes the registered stream callback for this batch.
         pub fn call(sinkSelf: *@This(), data: []const u8) !void {
             sinkSelf.bytes += data.len;
         }
@@ -464,6 +476,7 @@ test "a late duplicate without an offset remains at offset zero" {
 
     const Sink = struct {
         bytes: usize = 0,
+        /// Invokes the registered stream callback for this batch.
         pub fn call(sinkSelf: *@This(), data: []const u8) !void {
             sinkSelf.bytes += data.len;
         }

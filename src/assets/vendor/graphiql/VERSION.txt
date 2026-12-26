@@ -1,0 +1,4 @@
+graphiql 6.1.2
+Source: https://registry.npmjs.org/graphiql/-/graphiql-6.1.2.tgz
+Release: https://github.com/graphql/graphiql/releases/tag/graphiql%406.1.2
+License: MIT

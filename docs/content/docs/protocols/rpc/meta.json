@@ -1,0 +1,14 @@
+{
+  "title": "RPC",
+  "description": "Native Zig RPC dispatchers, HTTP clients, and framing codecs under httpx.rpc.",
+  "pages": [
+    "index",
+    "jsonrpc",
+    "grpc",
+    "grpc-web",
+    "connect",
+    "trpc",
+    "xmlrpc",
+    "webtransport"
+  ]
+}

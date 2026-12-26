@@ -23,13 +23,14 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const types = @import("types.zig");
-const syncMod = @import("../common/sync.zig");
+const backends = @import("backends/root.zig");
+const types = backends.types;
+const syncMod = @import("../common/root.zig").sync;
 
 const backend = switch (builtin.os.tag) {
-    .windows => @import("windows.zig"),
-    .linux, .macos, .freebsd, .netbsd, .openbsd, .dragonfly => @import("posix.zig"),
-    else => @import("unsupported.zig"),
+    .windows => backends.windows,
+    .linux, .macos, .freebsd, .netbsd, .openbsd, .dragonfly => backends.posix,
+    else => backends.unsupported,
 };
 
 pub const Kind = types.Kind;
@@ -47,8 +48,10 @@ else if (types.supported)
 else
     &.{};
 
+/// Function type: Notify Fn.
 pub const NotifyFn = *const fn (context: ?*anyopaque, event: Event) void;
 
+/// Signal errors.
 pub const Error = error{
     SignalCapacityExceeded,
     SignalsUnsupported,
@@ -58,6 +61,7 @@ pub const Error = error{
 const maxSubscribers = 32;
 
 const Slot = struct {
+    /// Opaque pointer passed through to callbacks.
     context: ?*anyopaque = null,
     notifyFn: ?NotifyFn = null,
     mask: Mask = .{},
@@ -75,6 +79,7 @@ var running = false;
 var installed = false;
 var activeCount: usize = 0;
 
+/// Handle for an installed signal subscription.
 pub const Subscription = struct {
     slot: *Slot,
 
@@ -226,7 +231,7 @@ test "mask includes only enabled kinds" {
 }
 
 test "multiple subscriptions share one process backend" {
-    if (!supported) return error.SkipZigTest;
+    if (!supported) return;
     const Handler = struct {
         fn notify(_: ?*anyopaque, _: Event) void {}
     };
@@ -239,7 +244,7 @@ test "multiple subscriptions share one process backend" {
 }
 
 test "subscription capacity is bounded and reusable" {
-    if (!supported) return error.SkipZigTest;
+    if (!supported) return;
     const Handler = struct {
         fn notify(_: ?*anyopaque, _: Event) void {}
     };

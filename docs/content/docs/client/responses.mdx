@@ -1,0 +1,74 @@
+---
+title: Responses
+description: Read status, headers, bytes, text, and typed JSON from Response, or consume an incremental ResponseStream.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Responses"
+  - "client"
+  - "status"
+  - "u16"
+  - "body"
+  - "headers"
+  - "void"
+---
+
+Request methods return `httpx.Response` (also exported as `httpx.Client.Response`). A response owns its headers, trailers, buffered body, and parsed JSON arena; call `deinit()` when you are done. Use `trailer(name)` or `trailers` to inspect HTTP/1 and HTTP/2/3 response trailers after the body has been received.
+
+## Response API
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="ResponseApiMethods" />
+
+```zig
+const User = struct {
+    id: u64,
+    name: []const u8,
+    email: []const u8,
+};
+
+var res = try client.get("https://example.com/users/1", .{});
+defer res.deinit();
+
+if (res.status != 200) {
+    std.debug.print("unexpected status {d}\n", .{res.status});
+    return;
+}
+
+const user = try res.json(User);
+std.debug.print("{d} {s} <{s}>\n", .{ user.id, user.name, user.email });
+```
+
+## Status checks
+
+There is no exception mechanism. Check `res.status` directly, or use a helper such as `res.status >= 200 and res.status < 300`.
+
+## ResponseStream
+
+`client.requestStream(url, opts)` returns a `ResponseStream`. HTTP/1 reads the body incrementally; the current HTTP/2 and HTTP/3 adapters buffer the response before exposing the stream interface.
+
+```zig
+var stream = try client.requestStream("https://example.com/events", .{});
+defer stream.deinit();
+
+std.debug.print("{d} {s}\n", .{ stream.status, stream.contentType() });
+if (stream.header("transfer-encoding")) |te| {
+    std.debug.print("encoding: {s}\n", .{te});
+}
+```
+
+`ResponseStream` exposes `status`, `header(name)`, `contentType()`, body reading methods, and `trailers()`. Call `trailers()` after body reads return EOF; the returned slice is borrowed and remains valid until the stream is deinitialized. Use it for large downloads, server-sent events, or when you want to process bytes before the full response arrives. Streaming requests default to `Accept-Encoding: identity`, because streamed bodies are not automatically decompressed. If you explicitly request a content coding, read the encoded bytes and use the `Content-Encoding` response header to decode them.
+
+## Automatic decompression
+
+For buffered `Response` values, when the response is compressed with Gzip, Deflate, Brotli, or Zstd and decoding is available, the client exposes decoded bytes through `bytes()`/`text()`. See [Compression](/httpx.zig/docs/compression/) for codec details.
+
+## Next steps
+
+- [Headers, cookies, and query parameters](/httpx.zig/docs/client/headers-cookies-query/)
+- [Bodies and JSON](/httpx.zig/docs/client/bodies-and-json/)
+- [Multipart and streaming](/httpx.zig/docs/client/multipart-and-streaming/)
+
+## Source
+
+- [HTTP client (`src/client/http/core.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/core.zig)
+- [Request builder (`src/client/http/request.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/request.zig)

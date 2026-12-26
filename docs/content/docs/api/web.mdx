@@ -1,0 +1,73 @@
+---
+title: Web API
+description: REST, OpenAPI helpers, docs UI, GraphQL, WebSocket, SSE, templates, static/SPA, middleware, rate limiter, metrics, and site host.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Web API"
+  - "api"
+  - "Rest"
+  - "init"
+  - "add"
+  - "get"
+  - "post"
+---
+
+The web layer is exported through namespaces on `httpx` and modules under `src/web/`.
+
+## REST and OpenAPI
+
+- `httpx.rest`: `Result(T)`, `Rest` registrar (`init`, `add`, `get`, `post`, `put`, `patch`, `delete`, `head`, `options`), `schemaOf(T)`, `typeSchema(T)`.
+- `httpx.docs`: `Docs.init(allocator, router)`, `docs.mount(comptime cfg)`, `docs.deinit()`.
+
+<auto-type-table path="../../../src/lib/schemas/web.ts" name="RestEndpointOptions" />
+
+<auto-type-table path="../../../src/lib/schemas/web.ts" name="DocsMountConfig" />
+
+## GraphQL
+
+- `httpx.graphql`: `Schema`, `Type`, `Query`, `Mutation`, `Object`, `Enum`, `Input`, `Interface`, `Union`, `Context`, `Scalar`, `Payload(T)`.
+- `server.graphql(cfg)` mount config: `query`, `mutation`, `types`, `enums`, `inputs`, `interfaces`, `unions`, `introspection`, `endpoint` (default `/graphql`), `maxBodySize` (default `2 MiB`), `cors` (default `true`), `allowGet`, `responseContentType`.
+
+## WebSocket and SSE
+
+- `httpx.websocket.Client.init(allocator, io, config) !Client`, `connect(url) !Session`.
+- Client config: `headers`, `subprotocols`, `compression`, `connectMs`, `maxHead`, `verify`, `caPem`, `session`, `auth`.
+- `httpx.websocket.accept(ctx, config)` with `callbacks`, `auth`, `maxHead`; `Session` methods `sendText`, `sendBinary`, `ping`, `pong`, `receive`, `receiveText`, `receiveBinary`, `receiveEvent`, `close`, `deinit`.
+- `httpx.sse`: `Writer`/`EventWriter.init(allocator)`, `writeEvent(dataLines, .{ .event, .id, .retryMs })`, `writeComment`, `buffered()`, `deinit()`; `EventParser.init(allocator)`, `parseAll(allocator, bytes)`, `freeEvents(allocator, events)`, `Event`.
+
+## Templates
+
+`httpx.templates.Engine.init(allocator, io, config) !Engine`:
+
+- Config: `enabled`, `directory`, `enableCache`, `maxTemplates`, `maxFileSize`, `maxIncludeDepth`, `maxInheritanceDepth`, `strictUndefined`, `autoescape`, `maxOutput`, `maxMacroDepth`, `maxRangeItems`.
+- Methods: `registerFilter`, `addGlobal`, `render`, `renderToString`, `renderString`, `invalidate`, `deinit`.
+
+## Static, SPA, and sites
+
+<auto-type-table path="../../../src/lib/schemas/web.ts" name="StaticFilesConfig" />
+
+<auto-type-table path="../../../src/lib/schemas/web.ts" name="SiteHostConfig" />
+
+## Middleware and rate limiting
+
+- `httpx.middleware`: `corsMiddleware`/`cors`, `securityHeadersMiddleware`/`helmet`, `recoveryMiddleware`, `loggingMiddleware`, `csrfMiddleware`, `csrfMiddlewareConfig(applies double-submit cookie; safe methods mint token, unsafe require header vs cookie)`, `generateCsrfTokenSecure`, `generateCsrfToken`, `verifyCsrfToken`, `CSRF_TOKEN_LEN`, `CorsConfig`, `corsIsSafe`, `isOriginAllowed/isOriginAllowedAlloc/isMethodAllowed`, `CsrfConfig`.
+- `httpx.RateLimiter.init(allocator, io, cfg)`: config `policy { limit, windowMs, burst, ttlMs }`, `maxEntries`; methods `check`, `checkDetailed`, `clear`, `deinit`; `RateLimitDimension`, `RateLimitResult.toResponse`.
+- `httpx.auth`: Basic/Bearer helpers.
+
+## Metrics and logging
+
+- `httpx.metrics`: `Registry`, `Counter`, `Gauge`, `Histogram`, snapshots, `serverErrorRate`, Prometheus export.
+- `httpx.logging`: structured log levels, server/client events, callbacks.
+
+## Related docs
+
+- [Docs UI](/httpx.zig/docs/server/docs-ui/)
+- [GraphQL server](/httpx.zig/docs/server/graphql/)
+- [WebSocket Server](/httpx.zig/docs/server/websockets/)
+- [Server-Sent Events (SSE)](/httpx.zig/docs/server/sse/)
+- [Site hosting](/httpx.zig/docs/server/site-hosting/)
+
+## Source
+
+- [Root public facade (`src/httpx.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/httpx.zig)

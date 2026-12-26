@@ -6,14 +6,23 @@ const dom = @import("dom.zig");
 const xml = @import("xml.zig");
 const z = @import("zigantic");
 
+/// Sitemap change-frequency hints.
 pub const ChangeFreq = enum {
+    /// Changes on every access.
     always,
+    /// Changes hourly.
     hourly,
+    /// Changes daily.
     daily,
+    /// Changes weekly.
     weekly,
+    /// Changes monthly.
     monthly,
+    /// Changes yearly.
     yearly,
+    /// Never changes.
     never,
+    /// Unknown change frequency.
     unknown,
 };
 
@@ -23,14 +32,20 @@ const SitemapUrlSchema = z.objectOf(.{
     .changeFreq = z.withDefault(z.enumType(ChangeFreq, .{}), .unknown),
     .priority = z.optional(z.float(f32, .{ .min = 0, .max = 1 })),
 }, .{});
+/// URL entry from a sitemap.
 pub const SitemapUrl = SitemapUrlSchema.Value;
 
+/// Parsed sitemap entries.
 pub const Sitemap = struct {
     allocator: Allocator,
+    /// Whether the value is index. Defaults to `false`.
     isIndex: bool = false,
+    /// Sitemap urls.
     urls: []SitemapUrl = &.{},
+    /// Sitemap urls.
     sitemaps: [][]const u8 = &.{},
 
+    /// Releases resources owned by this instance.
     pub fn deinit(self: *Sitemap) void {
         for (self.urls) |url| {
             if (url.loc.len > 0) self.allocator.free(url.loc);
@@ -42,6 +57,7 @@ pub const Sitemap = struct {
     }
 };
 
+/// Parses a sitemap or sitemap index.
 pub fn parse(allocator: Allocator, src: []const u8) !Sitemap {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -160,6 +176,67 @@ test "sitemap results own their strings after the XML arena is released" {
     try std.testing.expectEqual(@as(?f32, 0.7), result.urls[0].priority);
 }
 
+fn appendXmlEscaped(out: *std.ArrayList(u8), allocator: Allocator, text: []const u8) !void {
+    for (text) |c| {
+        switch (c) {
+            '&' => try out.appendSlice(allocator, "&amp;"),
+            '<' => try out.appendSlice(allocator, "&lt;"),
+            '>' => try out.appendSlice(allocator, "&gt;"),
+            '"' => try out.appendSlice(allocator, "&quot;"),
+            '\'' => try out.appendSlice(allocator, "&apos;"),
+            else => try out.append(allocator, c),
+        }
+    }
+}
+
+/// Generates an XML 1.0 `<urlset>` sitemap document (sitemaps.org protocol 0.9).
+pub fn generate(allocator: Allocator, entries: []const SitemapUrl) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
+    for (entries) |entry| {
+        if (entry.loc.len == 0) continue;
+        try out.appendSlice(allocator, "  <url>\n    <loc>");
+        try appendXmlEscaped(&out, allocator, entry.loc);
+        try out.appendSlice(allocator, "</loc>\n");
+        if (entry.lastMod.len > 0) {
+            try out.appendSlice(allocator, "    <lastmod>");
+            try appendXmlEscaped(&out, allocator, entry.lastMod);
+            try out.appendSlice(allocator, "</lastmod>\n");
+        }
+        if (entry.changeFreq != .unknown) {
+            try out.appendSlice(allocator, "    <changefreq>");
+            try out.appendSlice(allocator, @tagName(entry.changeFreq));
+            try out.appendSlice(allocator, "</changefreq>\n");
+        }
+        if (entry.priority) |prio| {
+            var pBuf: [16]u8 = undefined;
+            const pStr = std.fmt.bufPrint(&pBuf, "{d:.2}", .{prio}) catch return error.InvalidPriority;
+            try out.appendSlice(allocator, "    <priority>");
+            try out.appendSlice(allocator, pStr);
+            try out.appendSlice(allocator, "</priority>\n");
+        }
+        try out.appendSlice(allocator, "  </url>\n");
+    }
+    try out.appendSlice(allocator, "</urlset>\n");
+    return out.toOwnedSlice(allocator);
+}
+
+/// Generates an XML 1.0 `<sitemapindex>` document referencing child sitemap URLs.
+pub fn generateIndex(allocator: Allocator, sitemapUrls: []const []const u8) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n");
+    for (sitemapUrls) |loc| {
+        if (loc.len == 0) continue;
+        try out.appendSlice(allocator, "  <sitemap>\n    <loc>");
+        try appendXmlEscaped(&out, allocator, loc);
+        try out.appendSlice(allocator, "</loc>\n  </sitemap>\n");
+    }
+    try out.appendSlice(allocator, "</sitemapindex>\n");
+    return out.toOwnedSlice(allocator);
+}
+
 test "sitemap priority must be a number in the protocol range" {
     const invalid_values = [_][]const u8{ "nope", "-0.1", "1.1", "nan", "inf" };
     for (invalid_values) |value| {
@@ -171,4 +248,28 @@ test "sitemap priority must be a number in the protocol range" {
         defer std.testing.allocator.free(source);
         try std.testing.expectError(error.InvalidPriority, parse(std.testing.allocator, source));
     }
+}
+
+test "sitemap generate and generateIndex round-trip through parse" {
+    const a = std.testing.allocator;
+    const entries = [_]SitemapUrl{
+        .{ .loc = "https://example.test/docs?a=1&b=2", .lastMod = "2026-12-25", .changeFreq = .daily, .priority = 0.8 },
+    };
+    const xmlBytes = try generate(a, &entries);
+    defer a.free(xmlBytes);
+
+    var parsed = try parse(a, xmlBytes);
+    defer parsed.deinit();
+    try std.testing.expect(!parsed.isIndex);
+    try std.testing.expectEqual(@as(usize, 1), parsed.urls.len);
+    try std.testing.expectEqualStrings("https://example.test/docs?a=1&b=2", parsed.urls[0].loc);
+    try std.testing.expectEqual(ChangeFreq.daily, parsed.urls[0].changeFreq);
+
+    const idxBytes = try generateIndex(a, &.{"https://example.test/sitemap-1.xml"});
+    defer a.free(idxBytes);
+    var parsedIdx = try parse(a, idxBytes);
+    defer parsedIdx.deinit();
+    try std.testing.expect(parsedIdx.isIndex);
+    try std.testing.expectEqual(@as(usize, 1), parsedIdx.sitemaps.len);
+    try std.testing.expectEqualStrings("https://example.test/sitemap-1.xml", parsedIdx.sitemaps[0]);
 }

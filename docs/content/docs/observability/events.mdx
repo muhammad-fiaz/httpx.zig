@@ -1,0 +1,71 @@
+---
+title: Client and Server Events
+description: Observe client lifecycle transitions, server request observers, custom error handlers, and signal events.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Client and Server Events"
+  - "ClientEventCallback"
+  - "setRequestObserver"
+  - "setErrorHandler"
+---
+
+Use client event callbacks and server request observers to trace connections, retries, redirects, protocol upgrades, and request timings without modifying route or request call sites.
+
+## Client event callback
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn onClientEvent(event: httpx.logging.ClientEvent, _: ?*anyopaque) void {
+    std.debug.print("client event: {s}\n", .{@tagName(event)});
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var client = httpx.Client.init(allocator, io, .{
+        .eventCallback = onClientEvent,
+        .timeoutMs = 10_000,
+    });
+    defer client.deinit();
+}
+```
+
+```text
+client event: requestStart
+client event: responseComplete
+```
+
+## Server request observer and status hooks
+
+```zig
+server.setRequestObserver(observerFn);
+server.setNotFoundHandler(notFoundHandler);
+server.setErrorHandler(errorHandler);
+try server.setStatusHandler(405, methodNotAllowedHandler);
+```
+
+- `setRequestObserver(fn)` fires for every handled request across HTTP/1.x, HTTP/2, and HTTP/3 with method, path, status, and timing data.
+- `setNotFoundHandler(fn)` handles unmatched paths (default 404).
+- `setErrorHandler(fn)` catches handler errors (default 500) so you can log context and return formatted error responses.
+- `setStatusHandler(code, fn)` overrides specific status codes such as `405 Method Not Allowed`.
+
+## Signal events
+
+`httpx.signals.register` delivers coalesced OS signal `Event` values. See [Signals](/httpx.zig/docs/networking/signals/).
+
+## Next steps
+
+- [Structured Logging](/httpx.zig/docs/observability/logging/)
+- [Metrics](/httpx.zig/docs/observability/metrics/)
+- [Signals](/httpx.zig/docs/networking/signals/)
+
+## Source
+
+- [Logging (`src/observability/logging.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/observability/logging.zig)
+- [HTTP client (`src/client/http/core.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/core.zig)

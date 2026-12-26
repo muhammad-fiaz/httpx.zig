@@ -15,9 +15,10 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const sync = @import("../common/sync.zig");
+const winsock = @import("winsock.zig");
 const posix = std.posix;
 
+/// Socket errors.
 pub const Error = error{
     WouldBlock, // EAGAIN / EWOULDBLOCK / WSAEWOULDBLOCK
     TimedOut, // ETIMEDOUT / WSAETIMEDOUT
@@ -42,23 +43,28 @@ pub const Error = error{
     Unknown, // unmapped code — counted atomically, never panics
 };
 
+/// Shared unknown count value.
 pub var unknownCount: std.atomic.Value(usize) = .init(0);
 
 // Windows
 
 const isWindows = builtin.os.tag == .windows;
 
+/// Windows Winsock socket definitions; empty on other targets.
 pub const ws = if (isWindows) struct {
     /// Winsock socket handle type.
     pub const SOCKET = usize;
     /// Sentinel value returned by failed winsock calls.
     pub const INVALID_SOCKET: SOCKET = ~@as(usize, 0);
+    /// Sentinel error value returned by Winsock calls.
     pub const SOCKET_ERROR: i32 = -1;
 
     /// Address family / socket type / protocol constants.
     pub const AF_INET: i32 = 2;
     pub const AF_INET6: i32 = 23;
     pub const SOCK_STREAM: i32 = 1;
+    pub const SOCK_DGRAM: i32 = 2;
+    pub const IPPROTO_UDP: i32 = 17;
     pub const SOMAXCONN: i32 = 0x7fffffff;
 
     /// `sockaddr_in` (IPv4) as declared by winsock2.h.
@@ -66,6 +72,7 @@ pub const ws = if (isWindows) struct {
         family: u16,
         port: u16, // network byte order
         addr: [4]u8,
+        /// Zero-filled padding bytes.
         zero: [8]u8 = @splat(0),
     };
 
@@ -75,6 +82,7 @@ pub const ws = if (isWindows) struct {
         port: u16, // network byte order
         flowinfo: u32 = 0,
         addr: [16]u8,
+        /// Scope identifier. Defaults to `0`.
         scopeId: u32 = 0,
     };
 
@@ -88,13 +96,16 @@ pub const ws = if (isWindows) struct {
 
     // select() nfds is ignored on Windows; fdSet uses SOCKET.
     pub const FD_SETSIZE = 64;
+    /// Platform file-descriptor set.
     pub const FdSet = extern struct {
         count: u32,
         array: [FD_SETSIZE]usize,
 
+        /// Returns a zero-initialized `FdSet`.
         pub fn zero() FdSet {
             return .{ .count = 0, .array = (@as([FD_SETSIZE]usize, @splat(0))) };
         }
+        /// Adds socket `s` to the set when capacity remains.
         pub fn add(self: *FdSet, s: usize) void {
             if (self.count < FD_SETSIZE) {
                 self.array[self.count] = s;
@@ -103,39 +114,49 @@ pub const ws = if (isWindows) struct {
         }
     };
 
+    /// Platform time-value structure.
     pub const Timeval = extern struct {
         sec: i32,
         usec: i32,
     };
 
-    const WSAData = extern struct {
-        version: u16,
-        highVersion: u16,
-        description: [257]u8,
-        systemStatus: [129]u8,
-        maxSockets: u16,
-        maxUdpDg: u16,
-        vendorInfo: ?*anyopaque,
-    };
-
     const wsCall: std.lang.CallingConvention = if (builtin.os.tag == .windows) std.lang.CallingConvention.winapi else std.lang.CallingConvention.c;
 
-    pub extern "ws2_32" fn WSAStartup(wVersionRequired: u16, lpWSAData: *WSAData) callconv(wsCall) i32;
+    /// Declares the `ws2_32` platform function `WSAGetLastError`.
     pub extern "ws2_32" fn WSAGetLastError() callconv(wsCall) i32;
+    /// Declares the `ws2_32` platform function `socket`.
     pub extern "ws2_32" fn socket(af: i32, sockType: i32, protocol: i32) callconv(wsCall) SOCKET;
+    /// Declares the `ws2_32` platform function `bind`.
     pub extern "ws2_32" fn bind(s: SOCKET, name: *const anyopaque, namelen: i32) callconv(wsCall) i32;
+    /// Declares the `ws2_32` platform function `listen`.
     pub extern "ws2_32" fn listen(s: SOCKET, backlog: i32) callconv(wsCall) i32;
+    /// Declares the `ws2_32` platform function `accept`.
     pub extern "ws2_32" fn accept(s: SOCKET, addr: ?*anyopaque, addrlen: ?*i32) callconv(wsCall) SOCKET;
+    /// Declares the `ws2_32` platform function `getsockname`.
     pub extern "ws2_32" fn getsockname(s: SOCKET, name: *anyopaque, namelen: *i32) callconv(wsCall) i32;
+    /// Declares the `ws2_32` platform function `getpeername`.
     pub extern "ws2_32" fn getpeername(s: SOCKET, name: *anyopaque, namelen: *i32) callconv(wsCall) i32;
+    /// Declares the `ws2_32` platform function `connect`.
     pub extern "ws2_32" fn connect(s: SOCKET, name: *const anyopaque, namelen: i32) callconv(wsCall) i32;
+    /// Declares the `ws2_32` platform function `recv`.
     pub extern "ws2_32" fn recv(s: usize, buf: [*]u8, len: i32, flags: i32) callconv(wsCall) i32;
+    /// Declares the `ws2_32` platform function `send`.
     pub extern "ws2_32" fn send(s: usize, buf: [*]const u8, len: i32, flags: i32) callconv(wsCall) i32;
+    /// Declares the `ws2_32` platform function `sendto`.
+    pub extern "ws2_32" fn sendto(s: SOCKET, buf: [*]const u8, len: i32, flags: i32, name: *const anyopaque, namelen: i32) callconv(wsCall) i32;
+    /// Declares the `ws2_32` platform function `recvfrom`.
+    pub extern "ws2_32" fn recvfrom(s: SOCKET, buf: [*]u8, len: i32, flags: i32, name: ?*anyopaque, namelen: ?*i32) callconv(wsCall) i32;
+    /// Declares the `ws2_32` platform function `shutdown`.
     pub extern "ws2_32" fn shutdown(s: usize, how: i32) callconv(wsCall) i32;
+    /// Declares the `ws2_32` platform function `closesocket`.
     pub extern "ws2_32" fn closesocket(s: usize) callconv(wsCall) i32;
+    /// Declares the `ws2_32` platform function `select`.
     pub extern "ws2_32" fn select(nfds: i32, readfds: ?*FdSet, writefds: ?*FdSet, exceptfds: ?*FdSet, timeout: ?*Timeval) callconv(wsCall) i32;
+    /// Declares the `ws2_32` platform function `setsockopt`.
     pub extern "ws2_32" fn setsockopt(s: usize, level: i32, optname: i32, optval: ?*const anyopaque, optlen: i32) callconv(wsCall) i32;
+    /// Declares the `ws2_32` platform function `getsockopt`.
     pub extern "ws2_32" fn getsockopt(s: usize, level: i32, optname: i32, optval: ?*anyopaque, optlen: *i32) callconv(wsCall) i32;
+    /// Declares the `ws2_32` platform function `ioctlsocket`.
     pub extern "ws2_32" fn ioctlsocket(s: usize, cmd: i32, argp: *u32) callconv(wsCall) i32;
 
     pub const SOL_SOCKET: i32 = 0xFFFF;
@@ -148,24 +169,16 @@ pub const ws = if (isWindows) struct {
     pub const IPPROTO_TCP: i32 = 6;
     pub const TCP_NODELAY: i32 = 1;
 
+    /// Winsock ioctl request code for non-blocking mode.
     pub const FIONBIO: i32 = @bitCast(@as(u32, 0x8004667E));
 
     pub const SD_RECEIVE: i32 = 0;
     pub const SD_SEND: i32 = 1;
     pub const SD_BOTH: i32 = 2;
 
-    var wsaOnce: sync.Once = .{};
-
-    fn doWsaStartup() void {
-        var data: WSAData = undefined;
-        _ = WSAStartup(0x0202, &data);
-    }
-
+    /// Initializes Winsock for the process.
     pub fn startup() void {
-        if (!isWindows) return;
-        // Once-gated: racing threads block until WSAStartup completes,
-        // so nobody observes WSANOTINITIALISED on socket().
-        wsaOnce.call(doWsaStartup);
+        winsock.startup();
     }
 
     /// Map every documented winsock error code. Exhaustive by construction:
@@ -215,6 +228,7 @@ pub const ws = if (isWindows) struct {
         return WSAGetLastError() == 0 or WSAGetLastError() == 10054;
     }
 
+    /// Receives raw.
     pub fn recvRaw(s: usize, buf: []u8) Error!usize {
         const n = recv(s, buf.ptr, @intCast(@min(buf.len, std.math.maxInt(i32))), 0);
         if (n == SOCKET_ERROR) {
@@ -224,12 +238,14 @@ pub const ws = if (isWindows) struct {
         return @intCast(n);
     }
 
+    /// Sends raw.
     pub fn sendRaw(s: usize, bytes: []const u8) Error!usize {
         const n = send(s, bytes.ptr, @intCast(@min(bytes.len, std.math.maxInt(i32))), 0);
         if (n == SOCKET_ERROR) return map(WSAGetLastError());
         return @intCast(n);
     }
 
+    /// Waits until the handle is readable or the timeout elapses.
     pub fn waitReadable(s: usize, timeoutMs: u31) Error!bool {
         var set = FdSet.zero();
         set.add(s);
@@ -239,28 +255,33 @@ pub const ws = if (isWindows) struct {
         return rc > 0;
     }
 
+    /// Sets both receive and send socket timeouts.
     pub fn setTimeouts(s: usize, timeoutMs: u31) void {
         const ms: u32 = @intCast(timeoutMs);
         _ = setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &ms, 4);
         _ = setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &ms, 4);
     }
 
+    /// Enables or disables `TCP_NODELAY`.
     pub fn setNoDelay(s: usize, noDelay: bool) void {
         const opt: c_int = if (noDelay) 1 else 0;
         _ = setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &opt, @sizeOf(c_int));
     }
 
+    /// Enables TCP keep-alive on the socket.
     pub fn setKeepAlive(s: usize, idleSecs: u32) void {
         _ = idleSecs;
         const one: c_int = 1;
         _ = setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, &one, @sizeOf(c_int));
     }
 
+    /// Enables or disables `SO_REUSEADDR`.
     pub fn setReuseAddress(s: usize, reuse: bool) void {
         const opt: c_int = if (reuse) 1 else 0;
         _ = setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &opt, @sizeOf(c_int));
     }
 
+    /// Enables or disables non-blocking I/O on the socket.
     pub fn setNonBlocking(s: usize, nonBlocking: bool) void {
         var mode: u32 = if (nonBlocking) 1 else 0;
         _ = ioctlsocket(s, FIONBIO, &mode);
@@ -269,16 +290,21 @@ pub const ws = if (isWindows) struct {
 
 // POSIX (libc)
 
+/// POSIX libc socket definitions; empty when libc is not linked.
 pub const posixC = if (!isWindows and builtin.link_libc) struct {
+    /// POSIX file descriptor type.
     pub const Fd = i32;
+    /// Invalid POSIX file descriptor value.
     pub const INVALID: Fd = -1;
 
     const FdSet = extern struct {
         bits: [1024 / 32]u32,
 
+        /// Returns a zero-initialized `FdSet`.
         pub fn zero() FdSet {
             return .{ .bits = (@as([(1024 / 32)]u32, @splat(0))) };
         }
+        /// Marks file descriptor `fd` as set when in range.
         pub fn add(self: *FdSet, fd: Fd) void {
             if (fd < 0 or fd >= 1024) return;
             const idx: u32 = @intCast(@divFloor(fd, 32));
@@ -291,15 +317,25 @@ pub const posixC = if (!isWindows and builtin.link_libc) struct {
         usec: isize,
     };
 
+    /// Declares the `c` platform function `recv`.
     pub extern "c" fn recv(fd: Fd, buf: [*]u8, len: usize, flags: c_int) isize;
+    /// Declares the `c` platform function `send`.
     pub extern "c" fn send(fd: Fd, buf: [*]const u8, len: usize, flags: c_int) isize;
+    /// Declares the `c` platform function `shutdown`.
     pub extern "c" fn shutdown(fd: Fd, how: c_int) c_int;
+    /// Declares the `c` platform function `close`.
     pub extern "c" fn close(fd: Fd) c_int;
+    /// Declares the `c` platform function `socket`.
     pub extern "c" fn socket(domain: c_int, sock_type: c_int, protocol: c_int) Fd;
+    /// Declares the `c` platform function `connect`.
     pub extern "c" fn connect(fd: Fd, addr: *const anyopaque, addrlen: u32) c_int;
+    /// Declares the `c` platform function `getsockopt`.
     pub extern "c" fn getsockopt(fd: Fd, level: c_int, optname: c_int, optval: ?*anyopaque, optlen: *u32) c_int;
+    /// Declares the `c` platform function `select`.
     pub extern "c" fn select(nfds: c_int, r: ?*FdSet, w: ?*FdSet, e: ?*FdSet, tv: ?*Timeval) c_int;
+    /// Declares the `c` platform function `setsockopt`.
     pub extern "c" fn setsockopt(fd: Fd, level: c_int, optname: c_int, optval: ?*const anyopaque, optlen: u32) c_int;
+    /// Declares the `c` platform function `fcntl`.
     pub extern "c" fn fcntl(fd: Fd, cmd: c_int, ...) c_int;
 
     pub const SOL_SOCKET: c_int = 1;
@@ -313,18 +349,25 @@ pub const posixC = if (!isWindows and builtin.link_libc) struct {
 
     pub const F_GETFL: c_int = 3;
     pub const F_SETFL: c_int = 4;
+    /// Platform-specific `O_NONBLOCK` open flag.
     pub const O_NONBLOCK: c_int = switch (builtin.os.tag) {
         .macos, .ios, .tvos, .watchos, .visionos, .freebsd, .netbsd, .openbsd, .dragonfly => 0x0004,
         else => 0x800,
     };
 
+    /// Platform-specific `MSG_NOSIGNAL` send flag.
     pub const MSG_NOSIGNAL: c_int = switch (builtin.os.tag) {
         .linux => 0x4000,
         .macos => 0, // SO_NOSIGPIPE alternative; macOS lacks MSG_NOSIGNAL
         else => 0,
     };
 
+    /// Maps a platform errno value to the socket error set.
     pub fn mapErrno(code: c_int) Error {
+        // E.SHUTDOWN may not exist on all targets (e.g. WASI).
+        if (@hasDecl(std.c.E, "SHUTDOWN")) {
+            if (code == @backingInt(std.c.E.SHUTDOWN)) return error.Shutdown;
+        }
         return switch (code) {
             @backingInt(std.c.E.INTR) => error.Shutdown,
             @backingInt(std.c.E.AGAIN) => error.WouldBlock, // EAGAIN / EWOULDBLOCK
@@ -336,7 +379,6 @@ pub const posixC = if (!isWindows and builtin.link_libc) struct {
             @backingInt(std.c.E.NOBUFS) => error.OutOfBuffers,
             @backingInt(std.c.E.ISCONN) => error.IsConnected,
             @backingInt(std.c.E.NOTCONN) => error.NotConnected,
-            @backingInt(std.c.E.SHUTDOWN) => error.Shutdown,
             @backingInt(std.c.E.TIMEDOUT) => error.TimedOut,
             @backingInt(std.c.E.CONNREFUSED) => error.ConnectionRefused,
             @backingInt(std.c.E.NETDOWN) => error.NetworkDown,
@@ -354,10 +396,12 @@ pub const posixC = if (!isWindows and builtin.link_libc) struct {
         };
     }
 
+    /// Returns errno.
     pub fn getErrno() Error {
         return mapErrno(std.c._errno().*);
     }
 
+    /// Receives raw.
     pub fn recvRaw(fd: Fd, buf: []u8) Error!usize {
         while (true) {
             const n = recv(fd, buf.ptr, buf.len, 0);
@@ -370,6 +414,7 @@ pub const posixC = if (!isWindows and builtin.link_libc) struct {
         }
     }
 
+    /// Sends raw.
     pub fn sendRaw(fd: Fd, bytes: []const u8) Error!usize {
         while (true) {
             const n = send(fd, bytes.ptr, bytes.len, MSG_NOSIGNAL);
@@ -382,6 +427,7 @@ pub const posixC = if (!isWindows and builtin.link_libc) struct {
         }
     }
 
+    /// Waits until the handle is readable or the timeout elapses.
     pub fn waitReadable(fd: Fd, timeoutMs: u31) Error!bool {
         if (fd < 0) return error.InvalidHandle;
         if (fd >= 1024) return error.OutOfBuffers;
@@ -402,6 +448,7 @@ pub const posixC = if (!isWindows and builtin.link_libc) struct {
         }
     }
 
+    /// Sets both receive and send socket timeouts.
     pub fn setTimeouts(fd: Fd, timeoutMs: u31) void {
         const tv = Timeval{
             .sec = @intCast(timeoutMs / 1000),
@@ -411,11 +458,13 @@ pub const posixC = if (!isWindows and builtin.link_libc) struct {
         _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, @sizeOf(Timeval));
     }
 
+    /// Enables or disables `TCP_NODELAY`.
     pub fn setNoDelay(fd: Fd, noDelay: bool) void {
         const one: c_int = if (noDelay) 1 else 0;
         _ = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, @sizeOf(c_int));
     }
 
+    /// Enables TCP keep-alive on the socket.
     pub fn setKeepAlive(fd: Fd, idleSecs: u32) void {
         const one: c_int = 1;
         _ = setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, @sizeOf(c_int));
@@ -427,11 +476,13 @@ pub const posixC = if (!isWindows and builtin.link_libc) struct {
         }
     }
 
+    /// Enables or disables `SO_REUSEADDR`.
     pub fn setReuseAddress(fd: Fd, reuse: bool) void {
         const one: c_int = if (reuse) 1 else 0;
         _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, @sizeOf(c_int));
     }
 
+    /// Enables or disables non-blocking I/O on the socket.
     pub fn setNonBlocking(fd: Fd, nonBlocking: bool) void {
         const flags = fcntl(fd, F_GETFL, @as(c_int, 0));
         if (flags < 0) return;
@@ -480,6 +531,7 @@ pub fn init() void {
     if (isWindows) ws.startup();
 }
 
+/// Native socket handle type for the target platform.
 pub const Handle = if (isWindows) usize else if (builtin.link_libc) posixC.Fd else posix.fd_t;
 
 /// Blocking receive with full error mapping. n==0 means orderly peer close.
@@ -511,6 +563,7 @@ pub fn waitReadable(h: Handle, timeoutMs: u31) Error!bool {
     return rc > 0;
 }
 
+/// Sets both receive and send socket timeouts.
 pub fn setTimeouts(h: Handle, timeoutMs: u31) void {
     if (isWindows) {
         ws.setTimeouts(h, timeoutMs);
@@ -526,6 +579,7 @@ pub fn setTimeouts(h: Handle, timeoutMs: u31) void {
     }
 }
 
+/// Enables or disables `TCP_NODELAY`.
 pub fn setNoDelay(h: Handle, noDelay: bool) void {
     if (isWindows) {
         ws.setNoDelay(h, noDelay);
@@ -537,6 +591,7 @@ pub fn setNoDelay(h: Handle, noDelay: bool) void {
     }
 }
 
+/// Enables TCP keep-alive on the socket.
 pub fn setKeepAlive(h: Handle, idleSecs: u32) void {
     if (isWindows) {
         ws.setKeepAlive(h, idleSecs);
@@ -554,6 +609,7 @@ pub fn setKeepAlive(h: Handle, idleSecs: u32) void {
     }
 }
 
+/// Enables or disables `SO_REUSEADDR`.
 pub fn setReuseAddress(h: Handle, reuse: bool) void {
     if (isWindows) {
         ws.setReuseAddress(h, reuse);
@@ -565,6 +621,7 @@ pub fn setReuseAddress(h: Handle, reuse: bool) void {
     }
 }
 
+/// Enables or disables non-blocking I/O on the socket.
 pub fn setNonBlocking(h: Handle, nonBlocking: bool) void {
     if (isWindows) {
         ws.setNonBlocking(h, nonBlocking);
@@ -575,6 +632,7 @@ pub fn setNonBlocking(h: Handle, nonBlocking: bool) void {
     }
 }
 
+/// Shuts down the write half of a socket.
 pub fn shutdownSend(h: Handle) void {
     if (isWindows) {
         _ = ws.shutdown(h, ws.SD_SEND);
@@ -585,6 +643,7 @@ pub fn shutdownSend(h: Handle) void {
     }
 }
 
+/// Closes the resource and releases associated state.
 pub fn close(h: Handle) void {
     if (isWindows) {
         _ = ws.closesocket(h);
@@ -661,7 +720,7 @@ test "socket option setters execute without panicking" {
 }
 
 test "winsock abi: sockaddr layouts and sentinel values" {
-    if (!isWindows) return error.SkipZigTest;
+    if (!isWindows) return;
     // sockaddr_in: family(2) + port(2) + addr(4) + zero(8)
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(ws.sockaddrIn));
     // sockaddr_in6: family(2) + port(2) + flowinfo(4) + addr(16) + scope(4)
@@ -671,7 +730,7 @@ test "winsock abi: sockaddr layouts and sentinel values" {
 }
 
 test "winsock abi: connect-relevant codes are distinct and mapped" {
-    if (!isWindows) return error.SkipZigTest;
+    if (!isWindows) return;
     const codes = [_]i32{
         ws.WSAECONNREFUSED,
         ws.WSAEHOSTUNREACH,

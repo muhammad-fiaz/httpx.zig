@@ -1,0 +1,4 @@
+redoc 3.4.2
+Source: https://registry.npmjs.org/redoc/-/redoc-3.4.2.tgz
+Release: https://github.com/Redocly/redoc/releases/tag/redoc%403.4.2
+License: MIT

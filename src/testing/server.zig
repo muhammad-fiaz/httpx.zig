@@ -14,7 +14,6 @@ const requestMod = @import("request.zig");
 const responseMod = @import("response.zig");
 const routeMod = @import("route.zig");
 const assertions = @import("assertions.zig");
-const fixtures = @import("fixtures.zig");
 
 const Config = common.httpServer.TestingConfig;
 pub const CaptureConfig = requestMod.CaptureConfig;
@@ -26,6 +25,7 @@ pub const Header = common.Header;
 const routerMod = common.router;
 const httpServer = common.httpServer;
 
+/// Loopback HTTP test server.
 pub const Server = struct {
     state: *State,
 
@@ -273,113 +273,137 @@ pub const Server = struct {
         return total;
     }
 
-    // ---------------------------------------------------------------------
     // Production server API parity. Every method forwards to the one
     // canonical `httpx.Server`; behavior and validation are identical.
 
+    /// Registers a GET route at `path`.
     pub fn get(self: *Server, path: []const u8, comptime arg: anytype) !void {
         try self.state.inner.get(path, arg);
     }
 
+    /// Adds a static POST route at `path` with the given options.
     pub fn post(self: *Server, path: []const u8, comptime arg: anytype) !void {
         try self.state.inner.post(path, arg);
     }
 
+    /// Adds a static PUT route at `path` with the given options.
     pub fn put(self: *Server, path: []const u8, comptime arg: anytype) !void {
         try self.state.inner.put(path, arg);
     }
 
+    /// Adds a static PATCH route at `path` with the given options.
     pub fn patch(self: *Server, path: []const u8, comptime arg: anytype) !void {
         try self.state.inner.patch(path, arg);
     }
 
+    /// Adds a static DELETE route at `path` with the given options.
     pub fn delete(self: *Server, path: []const u8, comptime arg: anytype) !void {
         try self.state.inner.delete(path, arg);
     }
 
+    /// Adds a static HEAD route at `path` with the given options.
     pub fn head(self: *Server, path: []const u8, comptime arg: anytype) !void {
         try self.state.inner.head(path, arg);
     }
 
+    /// Adds a static OPTIONS route at `path` with the given options.
     pub fn options(self: *Server, path: []const u8, comptime arg: anytype) !void {
         try self.state.inner.options(path, arg);
     }
 
+    /// Registers a route with a comptime response fixture.
     pub fn add(self: *Server, comptime method: Method, path: []const u8, comptime arg: anytype) !void {
         try self.state.inner.add(method, path, arg);
     }
 
+    /// Creates a route group sharing `prefix` and options.
     pub fn group(self: *Server, prefix: []const u8, opts: routerMod.GroupOptions) routerMod.Group {
         return self.state.inner.group(prefix, opts);
     }
 
+    /// Mounts the feature on the router.
     pub fn mount(self: *Server, prefix: []const u8, other: *routerMod.Router, opts: routerMod.MountOptions) routerMod.RouteError!void {
         try self.state.inner.mount(prefix, other, opts);
     }
 
+    /// Registers the item in this registry.
     pub fn register(self: *Server, routes: []const routerMod.RouteDecl) routerMod.RouteError!void {
         try self.state.inner.register(routes);
     }
 
+    /// Registers `middleware` on this router.
     pub fn use(self: *Server, middleware: routerMod.MiddlewareFn) !void {
         try self.state.inner.use(middleware);
     }
 
-    pub fn static(self: *Server, cfg: @import("../web/staticFiles/static.zig").Config) !void {
+    /// Mounts static file routes using `cfg`.
+    pub fn static(self: *Server, cfg: @import("../web/site/static.zig").Config) !void {
         try self.state.inner.static(cfg);
     }
 
-    pub fn spa(self: *Server, cfg: @import("../web/spa/server.zig").Config) !void {
+    /// Mounts single-page application routes using `cfg`.
+    pub fn spa(self: *Server, cfg: @import("../web/site/spa.zig").Config) !void {
         try self.state.inner.spa(cfg);
     }
 
+    /// Mounts the metrics endpoint at `path`.
     pub fn metrics(self: *Server, path: []const u8) routerMod.RouteError!void {
         try self.state.inner.metrics(path);
     }
 
-    pub fn metricsSnapshot(self: *const Server) @import("../web/metrics/metricsRegistry.zig").MetricsSnapshot {
+    /// Returns the current metrics snapshot.
+    pub fn metricsSnapshot(self: *const Server) @import("../observability/metrics/root.zig").registry.MetricsSnapshot {
         return self.state.inner.metricsSnapshot();
     }
 
-    pub fn snapshot(self: *const Server) @import("../web/metrics/metricsRegistry.zig").ServerSnapshot {
+    /// Returns a point-in-time snapshot.
+    pub fn snapshot(self: *const Server) @import("../observability/metrics/root.zig").registry.ServerSnapshot {
         return self.state.inner.snapshot();
     }
 
+    /// Sets not Found Handler.
     pub fn setNotFoundHandler(self: *Server, handler: *const fn (*common.Context) anyerror!common.Response) void {
         self.state.inner.setNotFoundHandler(handler);
     }
 
+    /// Sets error Handler.
     pub fn setErrorHandler(self: *Server, handler: *const fn (*common.Context, anyerror) anyerror!common.Response) void {
         self.state.inner.setErrorHandler(handler);
     }
 
+    /// Sets status Handler.
     pub fn setStatusHandler(self: *Server, statusCode: u16, handler: *const fn (*common.Context) anyerror!common.Response) !void {
         try self.state.inner.setStatusHandler(statusCode, handler);
     }
 
-    pub fn rest(self: *Server) @import("../web/rest/api.zig").Rest {
+    /// Returns the REST API helper for this server.
+    pub fn rest(self: *Server) @import("../web/api/rest.zig").Rest {
         return self.state.inner.rest();
     }
 
     /// Mounts GraphQL request handling on the production router. See
     /// `httpx.Server.graphql` for configuration.
-    pub fn graphql(self: *Server, cfg: @import("../web/graphql/graphQlServer.zig").MountConfig) !void {
+    pub fn graphql(self: *Server, cfg: @import("../web/api/graphql/root.zig").server.MountConfig) !void {
         try self.state.inner.graphql(cfg);
     }
 
+    /// Reports whether TLS.
     pub fn isTls(self: *const Server) bool {
         return self.state.inner.isTls();
     }
 
+    /// Reports whether http3 Ready.
     pub fn isHttp3Ready(self: *const Server) bool {
         return self.state.inner.isHttp3Ready();
     }
 
+    /// Sets TLS.
     pub fn setTls(self: *Server, certPemOrPath: []const u8, keyPemOrPath: []const u8) !void {
         try self.state.inner.setTls(certPemOrPath, keyPemOrPath);
     }
 
-    pub fn templates(self: *Server) ?*@import("../web/templates/templates.zig").Engine {
+    /// Returns the template engine when configured.
+    pub fn templates(self: *Server) ?*@import("../web/site/templates/root.zig").Engine {
         return self.state.inner.templates();
     }
 
@@ -393,18 +417,22 @@ pub const Server = struct {
         return self.state.inner.http3;
     }
 
+    /// Returns the local address to which the server is bound.
     pub fn localAddress(self: *const Server) std.Io.net.IpAddress {
         return self.state.inner.localAddress();
     }
 
+    /// Requests graceful shutdown of the testing server.
     pub fn requestShutdown(self: *Server) void {
         self.state.inner.requestShutdown();
     }
 
+    /// Pauses accepting new connections.
     pub fn pause(self: *Server) void {
         self.state.inner.pause();
     }
 
+    /// Resumes accepting new connections after `pause`.
     pub fn resumeAccepting(self: *Server) void {
         self.state.inner.resumeAccepting();
     }
@@ -421,7 +449,7 @@ pub const Server = struct {
     }
 
     /// Access to the production router for advanced route/middleware work and
-    /// integrations such as `httpx.docs.init(allocator, io, server.router())`.
+    /// integrations such as `httpx.docs.init(allocator, server.router())`.
     pub fn router(self: *Server) *routerMod.Router {
         return &self.state.inner.router;
     }
@@ -494,7 +522,7 @@ test "testing server rejects duplicate routes and invalid input" {
 test "real client exercises methods, bodies, headers, query, redirects, and capture" {
     const allocator = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const clientMod = @import("../client/httpClient.zig");
+    const clientMod = @import("../client/http/core.zig");
 
     var server = try Server.init(allocator, io, .{ .maxBody = 64 * 1024 });
     defer server.deinit();
@@ -596,7 +624,7 @@ test "real client exercises methods, bodies, headers, query, redirects, and capt
 
     const slowUrl = try server.url("/slow");
     defer allocator.free(slowUrl);
-    const clock = @import("../common/clock.zig");
+    const clock = @import("../common/root.zig").clock;
     const slowStartMs = clock.monotonicMillis(io);
     var slowResponse = try client.get(slowUrl, .{});
     defer slowResponse.deinit();
@@ -630,7 +658,7 @@ test "real client exercises methods, bodies, headers, query, redirects, and capt
 test "capture retention and body limits are bounded" {
     const allocator = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const clientMod = @import("../client/httpClient.zig");
+    const clientMod = @import("../client/http/core.zig");
 
     var server = try Server.init(allocator, io, .{});
     defer server.deinit();
@@ -661,12 +689,12 @@ test "capture retention and body limits are bounded" {
 test "keep-alive, compression, and connection-close reuse the production pipeline" {
     const allocator = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const clientMod = @import("../client/httpClient.zig");
+    const clientMod = @import("../client/http/core.zig");
 
     var server = try Server.init(allocator, io, .{ .keepAlive = true });
     defer server.deinit();
 
-    const big = try fixtures.repeated(allocator, 'a', 32 * 1024);
+    const big = try common.repeated(allocator, 'a', 32 * 1024);
     defer allocator.free(big);
     try server.route("/ka", .{ .body = "keep-alive", .contentType = "text/plain" });
     try server.route("/big", .{ .body = big, .contentType = "text/plain" });
@@ -703,7 +731,7 @@ test "keep-alive, compression, and connection-close reuse the production pipelin
 test "multiple testing servers keep independent ports, routes, capture, and shutdown" {
     const allocator = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const clientMod = @import("../client/httpClient.zig");
+    const clientMod = @import("../client/http/core.zig");
 
     var first = try Server.init(allocator, io, .{});
     defer first.deinit();
@@ -744,7 +772,7 @@ test "multiple testing servers keep independent ports, routes, capture, and shut
 test "malformed HTTP request is rejected by the same production parser" {
     const allocator = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const tcp = @import("../sockets/tcp.zig");
+    const tcp = @import("../sockets/root.zig").tcp;
 
     var server = try Server.init(allocator, io, .{});
     defer server.deinit();

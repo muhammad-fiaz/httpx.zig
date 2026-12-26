@@ -3,22 +3,19 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-pub const router = @import("../web/router/router.zig");
-pub const httpServer = @import("../server/httpServer.zig");
-pub const Method = @import("../common/method.zig").Method;
+pub const router = @import("../web/http/router/root.zig").router;
+pub const httpServer = @import("../server/http/core.zig");
+pub const Method = @import("../common/http/root.zig").method.Method;
 
 pub const Header = router.Header;
-pub const HeaderSchema = @import("../common/headers.zig").HeaderSchema;
+pub const HeaderSchema = @import("../common/http/root.zig").headers.HeaderSchema;
 pub const Context = router.Context;
 pub const Response = router.Response;
 pub const Handler = router.HandlerFn;
 
 /// Case-insensitive lookup in a captured/response header slice.
 pub fn headerValue(headers: []const Header, name: []const u8) ?[]const u8 {
-    for (headers) |h| {
-        if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
-    }
-    return null;
+    return @import("../common/http/root.zig").headers.findValue(headers, name);
 }
 
 /// Copies a header list and every name/value it references. Caller owns the
@@ -43,12 +40,20 @@ pub fn dupeHeaders(allocator: Allocator, headers: []const Header) ![]Header {
     return out;
 }
 
+/// Frees headers.
 pub fn freeHeaders(allocator: Allocator, headers: []Header) void {
     for (headers) |h| {
         allocator.free(h.name);
         allocator.free(h.value);
     }
     allocator.free(headers);
+}
+
+/// Returns an owned body of `len` bytes filled with `byte`.
+pub fn repeated(allocator: Allocator, byte: u8, len: usize) ![]u8 {
+    const out = try allocator.alloc(u8, len);
+    @memset(out, byte);
+    return out;
 }
 
 test "header helpers copy and free independent storage" {

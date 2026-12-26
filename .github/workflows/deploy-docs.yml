@@ -20,11 +20,15 @@ env:
 jobs:
   build-docs:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          # Full history so Astro `lastModified` and sitemap dates
+          # reflect real commit dates instead of the build time.
+          fetch-depth: 0
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -43,16 +47,34 @@ jobs:
 
       - name: Install dependencies
         working-directory: ./docs
-        run: bun install
+        run: bun install --frozen-lockfile
 
-      - name: Build with VitePress
+      - name: Typecheck documentation
         working-directory: ./docs
-        run: bun run docs:build
+        run: bun run types:check
+
+      - name: Build with Astro
+        working-directory: ./docs
+        run: bun run build
+
+      - name: Verify static output
+        working-directory: ./docs
+        run: |
+          test -f dist/index.html
+          test -f dist/404.html
+          test -f dist/api/search
+          test -f dist/llms.txt
+          test -f dist/llms-full.txt
+          test -f dist/ai-catalog.json
+          test -f dist/.well-known/ai-catalog.json
+          test -f dist/rss.xml
+          test -f dist/sitemap.xml
+          test -f dist/robots.txt
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: docs/.vitepress/dist
+          path: docs/dist
 
   deploy:
     needs: build-docs

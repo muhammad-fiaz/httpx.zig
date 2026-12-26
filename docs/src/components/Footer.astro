@@ -1,0 +1,211 @@
+---
+import { Image } from "astro:assets";
+import { Globe, Heart } from "@lucide/astro";
+import logoImg from "../../public/logo.svg";
+import type { FooterColumn } from "@/lib/docs-types";
+import { GitHubIcon, LinkedInIcon, XSocialIcon } from "@/lib/icons";
+import { author, repositoryUrl, withBase } from "@/lib/shared";
+
+const columns: FooterColumn[] = [
+    {
+        title: "Documentation",
+        links: [
+            { label: "Overview", href: "/docs/" },
+            { label: "Getting Started", href: "/docs/getting-started/" },
+            { label: "Fundamentals", href: "/docs/fundamentals/" },
+            { label: "Client Guide", href: "/docs/client/" },
+            { label: "Server Guide", href: "/docs/server/" },
+            { label: "Protocols & RPC", href: "/docs/protocols/" },
+            { label: "Examples", href: "/docs/examples/" },
+        ],
+    },
+    {
+        title: "Guides & Reference",
+        links: [
+            { label: "Networking", href: "/docs/networking/" },
+            { label: "Parsing", href: "/docs/parsing/" },
+            { label: "Compression", href: "/docs/compression/" },
+            { label: "Security & Webhooks", href: "/docs/security/" },
+            { label: "Observability & Tracing", href: "/docs/observability/" },
+            { label: "API Reference", href: "/docs/api/" },
+            { label: "Reference Overview", href: "/docs/reference/" },
+            { label: "Configuration", href: "/docs/reference/configuration/" },
+            { label: "Benchmarks", href: "/docs/reference/benchmarks/" },
+            {
+                label: "Troubleshooting",
+                href: "/docs/reference/troubleshooting/",
+            },
+            { label: "Contributing", href: "/docs/contributing/" },
+        ],
+    },
+    {
+        title: "Project",
+        links: [
+            { label: "GitHub Repository", href: repositoryUrl, external: true },
+            {
+                label: "Releases",
+                href: `${repositoryUrl}/releases`,
+                external: true,
+            },
+            {
+                label: "Issues",
+                href: `${repositoryUrl}/issues`,
+                external: true,
+            },
+            { label: "Sponsors", href: author.sponsor, external: true },
+            { label: "Sitemap", href: "/sitemap.xml" },
+            { label: "RSS Feed", href: "/rss.xml" },
+            { label: "llms.txt", href: "/llms.txt" },
+        ],
+    },
+];
+
+function resolveHref(href: string, external?: boolean) {
+    if (external || /^https?:\/\//.test(href)) return href;
+    return withBase(href);
+}
+---
+
+<footer class="mt-auto border-t border-fd-border bg-fd-card/40">
+    <div class="mx-auto max-w-(--fd-layout-width) px-4 py-12 sm:px-6">
+        <div class="grid grid-cols-1 gap-10 md:grid-cols-12">
+            <div class="space-y-4 md:col-span-4">
+                <a
+                    href={withBase("/")}
+                    class="inline-flex items-center gap-2.5 font-semibold text-fd-foreground"
+                >
+                    <Image
+                        src={logoImg}
+                        alt=""
+                        width={26}
+                        height={26}
+                        class="size-6 shrink-0 object-contain"
+                    />
+                    <span class="text-base font-extrabold tracking-tight">
+                        HTTPX.zig
+                    </span>
+                </a>
+                <p class="max-w-md text-sm leading-relaxed text-fd-muted-foreground">
+                    Native Zig networking and HTTP/1.0, HTTP/1.1, HTTP/2, and
+                    HTTP/3 library featuring TLS 1.2, TLS 1.3, QUIC, connection
+                    pooling, typed routing, OpenAPI 3.1, GraphQL, WebSockets,
+                    and explicit allocator and{" "}
+                    <code class="text-xs">std.Io</code> ownership.
+                </p>
+                <div class="flex flex-wrap items-center gap-3 pt-1">
+                    <a
+                        href={author.url}
+                        target="_blank"
+                        rel="noreferrer noopener"
+                        aria-label="Website"
+                        title={author.url}
+                        class="inline-flex size-8 items-center justify-center rounded-md border border-fd-border text-fd-muted-foreground transition-colors hover:bg-fd-accent hover:text-fd-foreground"
+                    >
+                        <Globe class="size-4" aria-hidden="true" />
+                    </a>
+                    <a
+                        href={author.github}
+                        target="_blank"
+                        rel="noreferrer noopener"
+                        aria-label="Muhammad Fiaz on GitHub"
+                        title={author.github}
+                        class="inline-flex size-8 items-center justify-center rounded-md border border-fd-border text-fd-muted-foreground transition-colors hover:bg-fd-accent hover:text-fd-foreground"
+                    >
+                        <GitHubIcon className="size-4" aria-hidden="true" />
+                    </a>
+                    <a
+                        href={author.linkedin}
+                        target="_blank"
+                        rel="noreferrer noopener"
+                        aria-label="Muhammad Fiaz on LinkedIn"
+                        title={author.linkedin}
+                        class="inline-flex size-8 items-center justify-center rounded-md border border-fd-border text-fd-muted-foreground transition-colors hover:bg-fd-accent hover:text-fd-foreground"
+                    >
+                        <LinkedInIcon className="size-4" aria-hidden="true" />
+                    </a>
+                    <a
+                        href={author.x}
+                        target="_blank"
+                        rel="noreferrer noopener"
+                        aria-label="Muhammad Fiaz on X"
+                        title={author.x}
+                        class="inline-flex size-8 items-center justify-center rounded-md border border-fd-border text-fd-muted-foreground transition-colors hover:bg-fd-accent hover:text-fd-foreground"
+                    >
+                        <XSocialIcon className="size-4" aria-hidden="true" />
+                    </a>
+                    <a
+                        href={author.sponsor}
+                        target="_blank"
+                        rel="noreferrer noopener"
+                        aria-label="Sponsor Muhammad Fiaz on GitHub"
+                        title={author.sponsor}
+                        class="inline-flex size-8 items-center justify-center rounded-md border border-fd-border text-fd-muted-foreground transition-colors hover:bg-fd-accent hover:text-fd-foreground"
+                    >
+                        <Heart class="size-4" aria-hidden="true" />
+                    </a>
+                </div>
+            </div>
+
+            {columns.map((column, index) => (
+                <nav
+                    aria-label={`${column.title} links`}
+                    class={
+                        index === 0
+                            ? "space-y-3 md:col-span-2"
+                            : "space-y-3 md:col-span-3"
+                    }
+                >
+                    <h2 class="text-xs font-semibold uppercase tracking-wider text-fd-foreground">
+                        {column.title}
+                    </h2>
+                    <ul class="space-y-2 text-sm text-fd-muted-foreground">
+                        {column.links.map((link) => (
+                            <li>
+                                <a
+                                    href={resolveHref(link.href, link.external)}
+                                    target={
+                                        link.external ? "_blank" : undefined
+                                    }
+                                    rel={
+                                        link.external
+                                            ? "noreferrer noopener"
+                                            : undefined
+                                    }
+                                    class="transition-colors hover:text-fd-foreground"
+                                >
+                                    {link.label}
+                                </a>
+                            </li>
+                        ))}
+                    </ul>
+                </nav>
+            ))}
+        </div>
+
+        <hr class="my-8 border-fd-border" />
+
+        <div class="flex flex-col gap-2 text-xs text-fd-muted-foreground sm:flex-row sm:items-center sm:justify-between">
+            <p>
+                &copy; {new Date().getFullYear()}{" "}
+                <a
+                    href={author.url}
+                    target="_blank"
+                    rel="noreferrer noopener"
+                    class="underline decoration-fd-border underline-offset-4 hover:text-fd-foreground"
+                >
+                    {author.name}
+                </a>
+                . Released under the{" "}
+                <a
+                    href={`${repositoryUrl}/blob/main/LICENSE`}
+                    target="_blank"
+                    rel="noreferrer noopener"
+                    class="underline decoration-fd-border underline-offset-4 hover:text-fd-foreground"
+                >
+                    MIT License
+                </a>
+                .
+            </p>
+        </div>
+    </div>
+</footer>

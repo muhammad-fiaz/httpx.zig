@@ -4,12 +4,13 @@
 //! with `std.json`; feed semantics (field mapping) stay in HTTPX.
 
 const std = @import("std");
-const jsonMedia = @import("../common/json.zig");
+const jsonMedia = @import("../utils/root.zig").json;
 const Allocator = std.mem.Allocator;
 const dom = @import("dom.zig");
 const xml = @import("xml.zig");
 const z = @import("zigantic");
 
+/// Supported feed formats.
 pub const FeedKind = enum { rss, atom, jsonFeed, unknown };
 
 const FeedEntrySchema = z.objectOf(.{
@@ -22,6 +23,7 @@ const FeedEntrySchema = z.objectOf(.{
     .updated = z.withDefault(z.string(.{}), ""),
     .author = z.withDefault(z.string(.{}), ""),
 }, .{});
+/// Single entry from a parsed feed.
 pub const FeedEntry = FeedEntrySchema.Value;
 
 const FeedSchema = z.objectOf(.{
@@ -36,6 +38,7 @@ const FeedSchema = z.objectOf(.{
     // borrow the caller's source buffer instead).
     .owned = z.withDefault(z.array(z.string(.{}), .{}), &.{}),
 }, .{});
+/// Parsed RSS, Atom, or JSON feed.
 pub const Feed = FeedSchema.Value;
 
 /// Releases the memory a parsed feed owns.
@@ -45,6 +48,7 @@ pub fn deinitFeed(feed: *Feed, allocator: Allocator) void {
     allocator.free(@constCast(feed.entries));
 }
 
+/// Parses an RSS, Atom, or JSON feed.
 pub fn parse(allocator: Allocator, src: []const u8, contentType: ?[]const u8) !Feed {
     const isJson = if (contentType) |ct| jsonMedia.isJsonMediaType(ct) else std.mem.startsWith(u8, std.mem.trim(u8, src, " \t\r\n"), "{");
     if (isJson) {

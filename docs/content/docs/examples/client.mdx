@@ -1,0 +1,676 @@
+---
+title: Client Examples
+description: Complete runnable client examples for GET/POST requests, retries, connection pooling, response streaming, TLS, proxies, and loopback testing.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Client Examples"
+  - "examples"
+  - "Client.init"
+  - "Response.reader"
+  - "Server.init"
+---
+
+Each example below is a complete, self-contained Zig program using an explicit `std.mem.Allocator`, `std.Io`, and a local `port = 0` loopback server so it runs without external network access.
+
+## Simple GET request
+
+Send a `GET` request to a local HTTP endpoint and inspect status and body bytes:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn getHandler(_: *httpx.router.Context) anyerror!httpx.router.Response {
+    return .{
+        .status = 200,
+        .body = "{\"url\":\"http://127.0.0.1/get\",\"origin\":\"127.0.0.1\"}",
+        .contentType = "application/json",
+    };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .limits = .{ .maxConnections = 1 },
+    });
+    defer server.deinit();
+    try server.router.add(.GET, "/get", getHandler, .{});
+    const port = server.localPort();
+    const thread = try server.start();
+    defer thread.join();
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var urlBuf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/get", .{port});
+
+    var response = try client.get(url, .{});
+    defer response.deinit();
+
+    std.debug.print("GET /get -> Status: {d}\n", .{response.status});
+    std.debug.print("Body: {s}\n", .{response.bytes()});
+}
+```
+
+### Expected output
+
+```text
+GET /get -> Status: 200
+Body: {"url":"http://127.0.0.1/get","origin":"127.0.0.1"}
+```
+
+## Connection pooling across requests
+
+Reuse a single `httpx.Client` across multiple requests to share pooled connections:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn getHandler(_: *httpx.router.Context) anyerror!httpx.router.Response {
+    return .{ .status = 200, .body = "ok-get" };
+}
+
+fn headersHandler(_: *httpx.router.Context) anyerror!httpx.router.Response {
+    return .{ .status = 200, .body = "ok-headers" };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+    });
+    defer server.deinit();
+    try server.router.add(.GET, "/get", getHandler, .{});
+    try server.router.add(.GET, "/headers", headersHandler, .{});
+    const port = server.localPort();
+    const thread = try server.start();
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var urlBuf: [64]u8 = undefined;
+    const url1 = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/get", .{port});
+    var r1 = try client.get(url1, .{});
+    defer r1.deinit();
+
+    const url2 = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/headers", .{port});
+    var r2 = try client.get(url2, .{});
+    defer r2.deinit();
+
+    server.requestShutdown();
+    thread.join();
+
+    std.debug.print("R1 Status: {d}\n", .{r1.status});
+    std.debug.print("R2 Status: {d}\n", .{r2.status});
+}
+```
+
+### Expected output
+
+```text
+R1 Status: 200
+R2 Status: 200
+```
+
+## Retries on transient failures
+
+Retry transient connection or status failures explicitly with delay backoff:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn getHandler(_: *httpx.router.Context) anyerror!httpx.router.Response {
+    return .{
+        .status = 200,
+        .body = "{\"status\":\"ok\"}",
+        .contentType = "application/json",
+    };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .limits = .{ .maxConnections = 1 },
+    });
+    defer server.deinit();
+    try server.router.add(.GET, "/get", getHandler, .{});
+    const port = server.localPort();
+    const thread = try server.start();
+    defer thread.join();
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var urlBuf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/get", .{port});
+
+    var attempts: u32 = 0;
+    while (attempts < 3) : (attempts += 1) {
+        var response = client.get(url, .{}) catch |err| {
+            std.debug.print("Attempt {d} failed: {s}\n", .{ attempts + 1, @errorName(err) });
+            std.Io.sleep(io, std.Io.Duration.fromMilliseconds(10), .awake) catch {};
+            continue;
+        };
+        defer response.deinit();
+        std.debug.print("GET /get (with retries) -> Status: {d}\n", .{response.status});
+        return;
+    }
+    std.debug.print("All retries exhausted\n", .{});
+}
+```
+
+### Expected output
+
+```text
+GET /get (with retries) -> Status: 200
+```
+
+## Streaming response body via `Response.reader()`
+
+Consume a buffered response body incrementally using the `std.Io.Reader` returned by `response.reader()`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn bytesHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    const data = try ctx.allocator.alloc(u8, 4096);
+    @memset(data, 'A');
+    return .{
+        .status = 200,
+        .body = data,
+        .contentType = "application/octet-stream",
+    };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .limits = .{ .maxConnections = 1 },
+    });
+    defer server.deinit();
+    try server.router.add(.GET, "/bytes/4096", bytesHandler, .{});
+    const port = server.localPort();
+    const thread = try server.start();
+    defer thread.join();
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var urlBuf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/bytes/4096", .{port});
+
+    var response = try client.get(url, .{
+        .maxResponseSize = 8 * 1024 * 1024,
+    });
+    defer response.deinit();
+
+    var buf: [1024]u8 = undefined;
+    var reader = response.reader();
+    var total: usize = 0;
+    while (true) {
+        const n = try reader.readSliceShort(&buf);
+        if (n == 0) break;
+        total += n;
+    }
+    std.debug.print("Read {d} bytes\n", .{total});
+}
+```
+
+### Expected output
+
+```text
+Read 4096 bytes
+```
+
+## POST with typed JSON struct
+
+Serialize a Zig struct directly into the request body with `.json` via `client.post`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn postHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    return .{
+        .status = 200,
+        .body = try std.fmt.allocPrint(ctx.allocator, "{{\"status\":\"created\",\"received\":{s}}}", .{ctx.body}),
+        .contentType = "application/json",
+    };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .limits = .{ .maxConnections = 1 },
+    });
+    defer server.deinit();
+    try server.router.add(.POST, "/post", postHandler, .{});
+    const port = server.localPort();
+    const thread = try server.start();
+    defer thread.join();
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var urlBuf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/post", .{port});
+
+    var response = try client.post(url, .{
+        .json = .{ .name = "Alice", .role = "developer" },
+    });
+    defer response.deinit();
+
+    std.debug.print("POST /post -> Status: {d}\n", .{response.status});
+    std.debug.print("Body: {s}\n", .{response.bytes()});
+}
+```
+
+### Expected output
+
+```text
+POST /post -> Status: 200
+Body: {"status":"created","received":{"name":"Alice","role":"developer"}}
+```
+
+## Custom headers and bearer authentication
+
+Send anonymous header structs such as `.authorization` and `.xCustom` with `client.get`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn headersHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(ctx.allocator);
+    try out.appendSlice(ctx.allocator, "{\"headers\":{");
+    for (ctx.headers, 0..) |h, i| {
+        if (i > 0) try out.appendSlice(ctx.allocator, ",");
+        try out.print(ctx.allocator, "\"{s}\":\"{s}\"", .{ h.name, h.value });
+    }
+    try out.appendSlice(ctx.allocator, "}}");
+    return .{
+        .status = 200,
+        .body = try ctx.allocator.dupe(u8, out.items),
+        .contentType = "application/json",
+    };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .limits = .{ .maxConnections = 1 },
+    });
+    defer server.deinit();
+    try server.router.add(.GET, "/headers", headersHandler, .{});
+    const port = server.localPort();
+    const thread = try server.start();
+    defer thread.join();
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var urlBuf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/headers", .{port});
+
+    var response = try client.get(url, .{
+        .headers = .{
+            .authorization = "Bearer my-token",
+            .xCustom = "my-value",
+        },
+    });
+    defer response.deinit();
+
+    std.debug.print("GET /headers -> Status: {d}\n", .{response.status});
+    std.debug.print("Body: {s}\n", .{response.body});
+}
+```
+
+### Expected output
+
+```text
+GET /headers -> Status: 200
+Body: {"headers":{"Host":"127.0.0.1:54321","User-Agent":"httpx.zig/0.2.7",...}}
+```
+
+## Multipart form upload
+
+Encode text fields and file attachments into `multipart/form-data` payloads via `.multipart`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn postHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    var form = try ctx.multipart(.{});
+    defer form.deinit();
+    return .{
+        .status = 200,
+        .body = try std.fmt.allocPrint(ctx.allocator, "{{\"received_bytes\":{d},\"fields\":{d}}}", .{ ctx.body.len, form.fields.len }),
+        .contentType = "application/json",
+    };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .limits = .{ .maxConnections = 1 },
+    });
+    defer server.deinit();
+    try server.router.add(.POST, "/post", postHandler, .{});
+    const port = server.localPort();
+    const thread = try server.start();
+    defer thread.join();
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var urlBuf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/post", .{port});
+
+    var response = try client.post(url, .{
+        .multipart = .{
+            .fields = .{
+                .{ .name = "note", .value = "greeting" },
+            },
+            .files = .{
+                .{ .name = "upload", .filename = "hello.txt", .contentType = "text/plain", .data = "hello, world!" },
+            },
+        },
+    });
+    defer response.deinit();
+
+    std.debug.print("status: {d}\n", .{response.status});
+    std.debug.print("body: {s}\n", .{response.body});
+}
+```
+
+### Expected output
+
+```text
+status: 200
+body: {"received_bytes":241,"fields":1}
+```
+
+## Mutual TLS (mTLS) client verification
+
+Present a client certificate and private key under `.tls` when communicating with a server enforcing `.clientAuth = .required`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+const certPem =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIBmTCCAT+gAwIBAgIURhx0CMJWTUTFJXV9z2OlmW/cNlcwCgYIKoZIzj0EAwIw
+    \\FDESMBAGA1UEAwwJMTI3LjAuMC4xMB4XDTI2MDkwOTE4MTczOFoXDTM2MDkwNjE4
+    \\MTczOFowFDESMBAGA1UEAwwJMTI3LjAuMC4xMFkwEwYHKoZIzj0CAQYIKoZIzj0D
+    \\AQcDQgAE71D4pM0SAPK8sdt+xlEESZX/EJoKHUC+4IpPuSlOiQuCXOkN04ozVGKA
+    \\mrmUtDqQCdvmdjHbjqGY6TCszXTCnKNvMG0wHQYDVR0OBBYEFFjYJYGodkVKyvXf
+    \\4qrn7rvQx+PFMB8GA1UdIwQYMBaAFFjYJYGodkVKyvXf4qrn7rvQx+PFMA8GA1Ud
+    \\EwEB/wQFMAMBAf8wGgYDVR0RBBMwEYcEfwAAAYIJbG9jYWxob3N0MAoGCCqGSM49
+    \\BAMCA0gAMEUCIQD0sAcuw/jdWdfBrxLXY1ur2cU8F0CAkPCvS2qKn7XK4QIgAP71
+    \\95toW+Gsh8/VZlNoHL2s14olRp5zl3cYDPzKM10=
+    \\-----END CERTIFICATE-----
+;
+
+const keyPem =
+    \\-----BEGIN PRIVATE KEY-----
+    \\MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgyp549r9FrXbm02Cn
+    \\81gAdAbUzHatPYQWVDIWnQdCMPChRANCAATvUPikzRIA8ryx237GUQRJlf8Qmgod
+    \\QL7gik+5KU6JC4Jc6Q3TijNUYoCauZS0OpAJ2+Z2MduOoZjpMKzNdMKc
+    \\-----END PRIVATE KEY-----
+;
+
+fn handler(_: *httpx.router.Context) anyerror!httpx.router.Response {
+    return .{ .status = 200, .body = "mutual-hello", .contentType = "text/plain; charset=utf-8" };
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .limits = .{ .maxConnections = 2 },
+        .tls = .{
+            .certificatePem = certPem,
+            .privateKeyPem = keyPem,
+            .clientAuth = .required,
+            .clientCaPem = certPem,
+        },
+    });
+    defer server.deinit();
+
+    try server.get("/", .{ .handler = handler });
+
+    const port = server.localPort();
+    const thread = try server.start();
+    defer {
+        server.requestShutdown();
+        thread.join();
+    }
+
+    var client = httpx.Client.init(allocator, io, .{});
+    defer client.deinit();
+
+    var urlBuf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "https://127.0.0.1:{d}/", .{port});
+
+    var res = try client.get(url, .{
+        .tls = .{
+            .verify = .caBundle,
+            .caPem = certPem,
+            .clientCertPem = certPem,
+            .clientKeyPem = keyPem,
+        },
+        .timeoutMs = 15_000,
+    });
+    defer res.deinit();
+    std.debug.print("mTLS HTTPS: status={d} body={s}\n", .{ res.status, res.body });
+
+    if (client.get(url, .{
+        .tls = .{ .verify = .caBundle, .caPem = certPem },
+        .timeoutMs = 15_000,
+    })) |unexpected| {
+        var r = unexpected;
+        r.deinit();
+        return error.UnexpectedSuccess;
+    } else |_| {
+        std.debug.print("mTLS enforcement: empty-cert client rejected\n", .{});
+    }
+}
+```
+
+### Expected output
+
+```text
+mTLS HTTPS: status=200 body=mutual-hello
+mTLS enforcement: empty-cert client rejected
+```
+
+## WebSocket client over loopback
+
+Connect with bearer token authentication using `httpx.websocket.Client` and exchange frames with a local `httpx.Server`:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn echo(session: *httpx.websocket.Session, message: *httpx.websocket.Message, _: ?*anyopaque) anyerror!void {
+    try session.sendText(message.data);
+}
+
+fn wsHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    try httpx.websocket.accept(ctx, .{
+        .auth = .{ .scheme = .bearer, .token = "demo-token" },
+        .callbacks = .{ .onMessage = echo },
+    });
+    return .{};
+}
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .signals = .{ .enabled = false },
+    });
+    defer server.deinit();
+
+    try server.get("/ws", wsHandler);
+
+    const port = server.localPort();
+    const ServerThread = struct {
+        fn run(s: *httpx.Server) void {
+            s.run();
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, ServerThread.run, .{&server});
+    defer {
+        server.requestShutdown();
+        thread.join();
+    }
+
+    var urlBuf: [128]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "ws://127.0.0.1:{d}/ws", .{port});
+
+    var client = try httpx.websocket.Client.init(allocator, io, .{
+        .connectMs = 5_000,
+        .auth = .{ .scheme = .bearer, .token = "demo-token" },
+    });
+    defer client.deinit();
+
+    var session = try client.connect(url);
+    defer session.deinit();
+
+    try session.sendText("hello over websocket");
+    if (try session.receiveText()) |reply| {
+        defer allocator.free(reply);
+        std.debug.print("received: {s}\n", .{reply});
+    }
+    try session.close(1000, "done");
+}
+```
+
+### Expected output
+
+```text
+received: hello over websocket
+```
+
+## Fluent `RequestBuilder` and `client.batch()`
+
+Construct a reusable request with `client.builder(.POST, url)`, attach query parameters and headers, and dispatch multiple requests concurrently with `client.batch()`.
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var client = httpx.Client.init(allocator, io, .{ .http2 = true });
+    defer client.deinit();
+
+    var req = try client.builder(.POST, "https://httpbin.org/post");
+    defer req.deinit();
+
+    _ = try req.query("env", "prod");
+    _ = try req.header("X-Trace-Id", "req-01");
+    _ = try req.json(.{ .action = "sync" });
+
+    var res = try req.send();
+    defer res.deinit();
+    std.debug.print("builder status={d}\n", .{res.status});
+
+    const responses = try client.batch(&.{
+        .{ .url = "https://httpbin.org/get?item=1" },
+        .{ .url = "https://httpbin.org/get?item=2" },
+    }, .{});
+    defer {
+        for (responses) |*item| item.deinit();
+        allocator.free(responses);
+    }
+
+    for (responses, 0..) |item, idx| {
+        std.debug.print("batch[{d}] status={d}\n", .{ idx, item.status });
+    }
+}
+```
+
+### Expected output
+
+```text
+builder status=200
+batch[0] status=200
+batch[1] status=200
+```
+
+## Related guides
+
+- [Client guide](/httpx.zig/docs/client/)
+- [Downloads examples](/httpx.zig/docs/examples/downloads/)
+- [Protocol examples](/httpx.zig/docs/examples/protocols/)
+- [Server examples](/httpx.zig/docs/examples/server/)
+
+## Source
+
+- [Examples directory (`examples/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/examples/)
+- [Build targets (`build.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/build.zig)

@@ -1,0 +1,138 @@
+---
+title: GraphQL Server
+description: Define typed schemas, queries, resolvers, input objects, enums, and mount a GraphQL endpoint with introspection and GraphiQL.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "GraphQL Server"
+  - "server"
+  - "server.graphql"
+  - "allowGet"
+  - "query"
+  - "mutation"
+  - "types"
+---
+
+The GraphQL server executes queries against a typed schema defined in Zig. It includes a lexer, parser, type system, resolver dispatch, introspection, and integration with `httpx.docs` for GraphiQL.
+
+## Schema
+
+```zig
+const Scalar = httpx.graphql.Scalar;
+
+const Role = enum { ADMIN, USER };
+const RoleEnum = httpx.graphql.Enum("Role", Role);
+
+const User = struct {
+    id: []const u8,
+    name: []const u8,
+    email: []const u8,
+    role: Role,
+};
+
+const UserType = httpx.graphql.Type("User", .{
+    .id = Scalar.id,
+    .name = Scalar.string,
+    .email = Scalar.string,
+    .role = RoleEnum,
+});
+
+const UserFilter = httpx.graphql.Input("UserFilter", .{
+    .role = RoleEnum,
+});
+
+const UsersArgs = struct {
+    filter: ?struct { role: ?Role = null } = null,
+    limit: u16 = 10,
+};
+
+const resolvers = struct {
+    pub fn getMe(_: *httpx.graphql.Context) !User {
+        return .{ .id = "usr_101", .name = "Example User", .email = "user@example.com", .role = .ADMIN };
+    }
+
+    pub fn getUsers(_: *httpx.graphql.Context, args: UsersArgs) ![]const User {
+        // arguments arrive typed; filter.role is a Role, not a string
+        _ = args;
+        return &.{};
+    }
+};
+
+const QueryRoot = httpx.graphql.Query(.{
+    .me = .{ .type = UserType, .description = "Current user", .resolve = resolvers.getMe },
+    .users = .{
+        .type = UserType,
+        .list = true,
+        .args = .{
+            .filter = UserFilter,
+            .limit = .{ .type = Scalar.int, .default = "10" },
+        },
+        .resolve = resolvers.getUsers,
+    },
+});
+```
+
+## Mount
+
+```zig
+try server.graphql(.{
+    .query = QueryRoot,
+    .types = &.{UserType},
+    .enums = &.{RoleEnum},
+    .inputs = &.{UserFilter},
+    .introspection = true,
+    .endpoint = "/graphql",
+});
+```
+
+`server.graphql` returns `!void` and registers a POST endpoint plus optional GET handling (`allowGet` defaults to true). Mount config fields include `query`, `mutation`, `types`, `enums`, `inputs`, `interfaces`, `unions`, `introspection`, `endpoint` (default `/graphql`), `maxBodySize` (default `2 MiB`), `cors` (default `true`), `allowGet`, and `responseContentType`. The mount is owned by the server and removed by `server.deinit()`.
+
+## Type system
+
+`httpx.graphql` exports:
+
+- `Schema`: compose an executable schema from roots, types, enums, inputs, interfaces, and unions.
+- `Type(name, fields)`: define an object type.
+- `Query(fields)` and `Mutation(fields)`: define operation roots.
+- `Input(name, fields)`: define an input object type.
+- `Enum(name, ZigEnum)`: map a Zig enum to a GraphQL enum type.
+- `Interface(name, fields)` and `Union(name, types)`: define GraphQL interface and union types.
+- `Scalar`: built-in scalars (`string`, `int`, `float`, `boolean`, `id`, and others).
+- `Payload(T)`: typed client response envelope with optional `data` and `errors`.
+- `Context`: shared resolver context.
+
+Resolvers can return values or errors; errors are formatted as GraphQL `errors` entries with `data` when partial results are available.
+
+## Introspection and GraphiQL
+
+Enable `introspection = true` for GraphiQL, ReDoc, and Scalar. Mount docs UI with a matching GraphiQL endpoint:
+
+```zig
+var docs = httpx.docs.init(allocator, &server.router);
+defer docs.deinit();
+try docs.mount(.{
+    .title = "HTTPX GraphQL & REST API",
+    .version = httpx.version,
+    .openapi = .{ .enabled = true, .route = "/openapi.json" },
+    .graphiql = .{
+        .enabled = true,
+        .route = "/graphiql",
+        .graphqlEndpoint = "/graphql",
+        .defaultQuery = "{ me { id name role } }",
+    },
+});
+```
+
+## Queries and limits
+
+The execution engine enforces depth and complexity limits and handles variables, fragments, aliases, directives, inline fragments, lists, null propagation, and enums. Request bodies are limited by `maxBodySize`; oversized requests are rejected. Invalid queries return structured GraphQL errors instead of HTTP 500s.
+
+## Client counterpart
+
+Use `client.graphql(url, query, variables, opts)` and `httpx.graphql.Payload(T)` to send typed queries. See [GraphQL client](/httpx.zig/docs/client/graphql-client/).
+
+## Next steps
+
+- [Docs UI](/httpx.zig/docs/server/docs-ui/)
+- [GraphQL client](/httpx.zig/docs/client/graphql-client/)
+- [GraphQL example](/httpx.zig/docs/examples/server/)

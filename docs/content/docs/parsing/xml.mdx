@@ -1,0 +1,85 @@
+---
+title: XML Parsing
+description: Parse strict well-formed XML documents with namespaces, attributes, CDATA, comments, processing instructions, and entity decoding.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "XML Parsing"
+  - "parseXml"
+  - "namespaces"
+  - "CDATA"
+---
+
+`httpx.parsing.init(allocator, config).parseXml(source)` parses well-formed XML into an arena-backed `Document`. Unlike HTML parsing, malformed XML tags or mismatched closing elements return an explicit parse error instead of recovering partial trees.
+
+## Parse XML with namespaces and attributes
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const xml =
+        \\<?xml version="1.0" encoding="UTF-8"?>
+        \\<catalog xmlns:app="https://example.com/ns">
+        \\  <app:package id="httpx" version="0.2.7">
+        \\    <description><![CDATA[HTTP/1.x, HTTP/2 & HTTP/3 for Zig]]></description>
+        \\  </app:package>
+        \\</catalog>
+    ;
+
+    var doc = try httpx.parsing.init(allocator, .{}).parseXml(xml);
+    defer doc.deinit();
+
+    if (try doc.selectFirst("description")) |desc| {
+        std.debug.print("desc={s}\n", .{try desc.text()});
+    }
+    if (try doc.selectFirst("[id=httpx]")) |pkg| {
+        std.debug.print("version={s}\n", .{pkg.attr("version") orelse ""});
+    }
+}
+```
+
+```text
+desc=HTTP/1.x, HTTP/2 & HTTP/3 for Zig
+version=0.2.7
+```
+
+## Fetch XML over HTTP
+
+```zig
+var doc = try client.xml.fetch("https://example.com/data.xml", .{ .timeoutMs = 10_000 });
+defer doc.deinit();
+```
+
+Use `client.document.fetch(url, opts)` when the response `Content-Type` determines whether the payload is parsed as HTML or XML.
+
+## Configuration and Document API
+
+<Tabs items={['DocumentMethods', 'ParserConfig', 'ParserLimits']}>
+  <Tab value="DocumentMethods">
+    <auto-type-table path="../../../src/lib/schemas/core.ts" name="DocumentMethods" />
+  </Tab>
+  <Tab value="ParserConfig">
+    <auto-type-table path="../../../src/lib/schemas/core.ts" name="ParserConfig" />
+  </Tab>
+  <Tab value="ParserLimits">
+    <auto-type-table path="../../../src/lib/schemas/core.ts" name="ParserLimits" />
+  </Tab>
+</Tabs>
+
+## Next steps
+
+- [DOM and CSS Selectors](/httpx.zig/docs/parsing/dom-and-selectors/)
+- [XML Sitemaps](/httpx.zig/docs/parsing/sitemaps/)
+- [Feeds (RSS, Atom, JSON)](/httpx.zig/docs/parsing/feeds/)
+
+## Source
+
+- [Document (`src/parsing/document.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/parsing/document.zig)
+- [DOM (`src/parsing/dom.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/parsing/dom.zig)

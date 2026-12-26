@@ -1,0 +1,96 @@
+---
+title: Parsing
+description: HTML, XML, DOM and CSS selectors, RSS/Atom/JSON feeds, robots.txt rules, and XML sitemaps.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Parsing"
+  - "HTML"
+  - "XML"
+  - "CSS selectors"
+  - "RSS"
+  - "robots.txt"
+  - "sitemap"
+---
+
+`httpx.parsing` provides native Zig parsers for HTML, XML, DOM/CSS selectors, RSS/Atom/JSON feeds, `robots.txt`, and XML sitemaps with explicit `std.mem.Allocator` ownership and bounded `ParserLimits`.
+
+## Guides in this section
+
+<Cards>
+  <Card
+    title="HTML Parsing"
+    description="Parse HTML5 documents, extract metadata, links, images, forms, scripts, and apply incremental edits."
+    href="/httpx.zig/docs/parsing/html/"
+  />
+  <Card
+    title="XML Parsing"
+    description="Parse strict well-formed XML with namespaces, attributes, CDATA, comments, and processing instructions."
+    href="/httpx.zig/docs/parsing/xml/"
+  />
+  <Card
+    title="DOM and CSS Selectors"
+    description="Traverse NodeHandle trees and query elements with doc.select(), doc.selectFirst(), and doc.getElementById()."
+    href="/httpx.zig/docs/parsing/dom-and-selectors/"
+  />
+  <Card
+    title="Feeds (RSS, Atom, JSON)"
+    description="Parse RSS 2.0, Atom 1.0, and JSON Feed documents with explicit feed cleanup."
+    href="/httpx.zig/docs/parsing/feeds/"
+  />
+  <Card
+    title="robots.txt"
+    description="Evaluate Allow/Disallow longest-match rules, crawl delays, and sitemap directives."
+    href="/httpx.zig/docs/parsing/robots/"
+  />
+  <Card
+    title="XML Sitemaps"
+    description="Parse <urlset> entries and sitemap index files for loc, lastMod, changeFreq, and priority."
+    href="/httpx.zig/docs/parsing/sitemaps/"
+  />
+</Cards>
+
+## Quick start
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var parser = httpx.parsing.init(allocator, .{});
+    var doc = try parser.parseHtml("<html><head><title>httpx.zig</title></head><body><h1>Hello</h1></body></html>");
+    defer doc.deinit();
+
+    std.debug.print("title={s}\n", .{try doc.title()});
+}
+```
+
+```text
+title=httpx.zig
+```
+
+## Parser configuration
+
+<Tabs items={['ParserConfig', 'ParserLimits']}>
+  <Tab value="ParserConfig">
+    <auto-type-table path="../../../src/lib/schemas/core.ts" name="ParserConfig" />
+  </Tab>
+  <Tab value="ParserLimits">
+    <auto-type-table path="../../../src/lib/schemas/core.ts" name="ParserLimits" />
+  </Tab>
+</Tabs>
+
+## Related guides
+
+- [Client connectivity and parsing](/httpx.zig/docs/client/connectivity-and-parsing/)
+- [Compression](/httpx.zig/docs/compression/)
+- [Networking and parsing examples](/httpx.zig/docs/examples/networking-and-parsing/)
+
+## Source
+
+- [HTML/XML/feed parsers (`src/parsing/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/parsing/)

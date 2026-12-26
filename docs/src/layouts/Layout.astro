@@ -1,0 +1,251 @@
+---
+import { ClientRouter } from "astro:transitions";
+import "@/styles/global.css";
+import {
+    analytics,
+    appDescription,
+    appName,
+    author,
+    defaultKeywords,
+    mergeKeywords,
+    siteUrl,
+    withBase,
+} from "@/lib/shared";
+
+interface Props {
+    title: string;
+    description?: string;
+    image?: string;
+    canonical?: string;
+    keywords?: string[] | string;
+    noindex?: boolean;
+    type?: "website" | "article";
+    markdownUrl?: string;
+    lastModified?: Date;
+    jsonLd?: unknown;
+}
+
+const {
+    title,
+    description = appDescription,
+    image = `${siteUrl}/og/home/image.webp`,
+    canonical,
+    keywords,
+    noindex = false,
+    type = "website",
+    markdownUrl,
+    lastModified,
+    jsonLd,
+} = Astro.props;
+
+const fullTitle =
+    title === appName || title.includes(`| ${appName}`)
+        ? title
+        : `${title} | ${appName}`;
+const canonicalHref =
+    canonical ?? new URL(Astro.url.pathname, Astro.site).toString();
+const keywordText = Array.isArray(keywords)
+    ? mergeKeywords(defaultKeywords, keywords).join(", ")
+    : (keywords ?? defaultKeywords.join(", "));
+const ogImage = image.startsWith("http")
+    ? image
+    : `${siteUrl}${withBase(image)}`;
+const jsonLdText = jsonLd
+    ? JSON.stringify(jsonLd).replace(/</g, "\\u003c")
+    : undefined;
+const fontHref =
+    "https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap";
+---
+
+<html lang="en" transition:animate="none">
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>{fullTitle}</title>
+        <meta name="description" content={description} />
+        <meta name="keywords" content={keywordText} />
+        <meta name="author" content={author.name} />
+        <meta name="publisher" content={author.name} />
+        <meta name="generator" content={Astro.generator} />
+
+        {noindex ? (
+            <meta name="robots" content="noindex, nofollow" />
+        ) : (
+            <meta
+                name="robots"
+                content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1"
+            />
+        )}
+        {!noindex && <link rel="canonical" href={canonicalHref} />}
+
+        <link rel="icon" href={withBase("/favicon.ico")} sizes="any" />
+        <link
+            rel="icon"
+            type="image/png"
+            sizes="32x32"
+            href={withBase("/favicon-32x32.png")}
+        />
+        <link
+            rel="icon"
+            type="image/png"
+            sizes="16x16"
+            href={withBase("/favicon-16x16.png")}
+        />
+        <link rel="icon" type="image/svg+xml" href={withBase("/logo.svg")} />
+        <link
+            rel="apple-touch-icon"
+            sizes="180x180"
+            href={withBase("/apple-touch-icon.png")}
+        />
+        <link rel="manifest" href={withBase("/site.webmanifest")} />
+        <meta
+            name="theme-color"
+            content="#0b0f19"
+            media="(prefers-color-scheme: dark)"
+        />
+        <meta
+            name="theme-color"
+            content="#ffffff"
+            media="(prefers-color-scheme: light)"
+        />
+
+        <link
+            rel="alternate"
+            type="application/rss+xml"
+            title={`${appName} Documentation RSS Feed`}
+            href={withBase("/rss.xml")}
+        />
+        <link
+            rel="alternate"
+            type="text/plain"
+            title="llms.txt"
+            href={withBase("/llms.txt")}
+        />
+        <link
+            rel="alternate"
+            type="text/plain"
+            title="llms-full.txt"
+            href={withBase("/llms-full.txt")}
+        />
+        <link
+            rel="alternate"
+            type="application/json"
+            title="AI Documentation Catalog"
+            href={withBase("/ai-catalog.json")}
+        />
+        {markdownUrl && (
+            <link rel="alternate" type="text/markdown" href={markdownUrl} />
+        )}
+        {!noindex && (
+            <link
+                rel="sitemap"
+                type="application/xml"
+                href={withBase("/sitemap.xml")}
+            />
+        )}
+
+        <meta property="og:type" content={type} />
+        <meta property="og:site_name" content={appName} />
+        <meta property="og:locale" content="en_US" />
+        <meta property="og:title" content={fullTitle} />
+        <meta property="og:description" content={description} />
+        <meta property="og:url" content={canonicalHref} />
+        <meta property="og:image" content={ogImage} />
+        <meta property="og:image:width" content="1200" />
+        <meta property="og:image:height" content="630" />
+        <meta property="og:image:alt" content={`${title} | ${appName}`} />
+        {type === "article" && lastModified && (
+            <meta
+                property="article:modified_time"
+                content={lastModified.toISOString()}
+            />
+        )}
+        {type === "article" && (
+            <meta property="article:author" content={author.name} />
+        )}
+
+        <meta name="twitter:card" content="summary_large_image" />
+        <meta name="twitter:site" content={author.handle} />
+        <meta name="twitter:creator" content={author.handle} />
+        <meta name="twitter:title" content={fullTitle} />
+        <meta name="twitter:description" content={description} />
+        <meta name="twitter:image" content={ogImage} />
+
+        <link rel="preconnect" href="https://fonts.googleapis.com" />
+        <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+        <link rel="stylesheet" href={fontHref} />
+
+        {jsonLdText && (
+            <script type="application/ld+json" set:html={jsonLdText} />
+        )}
+
+        <meta
+            name="google-adsense-account"
+            content={analytics.adsenseClientId}
+        />
+        <!-- AdSense and analytics run as plain CDN/inline head scripts. -->
+        <script
+            is:inline
+            async
+            src={`https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=${analytics.adsenseClientId}`}
+            crossorigin="anonymous"
+        ></script>
+        <script
+            is:inline
+            async
+            src={`https://www.googletagmanager.com/gtag/js?id=${analytics.gaId}`}
+        ></script>
+        <script is:inline define:vars={{ gaId: analytics.gaId }}>
+            window.dataLayer = window.dataLayer || [];
+            function gtag() {
+                dataLayer.push(arguments);
+            }
+            gtag("js", new Date());
+            gtag("config", gaId);
+        </script>
+        <script is:inline define:vars={{ gtmId: analytics.gtmId }}>
+            (function (w, d, s, l, i) {
+                w[l] = w[l] || [];
+                w[l].push({
+                    "gtm.start": new Date().getTime(),
+                    event: "gtm.js",
+                });
+                var f = d.getElementsByTagName(s)[0],
+                    j = d.createElement(s),
+                    dl = l != "dataLayer" ? "&l=" + l : "";
+                j.async = true;
+                j.src = "https://www.googletagmanager.com/gtm.js?id=" + i + dl;
+                f.parentNode.insertBefore(j, f);
+            })(window, document, "script", "dataLayer", gtmId);
+        </script>
+        <script is:inline define:vars={{ clarityId: analytics.clarityId }}>
+            (function (c, l, a, r, i, t, y) {
+                c[a] =
+                    c[a] ||
+                    function () {
+                        (c[a].q = c[a].q || []).push(arguments);
+                    };
+                t = l.createElement(r);
+                t.async = 1;
+                t.src = "https://www.clarity.ms/tag/" + i;
+                y = l.getElementsByTagName(r)[0];
+                y.parentNode.insertBefore(t, y);
+            })(window, document, "clarity", "script", clarityId);
+        </script>
+
+        <ClientRouter />
+        <slot name="head" />
+    </head>
+    <body class="flex flex-col min-h-screen antialiased font-sans">
+        <noscript>
+            <iframe
+                src={`https://www.googletagmanager.com/ns.html?id=${analytics.gtmId}`}
+                height="0"
+                width="0"
+                style="display:none;visibility:hidden"
+                title="Google Tag Manager"
+            ></iframe>
+        </noscript>
+        <slot />
+    </body>
+</html>

@@ -1,0 +1,118 @@
+---
+title: Project Integration
+description: Wire the httpx module into build.zig and build.zig.zon, including Windows link libraries and cross-compilation.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Project Integration"
+  - "getting started"
+  - "build.zig.zon"
+  - "build.zig"
+  - "zstd"
+  - "brotli"
+  - "env"
+---
+
+After `zig fetch --save` adds the dependency to `build.zig.zon`, expose it to your executable in `build.zig`.
+
+## build.zig.zon dependency
+
+```zig
+.{
+    .name = .my_app,
+    .version = "0.1.0",
+    .fingerprint = 0x1234567890abcdef,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .httpx = .{
+            .url = "https://github.com/muhammad-fiaz/httpx.zig/archive/refs/tags/0.2.7.tar.gz",
+            .hash = "httpx-0.2.7-...",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}
+```
+
+## build.zig wiring
+
+```zig
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const httpx_dep = b.dependency("httpx", .{
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const exe = b.addExecutable(.{
+        .name = "my-app",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+
+    exe.root_module.addImport("httpx", httpx_dep.module("httpx"));
+
+    // Windows needs the Winsock libraries.
+    if (target.result.os.tag == .windows) {
+        exe.root_module.link_libc = true;
+        exe.root_module.linkSystemLibrary("ws2_32", .{ .use_pkg_config = .no });
+        exe.root_module.linkSystemLibrary("mswsock", .{ .use_pkg_config = .no });
+    } else {
+        exe.root_module.link_libc = true;
+    }
+
+    b.installArtifact(exe);
+}
+```
+
+`httpx_dep.module("httpx")` returns the root module with its own dependencies (`zstd`, `brotli`, `env`, `loaders`, `tint`, `regex`, `zigantic`) already attached. Do not add those packages directly to your module.
+
+## Import in Zig
+
+```zig
+const httpx = @import("httpx");
+```
+
+## Allocator and I/O setup
+
+Every high-level API needs an allocator and a `std.Io` value. A typical foreground program uses:
+
+```zig
+var gpa: std.heap.DebugAllocator(.{}) = .init;
+defer _ = gpa.deinit();
+const allocator = gpa.allocator();
+const io = std.Io.Threaded.global_single_threaded.io();
+```
+
+- Use `DebugAllocator` during development to catch leaks.
+- Use `std.heap.smp_allocator` or an arena in production when appropriate.
+- `std.Io.Threaded.global_single_threaded.io()` is convenient for examples. For concurrent programs, create and pass an I/O implementation that matches your threading model.
+- The client and server store the allocator and I/O values you pass to `init`. They must outlive the client or server.
+
+## Cross-compilation
+
+```bash
+zig build -Dtarget=aarch64-linux
+zig build -Dtarget=x86_64-windows
+zig build -Dtarget=aarch64-macos
+zig build -Dtarget=x86-windows
+```
+
+32-bit macOS (`x86-macos`) is not supported by Zig 0.17's standard library.
+
+## Next steps
+
+- [Your first request](/httpx.zig/docs/getting-started/first-request/)
+- [Your first server](/httpx.zig/docs/getting-started/first-server/)
+- [Allocators and I/O](/httpx.zig/docs/fundamentals/allocators-and-io/)
+
+## Source
+
+- [Build configuration (`build.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/build.zig)
+- [Package manifest (`build.zig.zon`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/build.zig.zon)

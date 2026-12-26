@@ -1,0 +1,240 @@
+---
+title: Documentation Website
+description: Build and contribute to the static Astro and Fumadocs documentation site hosted on GitHub Pages.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Documentation Website"
+  - "contributing"
+  - "astro.config.mjs"
+  - "docs"
+  - "meta"
+  - "llms.txt"
+  - "docsLlms"
+---
+
+The documentation site lives in `docs/` and is a static Astro application built with Fumadocs, React islands, and shadcn UI. It is hosted on GitHub Pages at `https://muhammad-fiaz.github.io/httpx.zig/` with the base path `/httpx.zig`.
+
+<Callout type="info" title="Static output">
+  Every route is prerendered at build time into `docs/dist`. The build supports GitHub Pages project hosting without a server runtime.
+</Callout>
+
+## Stack
+
+- Astro `7.5.1` with `site: 'https://muhammad-fiaz.github.io'`, `base: '/httpx.zig'`, `trailingSlash: 'ignore'`, and `build.format: 'directory'`.
+- `@fumadocs/astro` and `@fumadocs/satteri` for content collections, page trees, search, LLM exports, and MDX rendering.
+- React 19 islands via `@astrojs/react` and `fumadocs-ui` with the Base UI adapter.
+- shadcn UI and `@ui-sdk/react` components in `src/components/ui/`.
+- Tailwind CSS 4, Shiki with Twoslash, Mermaid, and `fumadocs-typescript`.
+- Bun for dependency management and scripts.
+
+## Commands
+
+Run from the `docs/` directory:
+
+<Tabs items={['Development', 'Production build']}>
+  <Tab value="Development">
+    ```bash
+    bun install --frozen-lockfile
+    bun run dev
+    ```
+
+    Open `http://127.0.0.1:4321/httpx.zig/`. The dev server binds to `127.0.0.1` with base path `/httpx.zig`.
+  </Tab>
+  <Tab value="Production build">
+    ```bash
+    bun install --frozen-lockfile
+    bun run types:check
+    bun run build
+    bun run preview
+    ```
+
+    The static site is written to `docs/dist`. The preview server runs at `http://127.0.0.1:4321/httpx.zig/`.
+  </Tab>
+</Tabs>
+
+`bun run types:check` runs `astro sync` to generate content types, then `tsc --noEmit`. `bun run build` runs `astro build`.
+
+## Project layout
+
+<Files>
+  <Folder name="docs" defaultOpen>
+    <Folder name="content">
+      <Folder name="docs" defaultOpen>
+        <File name="index.mdx" />
+        <File name="meta.json" />
+        <Folder name="client" />
+        <Folder name="server" />
+        <Folder name="protocols" />
+      </Folder>
+    </Folder>
+    <Folder name="public">
+      <File name="logo.svg" />
+      <File name="favicon.ico" />
+      <File name="robots.txt" />
+      <File name="site.webmanifest" />
+    </Folder>
+    <Folder name="src" defaultOpen>
+      <File name="astro.config.mjs" />
+      <Folder name="layouts">
+        <File name="Layout.astro" />
+      </Folder>
+      <Folder name="pages">
+        <File name="index.astro" />
+        <File name="docs/[...slug].astro" />
+        <File name="[...path].ts" />
+        <File name="api/search.ts" />
+        <File name="rss.xml.ts" />
+        <File name="sitemap.xml.ts" />
+        <File name="og/..." />
+      </Folder>
+      <Folder name="components">
+        <Folder name="home" />
+        <Folder name="ui" />
+        <File name="mdx.tsx" />
+        <File name="docs.tsx" />
+        <File name="provider.tsx" />
+        <File name="footer.tsx" />
+        <File name="section.tsx" />
+      </Folder>
+      <Folder name="lib" defaultOpen>
+        <File name="shared.ts" />
+        <File name="source.ts" />
+        <File name="seo.ts" />
+        <File name="rss.ts" />
+        <File name="home-code.ts" />
+        <File name="docs-types.ts" />
+      </Folder>
+      <Folder name="styles">
+        <File name="global.css" />
+      </Folder>
+    </Folder>
+    <File name="astro.config.mjs" />
+    <File name="package.json" />
+  </Folder>
+</Files>
+
+Key files:
+
+- `astro.config.mjs` registers the Fumadocs integration, Sätteri Mermaid/Files/Auto Type Table plugins, Shiki themes, and the Twoslash transformer.
+- `src/content.config.ts` defines the `docs` and `meta` content collections with `pageLoader()` and `metaLoader()`.
+- `src/pages/index.astro` renders the landing page with pure Astro sections (`HeroSection.astro`, `FeaturesSection.astro`, `CommunityAndCtaSection.astro`, `Footer.astro`) and React islands only for interactive controls (`HeroActions.tsx`).
+- `src/pages/docs/[...slug].astro` renders docs pages with the `<Docs client:load>` island, `EditOnGitHub`, and `PageLastUpdate`.
+- `src/pages/[...path].ts` serves `llms.txt`, `llms-full.txt`, and per-page Markdown from `docsLlms`.
+- `src/pages/ai-catalog.json.ts` and `src/pages/.well-known/ai-catalog.json.ts` emit AI/LLM discovery catalogs alongside `rss.xml.ts`, `sitemap.xml.ts`, `api/search.ts`, and `og/...`.
+- `src/layouts/Layout.astro` owns SEO metadata, icons, canonical URLs, RSS/llms links, JSON-LD, fonts, analytics, and AdSense scripts.
+- `src/lib/shared.ts` holds site constants, `basePath`, `withBase()`, canonical helpers, author details, and analytics identifiers.
+- `src/components/mdx.tsx` maps Fumadocs MDX components and wraps page content in `DocsBody`.
+- `src/components/home/*.astro` and `src/components/home/*.tsx` hold modular homepage sections (`FeaturesSection.astro`, `HeroActions.tsx`). Keep `src/components/ui/` for shadcn components.
+
+## Writing pages
+
+Each folder under `docs/content/docs/` has a `meta.json` listing its pages in order, plus `.mdx` files with frontmatter:
+
+```mdx
+---
+title: Page Title
+description: One-sentence summary used in navigation, metadata, and llms.txt.
+---
+
+Content here. Use fenced Zig code blocks and Mermaid diagrams.
+```
+
+Guidelines:
+
+- Document the real API from `src/`. Options are anonymous struct literals (`.{ .timeoutMs = 5_000 }`), not invented `Config{}` types.
+- Use `/httpx.zig/docs/section/page/` for internal links in MDX.
+- Use `mermaid` fences for architecture and flow diagrams.
+- Use MDX components mapped in `src/components/mdx.tsx`: `Callout`, `Cards`, `Steps`, `Tabs`, `Tab`, `Accordion`, `Accordions`, `TypeTable`, `Files`, `Mermaid`, `ImageZoom`, and `Banner`. Avoid `<InlineTOC />` on docs pages since the right-hand table of contents sidebar is already rendered automatically.
+- Use `<auto-type-table path="..." name="..." />` to render real TypeScript interfaces from `src/lib/`.
+- Do not add new dependencies without a clear need; use existing Fumadocs and shadcn components.
+
+## TypeScript examples and Twoslash
+
+TypeScript code blocks can use Twoslash when they are self-contained and typecheck against the project's installed TypeScript. Here is a small live example:
+
+```ts twoslash
+const basePath: string = '/httpx.zig';
+const docsRoute: string = `${basePath}/docs/`;
+console.log(docsRoute);
+```
+
+Twoslash runs during the build; if a block fails typechecking, the build fails. Keep Twoslash blocks minimal and dependency-free unless the imports exist in `docs/package.json`. Zig code is highlighted with Shiki, not Twoslash.
+
+### Auto Type Table
+
+Auto Type Table reads TypeScript interfaces from the source file and renders them as API tables. The path is relative to the MDX file:
+
+<auto-type-table path="../../../src/lib/docs-types.ts" name="FooterColumn" />
+
+<auto-type-table path="../../../src/lib/seo.ts" name="PageMetadataInput" />
+
+### Type Table
+
+Use `TypeTable` for short option maps written directly in MDX:
+
+<TypeTable
+  type={{
+    'basePath': {
+      type: 'string',
+      description: 'Public project base path configured in astro.config.mjs.',
+      default: "'/httpx.zig'",
+    },
+    'trailingSlash': {
+      type: "'ignore' | 'always' | 'never'",
+      description: 'Allow matching routes with or without trailing slashes during static export.',
+      default: "'ignore'",
+    },
+    'build.format': {
+      type: "'directory'",
+      description: 'Write each route as folder/index.html.',
+      default: "'directory'",
+    },
+  }}
+/>
+
+## Static GitHub Pages requirements
+
+Because the site is exported statically with a project base path:
+
+- Never use request-time server rendering or dynamic APIs; all routes must build statically.
+- Prefix raw URLs used in `<a href>`, `<img src>`, `fetch()`, manifests, and machine-readable files with `withBase(...)` from `src/lib/shared.ts`.
+- React components use plain anchors with `href={withBase('/docs/...')}`. There is no Next.js router or `<Link>`.
+- Put the `/httpx.zig/` prefix directly on internal Markdown links and JSX attributes in MDX.
+- The Fumadocs source loader uses `baseUrl: '/httpx.zig/docs'`, so sidebar, search, and page-tree URLs include the base path.
+- Do not add runtime environment variables that are needed only at request time; build-time values are inlined.
+- Generated outputs to verify after `bun run build`: pages under `dist/docs/.../index.html`, `dist/api/search`, `dist/llms.txt`, `dist/llms-full.txt`, `dist/ai-catalog.json`, `dist/.well-known/ai-catalog.json`, `dist/docs/*.md`, `dist/og/...`, `dist/rss.xml`, `dist/sitemap.xml`, `dist/robots.txt`, and `dist/404.html`.
+- `docs/dist`, `docs/.astro`, and `docs/.cache` are build artifacts and must not be committed.
+
+## Metadata and SEO
+
+- `src/layouts/Layout.astro` builds root metadata, per-page canonical URLs, keywords, Open Graph, Twitter cards, RSS/llms links, icons, and JSON-LD.
+- `src/lib/seo.ts` builds home and docs JSON-LD and breadcrumbs. `src/lib/shared.ts` provides `canonicalUrl()`, `getPageImageUrl()`, and keyword helpers.
+- Canonical URLs use `https://muhammad-fiaz.github.io` plus the `/httpx.zig/` base path.
+- Metadata references `favicon.ico`, `favicon-16x16.png`, `favicon-32x32.png`, `apple-touch-icon.png`, `android-chrome-192x192.png`, `android-chrome-512x512.png`, `logo.svg`, `site.webmanifest`, and `robots.txt` in `public/`; keep files in `public/` present.
+- The sitemap includes the home page and every docs page; `robots.txt` points to the sitemap. `rss.xml.ts` publishes updates from page data.
+
+## CI
+
+`.github/workflows/deploy-docs.yml` builds the static site and deploys `docs/dist` to GitHub Pages on pushes to `main` and manual dispatch. `.github/workflows/ci.yml` runs the documentation job using Bun:
+
+```bash
+bun install --frozen-lockfile
+bun run types:check
+bun run build
+```
+
+## Site assets
+
+![httpx.zig site icon](/httpx.zig/android-chrome-512x512.png)
+
+## Next steps
+
+- [Contributing](/httpx.zig/docs/contributing/)
+- [Troubleshooting](/httpx.zig/docs/reference/troubleshooting/)
+- [Project information](/httpx.zig/docs/reference/project/)
+
+## Source
+
+- [Contributing guide (`CONTRIBUTING.md`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/CONTRIBUTING.md)
+- [Documentation source (`docs/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/docs/)

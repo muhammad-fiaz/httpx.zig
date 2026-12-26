@@ -1,32 +1,32 @@
 //! Shared synchronization primitives for Zig 0.17 thread and I/O code.
 //!
-//! Low-overhead primitives for the httpx concurrency model:
-//!
-//! - `Spinlock` — thin spinlock wrapping `std.atomic.Mutex` (tryLock/unlock).
-//! - `Semaphore` — counting semaphore backed by Zig 0.17 `std.Io.Semaphore`.
-//!   Waits block through the I/O backend rather than spinning.
-//! - `Once` — one-shot initialization gate that ensures a function runs
-//!   exactly once across threads.
-//!
-//! These primitives underpin the worker pool and connection pool
-//! subsystems.
+//! Provides a spinlock, a counting semaphore that waits through the I/O
+//! backend, and a one-shot initialization gate used by worker and
+//! connection pools.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Blocking spinlock built on `std.atomic.Mutex` (tryLock/unlock).
 pub const Spinlock = struct {
+    /// Underlying atomic mutex; initialized to `.unlocked`.
     inner: std.atomic.Mutex = .unlocked,
 
+    /// Returns an unlocked spinlock. The value may be copied but must then be
+    /// treated as one logical lock: copy before first use only.
     pub fn init() Spinlock {
         return .{};
     }
 
+    /// Acquires the lock, spinning with `std.atomic.spinLoopHint` until it is
+    /// free. Busy-waits, so hold it only for short critical sections.
     pub fn lock(self: *Spinlock) void {
         while (!self.inner.tryLock()) {
             std.atomic.spinLoopHint();
         }
     }
 
+    /// Releases a lock held by the calling thread.
     pub fn unlock(self: *Spinlock) void {
         self.inner.unlock();
     }
@@ -35,23 +35,55 @@ pub const Spinlock = struct {
 /// Counting semaphore backed by Zig 0.17's futex-capable `std.Io.Semaphore`.
 /// Blocking waits suspend the kernel thread rather than polling. The I/O
 /// context is borrowed and must outlive the semaphore's users.
-pub const Semaphore = struct {
+/// On WASM (single-threaded), this is a no-op since there is no concurrency.
+pub const Semaphore = if (builtin.cpu.arch == .wasm32) struct {
     io: std.Io,
+    permits: u32,
+
+    pub fn init(io: std.Io, initial: u32) @This() {
+        return .{ .io = io, .permits = initial };
+    }
+
+    pub fn post(self: *@This()) void {
+        self.permits += 1;
+    }
+
+    pub fn wait(self: *@This()) void {
+        if (self.permits > 0) self.permits -= 1;
+    }
+
+    pub fn tryWait(self: *@This()) bool {
+        if (self.permits == 0) return false;
+        self.permits -= 1;
+        return true;
+    }
+} else struct {
+    /// Borrowed I/O context used for blocking waits and wakeups. Must outlive
+    /// every user of this semaphore.
+    io: std.Io,
+    /// Standard-library semaphore state; `permits` holds the current count.
     inner: std.Io.Semaphore,
 
-    pub fn init(io: std.Io, initial: u32) Semaphore {
+    /// Creates a semaphore with `initial` available permits. Never allocates
+    /// and never fails; the value is usable immediately.
+    pub fn init(io: std.Io, initial: u32) @This() {
         return .{ .io = io, .inner = .{ .permits = initial } };
     }
 
-    pub fn post(self: *Semaphore) void {
+    /// Increments the permit count and wakes one waiting thread.
+    pub fn post(self: *@This()) void {
         self.inner.post(self.io);
     }
 
-    pub fn wait(self: *Semaphore) void {
+    /// Blocks until a permit is available, then consumes it. Not cancellable;
+    /// the caller cannot abort the wait.
+    pub fn wait(self: *@This()) void {
         self.inner.waitUncancelable(self.io);
     }
 
-    pub fn tryWait(self: *Semaphore) bool {
+    /// Consumes a permit without blocking. Returns `false` when the count is
+    /// zero.
+    pub fn tryWait(self: *@This()) bool {
         if (!self.inner.mutex.tryLock()) return false;
         defer self.inner.mutex.unlock(self.io);
         if (self.inner.permits == 0) return false;
@@ -61,19 +93,25 @@ pub const Semaphore = struct {
     }
 };
 
-/// One-shot initialization gate.
+/// One-shot initialization gate for running a void function exactly once.
 ///
-/// Zig 0.17.0 still ships no `std.Once` (checked against the installed
-/// standard library), so this gate is kept. It is a thin spinlock plus a
-/// two-state atomic; the blocked path is the cold one-shot case only.
+/// Uses a spinlock plus a two-state atomic; the blocked path is only taken
+/// in the cold one-shot case.
 pub const Once = struct {
-    state: std.atomic.Value(u8) = .init(0), // 0=idle 1=running 2=done
+    /// Lifecycle state: `0` idle, `1` running, or `2` done.
+    state: std.atomic.Value(u8) = .init(0),
+    /// Serializes the first caller so the wrapped function runs once.
     mu: Spinlock = .{},
 
+    /// Returns a gate that has not yet run its function.
     pub fn init() Once {
         return .{};
     }
 
+    /// Runs `f` on the first call and does nothing on later calls.
+    ///
+    /// Concurrent callers block on an internal spinlock until the first
+    /// runner finishes, then observe the done state.
     pub fn call(self: *Once, comptime f: fn () void) void {
         // Fast path: already done.
         if (self.state.load(.acquire) == 2) return;
@@ -90,6 +128,7 @@ pub const Once = struct {
         self.state.store(2, .release);
     }
 
+    /// Reports whether the wrapped function has completed.
     pub fn isDone(self: *const Once) bool {
         return self.state.load(.acquire) == 2;
     }

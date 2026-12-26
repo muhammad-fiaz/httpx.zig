@@ -1,0 +1,752 @@
+//! TLS 1.2 handshake message encoding, decoding, and dual-hash transcript
+//! (RFC 5246 §7.4, RFC 5746 SCSV, RFC 7301 ALPN, RFC 7627 EMS,
+//! RFC 8422 ECDHE, RFC 8446 §4.1.3 downgrade sentinel).
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const alpnMod = @import("../common/alpn.zig");
+const certMod = @import("../common/certificate.zig");
+const cipher = @import("cipher.zig");
+
+const Sha256 = std.crypto.hash.sha2.Sha256;
+const Sha384 = std.crypto.hash.sha2.Sha384;
+
+/// RFC 5746 TLS_EMPTY_RENEGOTIATION_INFO_SCSV pseudo-cipher suite.
+pub const emptyRenegotiationInfoScsv: u16 = 0x00FF;
+
+/// RFC 8446 §4.1.3 downgrade sentinel placed in `ServerHello.random[24..32]`
+/// by TLS 1.3-capable servers negotiating TLS 1.2.
+pub const tls12DowngradeSentinel = [8]u8{ 'D', 'O', 'W', 'N', 'G', 'R', 'D', 0x01 };
+
+/// Reports whether `serverRandom` carries the RFC 8446 TLS 1.2 downgrade sentinel.
+pub fn hasDowngradeSentinel(serverRandom: [32]u8) bool {
+    return std.mem.eql(u8, serverRandom[24..32], &tls12DowngradeSentinel);
+}
+
+pub const HandshakeType = enum(u8) {
+    client_hello = 1,
+    server_hello = 2,
+    certificate = 11,
+    server_key_exchange = 12,
+    certificate_request = 13,
+    server_hello_done = 14,
+    certificate_verify = 15,
+    client_key_exchange = 16,
+    finished = 20,
+    new_session_ticket = 4,
+
+    pub fn fromWire(b: u8) ?HandshakeType {
+        return switch (b) {
+            1 => .client_hello,
+            2 => .server_hello,
+            11 => .certificate,
+            12 => .server_key_exchange,
+            13 => .certificate_request,
+            14 => .server_hello_done,
+            15 => .certificate_verify,
+            16 => .client_key_exchange,
+            20 => .finished,
+            4 => .new_session_ticket,
+            else => null,
+        };
+    }
+};
+
+/// Dual SHA-256 / SHA-384 transcript hash so cipher suite negotiation selects
+/// the matching digest without buffering the entire handshake.
+pub const Transcript = struct {
+    sha256: Sha256 = Sha256.init(.{}),
+    sha384: Sha384 = Sha384.init(.{}),
+
+    pub fn update(self: *Transcript, bytes: []const u8) void {
+        self.sha256.update(bytes);
+        self.sha384.update(bytes);
+    }
+
+    pub fn finish256(self: *const Transcript) [32]u8 {
+        var c = self.sha256;
+        return c.finalResult();
+    }
+
+    pub fn finish384(self: *const Transcript) [48]u8 {
+        var c = self.sha384;
+        return c.finalResult();
+    }
+};
+
+fn wrapHandshake(allocator: Allocator, msgType: HandshakeType, body: []const u8) ![]u8 {
+    if (body.len > 0xFFFFFF) return error.MessageTooLarge;
+    const out = try allocator.alloc(u8, 4 + body.len);
+    out[0] = @backingInt(msgType);
+    out[1] = @intCast((body.len >> 16) & 0xFF);
+    out[2] = @intCast((body.len >> 8) & 0xFF);
+    out[3] = @intCast(body.len & 0xFF);
+    @memcpy(out[4..], body);
+    return out;
+}
+
+fn appendU16(list: *std.ArrayList(u8), a: Allocator, v: u16) !void {
+    var b: [2]u8 = undefined;
+    std.mem.writeInt(u16, &b, v, .big);
+    try list.appendSlice(a, &b);
+}
+
+fn appendExt(exts: *std.ArrayList(u8), a: Allocator, extType: u16, data: []const u8) !void {
+    try appendU16(exts, a, extType);
+    try appendU16(exts, a, @intCast(data.len));
+    try exts.appendSlice(a, data);
+}
+
+pub const ClientHello = struct {
+    random: [32]u8,
+    sessionId: []const u8 = &.{},
+    cipherSuites: []const cipher.CipherSuite = &cipher.DEFAULT_SUITES,
+    serverName: ?[]const u8 = null,
+    alpn: []const alpnMod.Protocol = &.{},
+    extendedMasterSecret: bool = true,
+    renegotiationInfo: bool = true,
+    /// RFC 5077 ticket to offer, or null to offer no ticket.
+    sessionTicket: ?[]const u8 = null,
+    /// Includes the RFC 5077 empty session_ticket extension when true.
+    ticketSupport: bool = false,
+
+    pub fn encode(self: *const ClientHello, allocator: Allocator) ![]u8 {
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(allocator);
+
+        // ProtocolVersion TLS 1.2 (0x0303)
+        try body.appendSlice(allocator, &.{ 0x03, 0x03 });
+        try body.appendSlice(allocator, &self.random);
+        if (self.sessionId.len > 32) return error.TlsHandshakeFailed;
+        try body.append(allocator, @intCast(self.sessionId.len));
+        if (self.sessionId.len > 0) try body.appendSlice(allocator, self.sessionId);
+
+        const extraScsv: usize = if (self.renegotiationInfo) 1 else 0;
+        try appendU16(&body, allocator, @intCast((self.cipherSuites.len + extraScsv) * 2));
+        for (self.cipherSuites) |s| try appendU16(&body, allocator, @backingInt(s));
+        if (self.renegotiationInfo) try appendU16(&body, allocator, emptyRenegotiationInfoScsv);
+
+        // compression_methods: [null]
+        try body.appendSlice(allocator, &.{ 0x01, 0x00 });
+
+        var exts: std.ArrayList(u8) = .empty;
+        defer exts.deinit(allocator);
+
+        if (self.serverName) |sni| {
+            var sniBuf: std.ArrayList(u8) = .empty;
+            defer sniBuf.deinit(allocator);
+            try appendU16(&sniBuf, allocator, @intCast(3 + sni.len));
+            try sniBuf.append(allocator, 0); // host_name
+            try appendU16(&sniBuf, allocator, @intCast(sni.len));
+            try sniBuf.appendSlice(allocator, sni);
+            try appendExt(&exts, allocator, 0x0000, sniBuf.items);
+        }
+
+        // supported_groups (10): x25519, secp256r1
+        try appendExt(&exts, allocator, 0x000A, &.{ 0x00, 0x04, 0x00, 0x1D, 0x00, 0x17 });
+        // ec_point_formats (11): uncompressed
+        try appendExt(&exts, allocator, 0x000B, &.{ 0x01, 0x00 });
+        // signature_algorithms (13): ECDSA P-256/P-384, Ed25519, RSA-PSS & RSA-PKCS#1 SHA-256/384/512.
+        try appendExt(&exts, allocator, 0x000D, &.{
+            0x00, 0x12,
+            0x04, 0x03, // ecdsa_secp256r1_sha256
+            0x05, 0x03, // ecdsa_secp384r1_sha384
+            0x08, 0x07, // ed25519
+            0x08, 0x04, // rsa_pss_rsae_sha256
+            0x08, 0x05, // rsa_pss_rsae_sha384
+            0x08, 0x06, // rsa_pss_rsae_sha512
+            0x04, 0x01, // rsa_pkcs1_sha256
+            0x05, 0x01, // rsa_pkcs1_sha384
+            0x06, 0x01, // rsa_pkcs1_sha512
+        });
+
+        if (self.alpn.len > 0) {
+            const listBytes = try alpnMod.buildList(allocator, self.alpn);
+            defer allocator.free(listBytes);
+            var alpnExt: std.ArrayList(u8) = .empty;
+            defer alpnExt.deinit(allocator);
+            try appendU16(&alpnExt, allocator, @intCast(listBytes.len));
+            try alpnExt.appendSlice(allocator, listBytes);
+            try appendExt(&exts, allocator, 0x0010, alpnExt.items);
+        }
+
+        // extended_master_secret (23, RFC 7627)
+        if (self.extendedMasterSecret) try appendExt(&exts, allocator, 0x0017, &.{});
+        // renegotiation_info (0xFF01, RFC 5746)
+        if (self.renegotiationInfo) try appendExt(&exts, allocator, 0xFF01, &.{0x00});
+        // session_ticket (35, RFC 5077)
+        if (self.ticketSupport or self.sessionTicket != null) {
+            try appendExt(&exts, allocator, 0x0023, self.sessionTicket orelse &.{});
+        }
+
+        try appendU16(&body, allocator, @intCast(exts.items.len));
+        try body.appendSlice(allocator, exts.items);
+
+        return wrapHandshake(allocator, .client_hello, body.items);
+    }
+};
+
+/// Certificate key type the server can authenticate with, used to filter
+/// offered cipher suites during ClientHello decoding.
+pub const CertKeyKind = enum { any, ecdsa, rsa };
+
+pub const ParsedClientHello = struct {
+    random: [32]u8,
+    sessionIdBuf: [32]u8 = @splat(0),
+    sessionIdLen: u8 = 0,
+    selectedSuite: ?cipher.CipherSuite,
+    supportsX25519: bool,
+    supportsP256: bool,
+    extendedMasterSecret: bool = false,
+    renegotiationInfo: bool = false,
+    sigEcdsaP256Sha256: bool = true,
+    sigEcdsaP384Sha384: bool = false,
+    sigEd25519: bool = false,
+    sigRsaPkcs1Sha256: bool = false,
+    sigRsaPkcs1Sha384: bool = false,
+    sigRsaPkcs1Sha512: bool = false,
+    sigRsaPssRsaeSha256: bool = false,
+    sigRsaPssRsaeSha384: bool = false,
+    sigRsaPssRsaeSha512: bool = false,
+    ticketSupport: bool = false,
+    sessionTicket: ?[]u8 = null,
+    serverName: ?[]u8,
+    alpnList: [][]u8,
+    allocator: Allocator,
+
+    pub fn sessionId(self: *const ParsedClientHello) []const u8 {
+        return self.sessionIdBuf[0..self.sessionIdLen];
+    }
+
+    pub fn deinit(self: *ParsedClientHello) void {
+        if (self.sessionTicket) |t| self.allocator.free(t);
+        if (self.serverName) |s| self.allocator.free(s);
+        for (self.alpnList) |p| self.allocator.free(p);
+        self.allocator.free(self.alpnList);
+    }
+};
+
+pub fn decodeClientHello(allocator: Allocator, body: []const u8) !ParsedClientHello {
+    return decodeClientHelloFor(allocator, body, .any);
+}
+
+pub fn decodeClientHelloFor(allocator: Allocator, body: []const u8, key_kind: CertKeyKind) !ParsedClientHello {
+    if (body.len < 38) return error.TlsHandshakeFailed;
+    const ver = std.mem.readInt(u16, body[0..2], .big);
+    if (ver < 0x0303) return error.UnsupportedProtocol;
+    const random: [32]u8 = body[2..34].*;
+    var pos: usize = 34;
+
+    const sidLen = body[pos];
+    pos += 1;
+    if (sidLen > 32 or pos + sidLen + 2 > body.len) return error.TlsHandshakeFailed;
+    var sidBuf: [32]u8 = @splat(0);
+    if (sidLen > 0) @memcpy(sidBuf[0..sidLen], body[pos .. pos + sidLen]);
+    pos += sidLen;
+
+    const csLen = std.mem.readInt(u16, body[pos..][0..2], .big);
+    pos += 2;
+    if (csLen % 2 != 0 or pos + csLen + 1 > body.len) return error.TlsHandshakeFailed;
+    var selected: ?cipher.CipherSuite = null;
+    var sawScsv = false;
+    {
+        var i: usize = 0;
+        while (i < csLen) : (i += 2) {
+            const offered = std.mem.readInt(u16, body[pos + i ..][0..2], .big);
+            if (offered == emptyRenegotiationInfoScsv) sawScsv = true;
+        }
+    }
+    for (cipher.DEFAULT_SUITES) |ours| {
+        if (key_kind == .ecdsa and ours.isRsa()) continue;
+        if (key_kind == .rsa and !ours.isRsa()) continue;
+        var i: usize = 0;
+        while (i < csLen) : (i += 2) {
+            const offered = std.mem.readInt(u16, body[pos + i ..][0..2], .big);
+            if (offered == @backingInt(ours)) {
+                selected = ours;
+                break;
+            }
+        }
+        if (selected != null) break;
+    }
+    pos += csLen;
+
+    const compLen = body[pos];
+    pos += 1;
+    if (pos + compLen > body.len) return error.TlsHandshakeFailed;
+    pos += compLen;
+
+    var serverName: ?[]u8 = null;
+    errdefer if (serverName) |s| allocator.free(s);
+    var ticketSupport = false;
+    var sessionTicket: ?[]u8 = null;
+    errdefer if (sessionTicket) |t| allocator.free(t);
+    var alpnOut: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (alpnOut.items) |p| allocator.free(p);
+        alpnOut.deinit(allocator);
+    }
+    var supportsX25519 = false;
+    var supportsP256 = false;
+    var ems = false;
+    var renego = sawScsv;
+    var sawSigAlgs = false;
+    var sigEcdsa = false;
+    var sigEcdsa384 = false;
+    var sigEd25519 = false;
+    var sigRsaPkcs1 = false;
+    var sigRsaPkcs1384 = false;
+    var sigRsaPkcs1512 = false;
+    var sigRsaPss = false;
+    var sigRsaPss384 = false;
+    var sigRsaPss512 = false;
+
+    if (pos + 2 <= body.len) {
+        const extTotal = std.mem.readInt(u16, body[pos..][0..2], .big);
+        pos += 2;
+        if (pos + extTotal > body.len) return error.TlsHandshakeFailed;
+        const end = pos + extTotal;
+        while (pos + 4 <= end) {
+            const et = std.mem.readInt(u16, body[pos..][0..2], .big);
+            const el = std.mem.readInt(u16, body[pos + 2 ..][0..2], .big);
+            pos += 4;
+            if (pos + el > end) return error.TlsHandshakeFailed;
+            const ed = body[pos .. pos + el];
+            pos += el;
+            switch (et) {
+                0x0000 => {
+                    if (ed.len >= 5) {
+                        const listLen = std.mem.readInt(u16, ed[0..2], .big);
+                        if (listLen + 2 <= ed.len and ed[2] == 0) {
+                            const nLen = std.mem.readInt(u16, ed[3..5], .big);
+                            if (5 + nLen <= ed.len and serverName == null) {
+                                serverName = try allocator.dupe(u8, ed[5 .. 5 + nLen]);
+                            }
+                        }
+                    }
+                },
+                0x000A => {
+                    if (ed.len >= 2) {
+                        const gl = std.mem.readInt(u16, ed[0..2], .big);
+                        var gpos: usize = 2;
+                        while (gpos + 2 <= 2 + gl and gpos + 2 <= ed.len) : (gpos += 2) {
+                            const g = std.mem.readInt(u16, ed[gpos..][0..2], .big);
+                            if (g == @backingInt(cipher.NamedCurve.x25519)) supportsX25519 = true;
+                            if (g == @backingInt(cipher.NamedCurve.secp256r1)) supportsP256 = true;
+                        }
+                    }
+                },
+                0x0010 => {
+                    if (ed.len >= 2) {
+                        const ll = std.mem.readInt(u16, ed[0..2], .big);
+                        if (2 + ll <= ed.len) {
+                            const names = alpnMod.parseList(allocator, ed[2 .. 2 + ll]) catch &.{};
+                            defer if (names.len > 0) allocator.free(names);
+                            for (names) |nm| try alpnOut.append(allocator, try allocator.dupe(u8, nm));
+                        }
+                    }
+                },
+                0x0017 => {
+                    if (ed.len == 0) ems = true;
+                },
+                0x000D => {
+                    if (ed.len >= 2) {
+                        const sl = std.mem.readInt(u16, ed[0..2], .big);
+                        if (2 + sl <= ed.len) {
+                            sawSigAlgs = true;
+                            var sp: usize = 2;
+                            while (sp + 2 <= 2 + sl) : (sp += 2) {
+                                const alg = std.mem.readInt(u16, ed[sp..][0..2], .big);
+                                if (alg == cipher.sigAlgEcdsaP256Sha256) sigEcdsa = true;
+                                if (alg == cipher.sigAlgEcdsaP384Sha384) sigEcdsa384 = true;
+                                if (alg == cipher.sigAlgEd25519) sigEd25519 = true;
+                                if (alg == cipher.sigAlgRsaPkcs1Sha256) sigRsaPkcs1 = true;
+                                if (alg == cipher.sigAlgRsaPkcs1Sha384) sigRsaPkcs1384 = true;
+                                if (alg == cipher.sigAlgRsaPkcs1Sha512) sigRsaPkcs1512 = true;
+                                if (alg == cipher.sigAlgRsaPssRsaeSha256) sigRsaPss = true;
+                                if (alg == cipher.sigAlgRsaPssRsaeSha384) sigRsaPss384 = true;
+                                if (alg == cipher.sigAlgRsaPssRsaeSha512) sigRsaPss512 = true;
+                            }
+                        }
+                    }
+                },
+                0xFF01 => {
+                    if (ed.len == 1 and ed[0] == 0) renego = true;
+                },
+                0x0023 => {
+                    if (ed.len > 256) return error.TlsHandshakeFailed;
+                    ticketSupport = true;
+                    if (ed.len > 0) {
+                        if (sessionTicket) |old| allocator.free(old);
+                        sessionTicket = try allocator.dupe(u8, ed);
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    return .{
+        .random = random,
+        .sessionIdBuf = sidBuf,
+        .sessionIdLen = sidLen,
+        .selectedSuite = selected,
+        .supportsX25519 = supportsX25519,
+        .supportsP256 = supportsP256,
+        .extendedMasterSecret = ems,
+        .renegotiationInfo = renego,
+        .sigEcdsaP256Sha256 = if (sawSigAlgs) sigEcdsa else true,
+        .sigEcdsaP384Sha384 = sigEcdsa384,
+        .sigEd25519 = sigEd25519,
+        .sigRsaPkcs1Sha256 = sigRsaPkcs1,
+        .sigRsaPkcs1Sha384 = sigRsaPkcs1384,
+        .sigRsaPkcs1Sha512 = sigRsaPkcs1512,
+        .sigRsaPssRsaeSha256 = sigRsaPss,
+        .sigRsaPssRsaeSha384 = sigRsaPss384,
+        .sigRsaPssRsaeSha512 = sigRsaPss512,
+        .ticketSupport = ticketSupport,
+        .sessionTicket = sessionTicket,
+        .serverName = serverName,
+        .alpnList = try alpnOut.toOwnedSlice(allocator),
+        .allocator = allocator,
+    };
+}
+
+pub const ServerHelloOptions = struct {
+    random: [32]u8,
+    sessionId: []const u8 = &.{},
+    suite: cipher.CipherSuite,
+    alpn: ?alpnMod.Protocol = null,
+    extendedMasterSecret: bool = false,
+    renegotiationInfo: bool = false,
+    sessionTicket: bool = false,
+};
+
+pub fn encodeServerHello(allocator: Allocator, opts: ServerHelloOptions) ![]u8 {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(allocator);
+
+    try body.appendSlice(allocator, &.{ 0x03, 0x03 });
+    try body.appendSlice(allocator, &opts.random);
+    if (opts.sessionId.len > 32) return error.TlsHandshakeFailed;
+    try body.append(allocator, @intCast(opts.sessionId.len));
+    if (opts.sessionId.len > 0) try body.appendSlice(allocator, opts.sessionId);
+    try appendU16(&body, allocator, @backingInt(opts.suite));
+    try body.append(allocator, 0x00); // null compression
+
+    var exts: std.ArrayList(u8) = .empty;
+    defer exts.deinit(allocator);
+
+    if (opts.alpn) |proto| {
+        const one = [_]alpnMod.Protocol{proto};
+        const listBytes = try alpnMod.buildList(allocator, &one);
+        defer allocator.free(listBytes);
+        var alpnExt: std.ArrayList(u8) = .empty;
+        defer alpnExt.deinit(allocator);
+        try appendU16(&alpnExt, allocator, @intCast(listBytes.len));
+        try alpnExt.appendSlice(allocator, listBytes);
+        try appendExt(&exts, allocator, 0x0010, alpnExt.items);
+    }
+    if (opts.extendedMasterSecret) try appendExt(&exts, allocator, 0x0017, &.{});
+    if (opts.renegotiationInfo) try appendExt(&exts, allocator, 0xFF01, &.{0x00});
+    if (opts.sessionTicket) try appendExt(&exts, allocator, 0x0023, &.{});
+
+    if (exts.items.len > 0) {
+        try appendU16(&body, allocator, @intCast(exts.items.len));
+        try body.appendSlice(allocator, exts.items);
+    }
+
+    return wrapHandshake(allocator, .server_hello, body.items);
+}
+
+pub const ParsedServerHello = struct {
+    random: [32]u8,
+    sessionIdBuf: [32]u8 = @splat(0),
+    sessionIdLen: u8 = 0,
+    suite: cipher.CipherSuite,
+    alpn: ?alpnMod.Protocol,
+    extendedMasterSecret: bool = false,
+    renegotiationInfo: bool = false,
+    sessionTicket: bool = false,
+
+    pub fn sessionId(self: *const ParsedServerHello) []const u8 {
+        return self.sessionIdBuf[0..self.sessionIdLen];
+    }
+};
+
+pub fn decodeServerHello(allocator: Allocator, body: []const u8) !ParsedServerHello {
+    if (body.len < 38) return error.TlsHandshakeFailed;
+    const ver = std.mem.readInt(u16, body[0..2], .big);
+    if (ver != 0x0303) return error.UnsupportedProtocol;
+    const random: [32]u8 = body[2..34].*;
+    var pos: usize = 34;
+    const sidLen = body[pos];
+    pos += 1;
+    if (sidLen > 32 or pos + sidLen + 3 > body.len) return error.TlsHandshakeFailed;
+    var sidBuf: [32]u8 = @splat(0);
+    if (sidLen > 0) @memcpy(sidBuf[0..sidLen], body[pos .. pos + sidLen]);
+    pos += sidLen;
+    const suiteCode = std.mem.readInt(u16, body[pos..][0..2], .big);
+    const suite = cipher.CipherSuite.fromWire(suiteCode) orelse return error.UnsupportedCipher;
+    pos += 2;
+    if (body[pos] != 0x00) return error.TlsHandshakeFailed;
+    pos += 1;
+
+    var selectedAlpn: ?alpnMod.Protocol = null;
+    var ems = false;
+    var renego = false;
+    var sessionTicket = false;
+    if (pos + 2 <= body.len) {
+        const extTotal = std.mem.readInt(u16, body[pos..][0..2], .big);
+        pos += 2;
+        if (pos + extTotal > body.len) return error.TlsHandshakeFailed;
+        const end = pos + extTotal;
+        while (pos + 4 <= end) {
+            const et = std.mem.readInt(u16, body[pos..][0..2], .big);
+            const el = std.mem.readInt(u16, body[pos + 2 ..][0..2], .big);
+            pos += 4;
+            if (pos + el > end) return error.TlsHandshakeFailed;
+            const ed = body[pos .. pos + el];
+            pos += el;
+            switch (et) {
+                0x0010 => {
+                    if (ed.len >= 2) {
+                        const ll = std.mem.readInt(u16, ed[0..2], .big);
+                        if (2 + ll <= ed.len) {
+                            const names = alpnMod.parseList(allocator, ed[2 .. 2 + ll]) catch &.{};
+                            defer if (names.len > 0) allocator.free(names);
+                            if (names.len > 0) selectedAlpn = alpnMod.Protocol.fromWire(names[0]);
+                        }
+                    }
+                },
+                0x0017 => {
+                    if (ed.len == 0) ems = true;
+                },
+                0xFF01 => {
+                    if (ed.len == 1 and ed[0] == 0) renego = true;
+                },
+                0x0023 => {
+                    if (ed.len == 0) sessionTicket = true;
+                },
+                else => {},
+            }
+        }
+    }
+    return .{
+        .random = random,
+        .sessionIdBuf = sidBuf,
+        .sessionIdLen = sidLen,
+        .suite = suite,
+        .alpn = selectedAlpn,
+        .extendedMasterSecret = ems,
+        .renegotiationInfo = renego,
+        .sessionTicket = sessionTicket,
+    };
+}
+
+pub fn encodeCertificate(allocator: Allocator, ders: []const []const u8) ![]u8 {
+    var listLen: usize = 0;
+    for (ders) |d| listLen += 3 + d.len;
+    var body = try allocator.alloc(u8, 3 + listLen);
+    defer allocator.free(body);
+    body[0] = @intCast((listLen >> 16) & 0xFF);
+    body[1] = @intCast((listLen >> 8) & 0xFF);
+    body[2] = @intCast(listLen & 0xFF);
+    var pos: usize = 3;
+    for (ders) |d| {
+        body[pos] = @intCast((d.len >> 16) & 0xFF);
+        body[pos + 1] = @intCast((d.len >> 8) & 0xFF);
+        body[pos + 2] = @intCast(d.len & 0xFF);
+        pos += 3;
+        @memcpy(body[pos..][0..d.len], d);
+        pos += d.len;
+    }
+    return wrapHandshake(allocator, .certificate, body);
+}
+
+pub fn decodeCertificate(allocator: Allocator, body: []const u8) ![][]u8 {
+    if (body.len < 3) return error.TlsHandshakeFailed;
+    const listLen = (@as(usize, body[0]) << 16) | (@as(usize, body[1]) << 8) | body[2];
+    if (3 + listLen != body.len) return error.TlsHandshakeFailed;
+    var ders: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (ders.items) |d| allocator.free(d);
+        ders.deinit(allocator);
+    }
+    var pos: usize = 3;
+    while (pos < body.len) {
+        if (pos + 3 > body.len) return error.TlsHandshakeFailed;
+        const cLen = (@as(usize, body[pos]) << 16) | (@as(usize, body[pos + 1]) << 8) | body[pos + 2];
+        pos += 3;
+        if (pos + cLen > body.len or !certMod.checkDerStructure(body[pos .. pos + cLen])) {
+            return error.TlsHandshakeFailed;
+        }
+        try ders.append(allocator, try allocator.dupe(u8, body[pos .. pos + cLen]));
+        pos += cLen;
+    }
+    return ders.toOwnedSlice(allocator);
+}
+
+pub fn encodeServerKeyExchange(
+    allocator: Allocator,
+    curve: cipher.NamedCurve,
+    pubKey: []const u8,
+    sigAlg: u16,
+    signature: []const u8,
+) ![]u8 {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(allocator);
+    try body.append(allocator, 3); // named_curve
+    try appendU16(&body, allocator, @backingInt(curve));
+    try body.append(allocator, @intCast(pubKey.len));
+    try body.appendSlice(allocator, pubKey);
+    try appendU16(&body, allocator, sigAlg);
+    try appendU16(&body, allocator, @intCast(signature.len));
+    try body.appendSlice(allocator, signature);
+    return wrapHandshake(allocator, .server_key_exchange, body.items);
+}
+
+pub const ParsedServerKeyExchange = struct {
+    curve: cipher.NamedCurve,
+    params: []const u8,
+    pubKey: []const u8,
+    sigAlg: u16,
+    signature: []const u8,
+};
+
+pub fn decodeServerKeyExchange(body: []const u8) !ParsedServerKeyExchange {
+    if (body.len < 5 or body[0] != 3) return error.TlsHandshakeFailed;
+    const curve = cipher.NamedCurve.fromWire(std.mem.readInt(u16, body[1..3], .big)) orelse return error.TlsHandshakeFailed;
+    const pkLen = body[3];
+    if (4 + pkLen + 4 > body.len) return error.TlsHandshakeFailed;
+    const params = body[0 .. 4 + pkLen];
+    const pubKey = body[4 .. 4 + pkLen];
+    const sigAlg = std.mem.readInt(u16, body[4 + pkLen ..][0..2], .big);
+    const sigLen = std.mem.readInt(u16, body[6 + pkLen ..][0..2], .big);
+    if (8 + pkLen + sigLen != body.len) return error.TlsHandshakeFailed;
+    return .{
+        .curve = curve,
+        .params = params,
+        .pubKey = pubKey,
+        .sigAlg = sigAlg,
+        .signature = body[8 + pkLen ..],
+    };
+}
+
+/// Encodes TLS 1.2 CertificateRequest (type 13, RFC 5246 §7.4.4) advertising
+/// RSA and ECDSA client certificate types and signature algorithms.
+pub fn encodeCertificateRequest(allocator: Allocator) ![]u8 {
+    // cert_types: [2, 1 (rsa_sign), 64 (ecdsa_sign)]
+    // sig_algs:   length 6: ecdsa_secp256r1_sha256, rsa_pkcs1_sha256, rsa_pss_rsae_sha256
+    // cert_auths: empty list
+    return wrapHandshake(allocator, .certificate_request, &.{ 2, 1, 64, 0, 6, 0x04, 0x03, 0x04, 0x01, 0x08, 0x04, 0, 0 });
+}
+
+pub fn encodeCertificateVerify(allocator: Allocator, sigAlg: u16, signature: []const u8) ![]u8 {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(allocator);
+    try appendU16(&body, allocator, sigAlg);
+    try appendU16(&body, allocator, @intCast(signature.len));
+    try body.appendSlice(allocator, signature);
+    return wrapHandshake(allocator, .certificate_verify, body.items);
+}
+
+pub const ParsedCertificateVerify = struct {
+    sigAlg: u16,
+    signature: []const u8,
+};
+
+pub fn decodeCertificateVerify(body: []const u8) !ParsedCertificateVerify {
+    if (body.len < 4) return error.TlsHandshakeFailed;
+    const sigAlg = std.mem.readInt(u16, body[0..2], .big);
+    const sigLen = std.mem.readInt(u16, body[2..4], .big);
+    if (4 + sigLen != body.len) return error.TlsHandshakeFailed;
+    return .{ .sigAlg = sigAlg, .signature = body[4..] };
+}
+
+pub fn encodeServerHelloDone(allocator: Allocator) ![]u8 {
+    return wrapHandshake(allocator, .server_hello_done, &.{});
+}
+
+pub fn encodeClientKeyExchange(allocator: Allocator, pubKey: []const u8) ![]u8 {
+    var body = try allocator.alloc(u8, 1 + pubKey.len);
+    defer allocator.free(body);
+    body[0] = @intCast(pubKey.len);
+    @memcpy(body[1..], pubKey);
+    return wrapHandshake(allocator, .client_key_exchange, body);
+}
+
+pub fn decodeClientKeyExchange(body: []const u8) ![]const u8 {
+    if (body.len < 2) return error.TlsHandshakeFailed;
+    const len = body[0];
+    if (1 + len != body.len) return error.TlsHandshakeFailed;
+    return body[1..];
+}
+
+pub fn encodeFinished(allocator: Allocator, verifyData: [12]u8) ![]u8 {
+    return wrapHandshake(allocator, .finished, &verifyData);
+}
+
+pub const NewSessionTicket = struct {
+    lifetimeHint: u32,
+    ticket: []const u8,
+};
+
+pub fn encodeNewSessionTicket(allocator: Allocator, lifetimeHint: u32, ticket: []const u8) ![]u8 {
+    if (ticket.len > std.math.maxInt(u16)) return error.MessageTooLarge;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(allocator);
+    var lifeBuf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &lifeBuf, lifetimeHint, .big);
+    try body.appendSlice(allocator, &lifeBuf);
+    try appendU16(&body, allocator, @intCast(ticket.len));
+    try body.appendSlice(allocator, ticket);
+    return wrapHandshake(allocator, .new_session_ticket, body.items);
+}
+
+pub fn decodeNewSessionTicket(body: []const u8) !NewSessionTicket {
+    if (body.len < 6) return error.TlsHandshakeFailed;
+    const lifetimeHint = std.mem.readInt(u32, body[0..4], .big);
+    const tlen = std.mem.readInt(u16, body[4..6], .big);
+    if (6 + tlen != body.len) return error.TlsHandshakeFailed;
+    return .{ .lifetimeHint = lifetimeHint, .ticket = body[6..] };
+}
+
+test "TLS 1.2 ClientHello/ServerHello roundtrip with EMS, SCSV, session ID, and downgrade sentinel" {
+    const a = std.testing.allocator;
+    const cr: [32]u8 = @splat(0x42);
+    const sid = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const ch = try (ClientHello{
+        .random = cr,
+        .sessionId = &sid,
+        .serverName = "example.com",
+        .alpn = &.{ .h2, .@"http/1.1" },
+        .extendedMasterSecret = true,
+        .renegotiationInfo = true,
+    }).encode(a);
+    defer a.free(ch);
+    var parsed = try decodeClientHello(a, ch[4..]);
+    defer parsed.deinit();
+    try std.testing.expectEqualSlices(u8, &sid, parsed.sessionId());
+    try std.testing.expect(parsed.extendedMasterSecret);
+    try std.testing.expect(parsed.renegotiationInfo);
+    try std.testing.expectEqualStrings("example.com", parsed.serverName.?);
+
+    var sr: [32]u8 = @splat(0x99);
+    @memcpy(sr[24..32], &tls12DowngradeSentinel);
+    try std.testing.expect(hasDowngradeSentinel(sr));
+    const sh = try encodeServerHello(a, .{
+        .random = sr,
+        .sessionId = &sid,
+        .suite = .ecdhe_ecdsa_aes_256_gcm_sha384,
+        .alpn = .@"http/1.1",
+        .extendedMasterSecret = true,
+        .renegotiationInfo = true,
+    });
+    defer a.free(sh);
+    const psh = try decodeServerHello(a, sh[4..]);
+    try std.testing.expectEqualSlices(u8, &sid, psh.sessionId());
+    try std.testing.expect(psh.extendedMasterSecret);
+    try std.testing.expect(psh.renegotiationInfo);
+    try std.testing.expect(hasDowngradeSentinel(psh.random));
+}

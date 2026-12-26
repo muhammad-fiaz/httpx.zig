@@ -7,24 +7,29 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+/// Asserts that `response.status` equals `expected`.
 pub fn expectStatus(response: anytype, expected: u16) !void {
     try std.testing.expectEqual(expected, response.status);
 }
 
+/// Asserts that the response body equals `expected`.
 pub fn expectBody(response: anytype, expected: []const u8) !void {
     try std.testing.expectEqualStrings(expected, response.body);
 }
 
+/// Asserts that the response body contains `needle`.
 pub fn expectBodyContains(response: anytype, needle: []const u8) !void {
     try std.testing.expect(std.mem.indexOf(u8, response.body, needle) != null);
 }
 
+/// Asserts that the response has header `name` with value `expected`.
 pub fn expectHeader(response: anytype, name: []const u8, expected: []const u8) !void {
     const actual = response.header(name);
     if (actual == null) return error.MissingHeader;
     try std.testing.expectEqualStrings(expected, actual.?);
 }
 
+/// Asserts that the response does not include header `name`.
 pub fn expectNoHeader(response: anytype, name: []const u8) !void {
     try std.testing.expect(response.header(name) == null);
 }

@@ -1,0 +1,89 @@
+---
+title: WebSocket Server
+description: Upgrade HTTP connections with the RFC 6455 WebSocket server, handle messages, and tune frame/compression limits.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "WebSocket Server"
+  - "httpx.websocket.accept"
+  - "Session"
+  - "permessage-deflate"
+---
+
+`httpx.websocket.accept(ctx, config)` performs the RFC 6455 WebSocket handshake on a handler context and takes over the connection via `ctx.takeOver()`.
+
+## Handshake security
+
+- **Origin policy:** browsers always send `Origin`. When `.originCheck` is `null` (the default), the server accepts only non-browser clients that omit `Origin` and rejects requests that include it with 403 `origin check required`. Supply an `.originCheck` callback for browser clients.
+- **Subprotocols:** `.subprotocols` entries must be valid HTTP tokens; the server selects only a client-offered token.
+- **Authentication:** `.auth` is verified during the handshake; missing or invalid credentials return 401.
+- **Compression:** `.compression = true` negotiates `permessage-deflate` only for valid offers and rejects malformed or duplicate parameters. The server response includes `server_no_context_takeover` so clients can use per-message inflate state safely.
+- **Handshake headers:** the client and server reject CR/LF, reserved headers, invalid keys, and invalid extension parameters.
+
+## Echo server example
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+fn echo(session: *httpx.websocket.Session, message: *httpx.websocket.Message, _: ?*anyopaque) anyerror!void {
+    switch (message.kind) {
+        .text => try session.sendText(message.data),
+        .binary => try session.sendBinary(message.data),
+    }
+}
+
+fn wsHandler(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
+    try httpx.websocket.accept(ctx, .{
+        .callbacks = .{ .onMessage = echo },
+    });
+    return .{};
+}
+```
+
+```text
+GET /ws HTTP/1.1 -> 101 Switching Protocols
+client sends: "hello"
+server echoes: "hello"
+```
+
+```mermaid
+stateDiagram-v2
+    [*] --> HttpUpgrade: GET with Sec-WebSocket-Key
+    HttpUpgrade --> Open: 101 Switching Protocols + ctx.takeOver
+    HttpUpgrade --> Rejected: Invalid key, version, or auth
+    Open --> Open: Text / Binary / Ping / Pong frames
+    Open --> Closing: Close frame sent or received
+    Closing --> Closed: Close handshake complete or closeMs timeout
+    Rejected --> [*]
+    Closed --> [*]
+```
+
+## Configuration
+
+<Tabs items={['WebSocketServerConfig', 'WebSocketSessionConfig']}>
+  <Tab value="WebSocketServerConfig">
+    <auto-type-table path="../../../src/lib/schemas/web.ts" name="WebSocketServerConfig" />
+  </Tab>
+  <Tab value="WebSocketSessionConfig">
+    <auto-type-table path="../../../src/lib/schemas/web.ts" name="WebSocketSessionConfig" />
+  </Tab>
+</Tabs>
+
+## Session API
+
+- `sendText(text)` and `sendBinary(bytes)` send UTF-8 text or binary frames.
+- `ping(payload)` and `pong(payload)` manage control frames (`autoPong = true` by default).
+- `receive()`, `receiveText()`, `receiveBinary()`, and `receiveEvent()` read incoming frames.
+- `close(code, reason)` and `deinit()` complete the close handshake and release session memory.
+
+## Next steps
+
+- [Server-Sent Events (SSE)](/httpx.zig/docs/server/sse/)
+- [WebSocket Client](/httpx.zig/docs/client/websocket-client/)
+- [Server examples](/httpx.zig/docs/examples/server/)
+
+## Source
+
+- [WebSocket server (`src/protocols/websocket/server.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/protocols/websocket/server.zig)
+- [WebSocket session (`src/protocols/websocket/session.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/protocols/websocket/session.zig)

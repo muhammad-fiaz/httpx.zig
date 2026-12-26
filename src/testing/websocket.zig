@@ -16,29 +16,32 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const z = @import("zigantic");
 const testingServer = @import("server.zig");
-const httpClient = @import("../client/httpClient.zig");
-const router = @import("../web/router/router.zig");
-const authMod = @import("../web/websocket/websocketAuth.zig");
-const clientMod = @import("../web/websocket/websocketClient.zig");
-const serverMod = @import("../web/websocket/websocketServer.zig");
+const httpClient = @import("../client/http/core.zig");
+const router = @import("../web/http/router/root.zig").router;
+const authMod = @import("../protocols/websocket/root.zig").auth;
+const clientMod = @import("../protocols/websocket/root.zig").client;
+const serverMod = @import("../protocols/websocket/root.zig").server;
+
+const ConfigSchema = z.objectOf(.{
+    // Bearer token required by the echo route. `null` disables authentication.
+    .token = z.withDefault(z.nullable(z.string(.{ .min = 1 })), "test-token"),
+    // Authenticated echo route path; must start with `/`.
+    .path = z.withDefault(z.string(.{ .min = 1, .prefix = "/" }), "/ws"),
+    // Unauthenticated echo route path; must start with `/`.
+    .openPath = z.withDefault(z.string(.{ .min = 1, .prefix = "/" }), "/ws-open"),
+    // Maximum total connections accepted by the server; `0` uses the server default.
+    .maxConnections = z.withDefault(z.nonNegativeInt(usize, .{}), 4),
+    // Maximum simultaneously active connections; `0` uses the server default.
+    .maxActive = z.withDefault(z.nonNegativeInt(usize, .{}), 4),
+    // Keep the production signal handlers enabled. Tests should leave this
+    // false; long-running local development servers may set it to true.
+    .signalHandling = z.withDefault(z.boolean(.{}), false),
+}, .{});
 
 /// Configuration for `EchoServer`.
-pub const Config = struct {
-    /// Bearer token required by the echo route. `null` disables authentication.
-    token: ?[]const u8 = "test-token",
-    /// Echo route path, opened with bearer authentication when `token` is set.
-    path: []const u8 = "/ws",
-    /// Unauthenticated echo route path.
-    openPath: []const u8 = "/ws-open",
-    /// Maximum total connections accepted by the server.
-    maxConnections: usize = 4,
-    /// Maximum simultaneously active connections.
-    maxActive: usize = 4,
-    /// Keep the production signal handlers enabled. Tests should leave this
-    /// false; long-running local development servers may set it to true.
-    signalHandling: bool = false,
-};
+pub const Config = ConfigSchema.Value;
 
 const RouteState = struct {
     auth: authMod.Config,
@@ -75,8 +78,14 @@ pub const EchoServer = struct {
     cfg: Config,
 
     /// Binds a loopback listener and installs the echo routes. The server is
-    /// not serving until `start` is called.
+    /// not serving until `start` is called. Returns `error.InvalidConfig` when
+    /// `cfg` fails `ConfigSchema` (for example, a path without a leading `/`).
     pub fn init(allocator: Allocator, io: std.Io, cfg: Config) !EchoServer {
+        {
+            var scratch: [1024]u8 = undefined;
+            const issue = z.checkFirst(ConfigSchema, cfg, &scratch, .{}) catch return error.InvalidConfig;
+            if (issue != null) return error.InvalidConfig;
+        }
         var server = try testingServer.Server.init(allocator, io, .{
             .signals = .{ .enabled = cfg.signalHandling },
             .limits = .{
@@ -212,4 +221,11 @@ test "echo server rejects a non-upgrade request" {
     var res = try client.get(url, .{});
     defer res.deinit();
     try std.testing.expectEqual(@as(u16, 400), res.status);
+}
+
+test "echo server rejects invalid route and token configuration" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    try std.testing.expectError(error.InvalidConfig, EchoServer.init(std.testing.allocator, io, .{ .path = "ws" }));
+    try std.testing.expectError(error.InvalidConfig, EchoServer.init(std.testing.allocator, io, .{ .openPath = "" }));
+    try std.testing.expectError(error.InvalidConfig, EchoServer.init(std.testing.allocator, io, .{ .token = "" }));
 }

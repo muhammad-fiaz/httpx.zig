@@ -1,0 +1,75 @@
+---
+title: Concurrency
+description: Worker pools and bounded queues with explicit allocator and std.Io ownership.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Concurrency"
+  - "networking"
+  - "std.Io"
+  - "push"
+  - "pop"
+  - "maxConnections"
+  - "maxActive"
+---
+
+`httpx.concurrency` provides reusable concurrency building blocks with bounded resources and explicit shutdown.
+
+## Worker pool
+
+`httpx.concurrency.Pool` is a fixed-size worker pool:
+
+```zig
+var pool = try httpx.concurrency.Pool.init(allocator, io, .{
+    .workers = 4,
+});
+defer pool.deinit();
+
+try pool.start();
+
+// Submit work via the pool API, then drain on shutdown
+pool.shutdownDrain();
+```
+
+- Workers are created at `start()` and joined at `deinit()`.
+- `shutdownDrain()` stops accepting new work and waits for queued tasks to complete.
+- Config fields control worker count, queue bounds, and task behavior via the schema defaults.
+- All state is allocated with the supplied allocator and uses the supplied `std.Io`.
+
+## Bounded queue
+
+`httpx.concurrency.Queue` is a bounded multi-producer/multi-consumer queue:
+
+- `push` blocks or returns a full/closed error according to configuration.
+- `pop` blocks until an item is available or the queue is closed.
+- `close()` wakes blocked waiters and rejects new items.
+- `deinit()` releases storage after all users are done.
+
+The queue is used internally by the server for connection/task scheduling and can be used for application pipelines.
+
+## Server relationship
+
+The server uses its own worker and connection scheduling controls exposed in `.limits` (`maxConnections`, `maxActive`, `maxQueued`, `workers`). Those settings bound accepted connections and queued work for HTTP/1.x, HTTP/2, and HTTP/3 handlers. See [Server configuration](/httpx.zig/docs/server/configuration/).
+
+## Guidance
+
+- Always pair `start()` with a shutdown/drain path and `deinit()` with a `defer`.
+- Bound queues deliberately; unbounded buffering defeats backpressure.
+- Do not share non-thread-safe values across workers unless protected by the synchronization primitives in `httpx.common.sync`.
+- Cancellation flags (`std.atomic.Value(bool)`) are supported by client requests and can be polled by custom workers.
+
+## Examples
+
+- `examples/client/concurrent.zig`: concurrent request and worker usage.
+- `examples/integration/fullIntegration.zig`: combined client/server/web features.
+
+## Next steps
+
+- [Allocators and I/O](/httpx.zig/docs/fundamentals/allocators-and-io/)
+- [Request lifecycle](/httpx.zig/docs/fundamentals/request-lifecycle/)
+- [Signals](/httpx.zig/docs/networking/signals/)
+
+## Source
+
+- [Networking & DNS (`src/net/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/net/)
+- [TCP/UDP sockets (`src/sockets/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/sockets/)

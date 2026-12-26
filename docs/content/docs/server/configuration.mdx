@@ -1,0 +1,153 @@
+---
+title: Server Configuration
+description: Complete httpx.Server.init options with defaults for binding, limits, timeouts, logging, protocols, TLS, compression, and live reload.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Server Configuration"
+  - "server"
+  - "init"
+  - "host"
+  - "port"
+  - "portStrategy"
+  - "maxPortAttempts"
+---
+
+`httpx.Server.init(allocator, io, config)` accepts an anonymous struct literal. Every field has a default, so `.{}` is valid. Invalid values return an error from `init` rather than failing later.
+
+## Top-level fields
+
+<auto-type-table path="../../../src/lib/schemas/server.ts" name="ServerConfig" />
+
+## Limits and timeouts
+
+```zig
+.limits = .{
+    .maxConnections = 0,   // 0 = unlimited
+    .maxActive = 128,
+    .maxQueued = 128,
+    .workers = 0,          // 0 = runtime default
+},
+.timeouts = .{
+    .initialRequest = 5_000,
+    .headerRead = 10_000,
+    .requestBody = 30_000,
+    .write = 30_000,
+    .keepAliveIdle = 30_000,
+},
+```
+
+All timeouts are in milliseconds. When limits are reached, excess connections wait up to the configured queue bound or fail with an overload response rather than blocking indefinitely.
+
+## Logging
+
+```zig
+.logging = .{
+    .callback = myLogCallback,
+    .level = .info,
+},
+```
+
+Logging is opt-in through a callback; the server never prints on its own. Levels include `debug`, `info`, `warn`, `error`, and `off` style variants as defined by `httpx.logging`.
+
+## Protocols
+
+```zig
+.protocols = .{
+    .http10 = true,
+    .http11 = true,
+    .http2 = true,
+    .http3 = false,
+},
+```
+
+- HTTP/1.0 and HTTP/1.1 share the TCP listener.
+- HTTP/2 uses ALPN over TLS or h2c priors.
+- HTTP/3 requires `.http3 = true` and a TLS server configuration; tune QUIC with `.http3Options`.
+- Use `.preferred` to express protocol preference where supported.
+
+<Tabs items={['Limits', 'Timeouts', 'Protocols', 'HTTP/3']}>
+  <Tab value="Limits">
+    <auto-type-table path="../../../src/lib/schemas/server.ts" name="ConnectionLimits" />
+  </Tab>
+  <Tab value="Timeouts">
+    <auto-type-table path="../../../src/lib/schemas/server.ts" name="ServerTimeouts" />
+  </Tab>
+  <Tab value="Protocols">
+    <auto-type-table path="../../../src/lib/schemas/server.ts" name="ServerProtocols" />
+  </Tab>
+  <Tab value="HTTP/3">
+    <auto-type-table path="../../../src/lib/schemas/server.ts" name="ServerHttp3Options" />
+  </Tab>
+</Tabs>
+
+## TLS
+
+```zig
+.tls = .{
+    .certificatePem = certPem,
+    .privateKeyPem = keyPem,
+},
+```
+
+The `.tls` field is optional. When set, the server loads the certificate chain and private key and serves HTTPS. Client certificate verification can be required for mTLS. See [TLS protocol](/httpx.zig/docs/protocols/tls/) and [Auth and security](/httpx.zig/docs/server/auth-and-security/).
+
+## Compression
+
+```zig
+.compression = .{
+    .enable = true,
+},
+.maxCompressionInput = 128 * 1024,
+```
+
+The server negotiates Gzip, Deflate, Brotli, and Zstd based on `Accept-Encoding`. Bodies larger than `maxCompressionInput` are sent uncompressed by default to bound memory and CPU per response.
+
+## Live reload, watch, and signals
+
+```zig
+.liveReload = .{
+    .enabled = true,
+    .watch = true,
+    .watchDir = "examples/web/static",
+    .path = "/__httpx_liveReload",
+},
+.signals = .{
+    .enabled = true,
+    .drainMs = 10_000,
+    .onSignal = onSignal,
+},
+```
+
+- `liveReload.enabled` injects the reload client and serves the event stream at `path`.
+- `liveReload.watch` starts a filesystem watcher for `watchDir`.
+- `signals.enabled` installs Ctrl+C / SIGTERM handling while at least one server is running. Set `.enabled = false` when you handle signals yourself.
+
+## Templates and site
+
+```zig
+.templates = .{
+    .directory = "templates",
+    .enableCache = true,
+    .autoescape = true,
+},
+.site = .{
+    // site hosting configuration
+},
+```
+
+- `.templates` enables the template engine during initialization; reach it with `server.templates()`.
+- `.site` configures the integrated site host.
+
+## Server methods for config changes
+
+- `server.setTls(tlsConfig)`: configure or replace TLS at runtime.
+- `server.isTls()` / `server.isHttp3Ready()`, query transport state.
+- `server.localPort()` / `server.localAddress()`, read the actual bound endpoint.
+- `server.metricsSnapshot()` / `server.snapshot()`, read runtime counters.
+
+## Next steps
+
+- [Routing](/httpx.zig/docs/server/routing/)
+- [Configuration reference](/httpx.zig/docs/reference/configuration/)
+- [Security](/httpx.zig/docs/security/)

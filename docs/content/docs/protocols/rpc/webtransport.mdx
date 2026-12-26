@@ -1,0 +1,57 @@
+---
+title: WebTransport Framing
+description: Extended CONNECT validation and RFC 9297 quarter-stream-id HTTP Datagram framing helpers in httpx.rpc.webtransport.
+keywords:
+  - "httpx.zig"
+  - "WebTransport"
+  - "RFC 9297"
+  - "datagram"
+---
+
+`httpx.rpc.webtransport` provides **framing helpers only** for WebTransport over HTTP/3: `isSessionRequest` (extended `CONNECT` validation) and RFC 9297 quarter-stream-id datagram encoding/decoding (`encodeDatagram` / `decodeDatagram`) reusing `protocols.quic.varint`.
+
+## Datagram wire format
+
+```mermaid
+flowchart LR
+    Q["Quarter Stream ID (QUIC varint)"] --> P["Datagram payload bytes"]
+```
+
+## Complete framing example
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const wt = httpx.rpc.webtransport;
+
+    const dg = try wt.encodeDatagram(allocator, 4, "ping");
+    defer allocator.free(dg);
+
+    const decoded = try wt.decodeDatagram(dg);
+    std.debug.print("stream={d} payload={s}\n", .{ decoded.streamId, decoded.payload });
+}
+```
+
+**Expected output**
+
+```bash
+stream=4 payload=ping
+```
+
+**Explanation**
+
+`encodeDatagram` encodes the quarter stream ID (`streamId / 4`) as a QUIC variable-length integer followed by the raw payload bytes. `decodeDatagram` reads the varint without allocating and returns a borrowed slice into `dg`.
+
+## Limitations
+
+Live HTTP/3 WebTransport session management, bidirectional/unidirectional stream multiplexing, and capsule lifecycle management are not implemented.
+
+## Related documentation
+
+- [HTTP/3 and QUIC](/httpx.zig/docs/protocols/http3-and-quic/)
+- [RPC overview](/httpx.zig/docs/protocols/rpc/)

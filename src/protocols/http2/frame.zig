@@ -17,6 +17,7 @@ const std = @import("std");
 const z = @import("zigantic");
 const Allocator = std.mem.Allocator;
 
+/// HTTP/2 frame errors.
 pub const Error = error{
     FrameTooLarge,
     InvalidFrameType,
@@ -29,30 +30,44 @@ pub const Error = error{
     OutOfMemory,
 };
 
+/// HTTP/2 frame type identifiers.
 pub const FrameType = enum(u8) {
+    /// DATA frame.
     data = 0x0,
+    /// HEADERS frame.
     headers = 0x1,
+    /// PRIORITY frame.
     priority = 0x2,
+    /// RST_STREAM frame.
     rstStream = 0x3,
+    /// SETTINGS frame.
     settings = 0x4,
+    /// PUSH_PROMISE frame.
     pushPromise = 0x5,
+    /// PING frame.
     ping = 0x6,
+    /// GOAWAY frame.
     goaway = 0x7,
+    /// WINDOW_UPDATE frame.
     windowUpdate = 0x8,
+    /// CONTINUATION frame.
     continuation = 0x9,
+    /// PRIORITY_UPDATE frame.
     priorityUpdate = 0x10,
+    /// Unknown HTTP/2 frame type.
     _,
-
+    /// Returns the canonical string representation.
     pub fn toString(self: FrameType) []const u8 {
         if (@backingInt(self) <= 9 or @backingInt(self) == 0x10) return @tagName(self);
         return "unknown";
     }
-
+    /// Reports whether this value is defined by the protocol.
     pub fn isKnown(self: FrameType) bool {
         return @backingInt(self) <= 9 or @backingInt(self) == 0x10;
     }
 };
 
+/// HTTP/2 frame flag byte.
 pub const Flags = struct {
     pub const ACK: u8 = 0x01;
     pub const END_STREAM: u8 = 0x01;
@@ -92,6 +107,7 @@ const END_HEADERS: u8 = Flags.END_HEADERS;
 const PRIORITY_F: u8 = Flags.PRIORITY;
 const ACK: u8 = Flags.ACK;
 
+/// Decoded HTTP/2 frame header.
 pub const FrameHeader = struct {
     length: u24,
     frameType: FrameType,
@@ -99,6 +115,7 @@ pub const FrameHeader = struct {
     flags: u8,
     streamId: u31,
 
+    /// Decodes a frame header from its nine wire bytes.
     pub fn parse(buf: *const [FRAME_HEADER_SIZE]u8) FrameHeader {
         const length: u24 = (@as(u24, buf[0]) << 16) | (@as(u24, buf[1]) << 8) | buf[2];
         const ftRaw = buf[3];
@@ -114,6 +131,7 @@ pub const FrameHeader = struct {
         };
     }
 
+    /// Serializes this frame header into `buf`.
     pub fn serialize(self: *const FrameHeader, buf: *[FRAME_HEADER_SIZE]u8) void {
         buf[0] = @intCast((self.length >> 16) & 0xFF);
         buf[1] = @intCast((self.length >> 8) & 0xFF);
@@ -123,6 +141,7 @@ pub const FrameHeader = struct {
         std.mem.writeInt(u32, buf[5..9], self.streamId, .big);
     }
 
+    /// Reports whether the frame header carries the END_STREAM flag.
     pub fn hasEndStream(self: FrameHeader) bool {
         return switch (self.frameType) {
             .headers, .data => self.flags & END_FLAG != 0,
@@ -130,6 +149,7 @@ pub const FrameHeader = struct {
         };
     }
 
+    /// Reports whether the frame header carries the ACK flag.
     pub fn hasAck(self: FrameHeader) bool {
         return switch (self.frameType) {
             .settings, .ping => self.flags & ACK != 0,
@@ -137,6 +157,7 @@ pub const FrameHeader = struct {
         };
     }
 
+    /// Reports whether the frame header carries the END_HEADERS flag.
     pub fn hasEndHeaders(self: FrameHeader) bool {
         return switch (self.frameType) {
             .headers, .pushPromise, .continuation => self.flags & END_HEADERS != 0,
@@ -147,17 +168,27 @@ pub const FrameHeader = struct {
 
 // SETTINGS
 
+/// HTTP/2 SETTINGS parameter identifiers.
 pub const SettingsId = enum(u16) {
+    /// SETTINGS_HEADER_TABLE_SIZE.
     headerTableSize = 0x1,
+    /// SETTINGS_ENABLE_PUSH.
     enablePush = 0x2,
+    /// SETTINGS_MAX_CONCURRENT_STREAMS.
     maxConcurrentStreams = 0x3,
+    /// SETTINGS_INITIAL_WINDOW_SIZE.
     initialWindowSize = 0x4,
+    /// SETTINGS_MAX_FRAME_SIZE.
     maxFrameSize = 0x5,
+    /// SETTINGS_MAX_HEADER_LIST_SIZE.
     maxHeaderListSize = 0x6,
+    /// SETTINGS_ENABLE_CONNECT_PROTOCOL.
     enableConnectProtocol = 0x8,
+    /// Unknown HTTP/2 setting.
     _,
 };
 
+/// Setting entry record.
 pub const SettingEntry = struct { id: u16, value: u32 };
 
 /// Validates one setting value; returns the wire error code on violation
@@ -172,6 +203,7 @@ pub fn validateSetting(id: SettingsId, value: u32) ?u32 {
     };
 }
 
+/// Writes an HTTP/2 setting entry into `buf`.
 pub fn serializeSetting(buf: *[6]u8, id: u16, value: u32) void {
     std.mem.writeInt(u16, buf[0..2], id, .big);
     std.mem.writeInt(u32, buf[2..6], value, .big);
@@ -179,6 +211,7 @@ pub fn serializeSetting(buf: *[6]u8, id: u16, value: u32) void {
 
 // Typed payloads
 
+/// DATA frame payload.
 pub const Data = struct {
     data: []const u8,
     /// Payload length counted against flow control: application bytes plus
@@ -198,37 +231,46 @@ const HeadersSchema = z.objectOf(.{
     // The block still has to reach HPACK before the stream is reset.
     .selfDependency = z.withDefault(z.boolean(.{}), false),
 }, .{});
+/// Decoded HTTP/2 HEADERS frame fields.
 pub const Headers = HeadersSchema.Value;
 
+/// PRIORITY frame fields.
 pub const Priority = struct {
     exclusive: bool,
     streamDep: u31,
     weight: u8,
 };
 
+/// RST_STREAM frame payload.
 pub const RstStream = struct { errorCode: u32 };
 
+/// PING frame payload.
 pub const Ping = struct { opaqueData: [8]u8 };
 
+/// GOAWAY frame payload.
 pub const Goaway = struct {
     lastStreamId: u31,
     errorCode: u32,
     debugData: []const u8,
 };
 
+/// WINDOW_UPDATE frame payload.
 pub const WindowUpdate = struct { increment: u31 };
 
+/// PUSH_PROMISE frame payload.
 pub const PushPromise = struct {
     promisedStreamId: u31,
     block: []const u8,
     endHeaders: bool,
 };
 
+/// CONTINUATION frame payload.
 pub const Continuation = struct {
     block: []const u8,
     endHeaders: bool,
 };
 
+/// PRIORITY_UPDATE frame payload.
 pub const PriorityUpdate = struct {
     prioritizedStreamId: u31,
     priorityFieldValue: []const u8,
@@ -239,6 +281,7 @@ pub const PriorityValue = struct {
     urgency: u3 = 3,
     incremental: bool = false,
 
+    /// Parses RFC 9218 priority parameters from a field value.
     pub fn parse(field: []const u8) PriorityValue {
         var pv = PriorityValue{};
         var iter = std.mem.splitScalar(u8, field, ',');
@@ -256,6 +299,7 @@ pub const PriorityValue = struct {
         return pv;
     }
 
+    /// Formats this priority value into `out` and returns the written slice.
     pub fn format(self: PriorityValue, out: []u8) ![]const u8 {
         if (self.incremental) {
             return std.fmt.bufPrint(out, "u={d}, i", .{self.urgency});
@@ -265,6 +309,7 @@ pub const PriorityValue = struct {
     }
 };
 
+/// Unknown HTTP/2 frame type retained as raw payload.
 pub const Unknown = struct {
     frameType: u8,
     flags: u8,
@@ -273,27 +318,32 @@ pub const Unknown = struct {
 
 /// Decoded frame view; slices reference the session's input buffer.
 pub const Frame = union(enum) {
+    /// DATA frame.
     data: Data,
+    /// HEADERS frame.
     headers: Headers,
+    /// PRIORITY frame.
     priority: Priority,
+    /// RST_STREAM frame.
     rstStream: RstStream,
+    /// SETTINGS entries.
     settings: []SettingEntry,
+    /// PUSH_PROMISE frame.
     pushPromise: PushPromise,
+    /// PING frame.
     ping: Ping,
+    /// GOAWAY frame.
     goaway: Goaway,
+    /// WINDOW_UPDATE frame.
     windowUpdate: WindowUpdate,
+    /// CONTINUATION frame.
     continuation: Continuation,
+    /// PRIORITY_UPDATE frame.
     priorityUpdate: PriorityUpdate,
+    /// Unknown frame retained as raw payload.
     unknown: Unknown,
-
-    /// Parses the payload according to the header. Applies the RFC 9113 rules:
-    ///   DATA/HEADERS/PUSH_PROMISE padding bounds -> PROTOCOL_ERROR
-    ///   PRIORITY len==5, RST len==4, SETTINGS len%6==0 & !ACK-with-len,
-    ///   PING len==8, GOAWAY len>=8, WINDOW_UPDATE len==4 & inc!=0 checked
-    ///   by session (0 allowed at parse level? spec forbids; enforced here)
+    /// Parses the value from its input representation.
     pub fn parse(hdr: FrameHeader, payload: []const u8, allocator: Allocator) Error!Frame {
-        // RFC 9113 Section 4.1: stream 0 is reserved for connection-level
-        // frames, while request/stream frames require a non-zero identifier.
         switch (hdr.frameType) {
             .data, .headers, .priority, .rstStream, .pushPromise, .continuation => if (hdr.streamId == 0) return Error.InvalidStreamId,
             .settings, .ping, .goaway, .priorityUpdate => if (hdr.streamId != 0) return Error.InvalidStreamId,
@@ -412,9 +462,6 @@ pub const Frame = union(enum) {
             .windowUpdate => {
                 if (payload.len != 4) return Error.FrameSizeError;
                 const inc = std.mem.readInt(u32, payload[0..4], .big) & 0x7FFFFFFF;
-                // A zero increment is a stream error on a non-zero stream
-                // and a connection error on stream 0 (RFC 9113 Section 6.9).
-                // The session classifies it so the right RST can be sent.
                 return .{ .windowUpdate = .{ .increment = @intCast(inc) } };
             },
             .continuation => {
@@ -432,8 +479,6 @@ pub const Frame = union(enum) {
                     .priorityFieldValue = payload[4..],
                 } };
             },
-            // RFC 9113 Section 4.1: extensions and unknown frame types are
-            // ignored after their length-delimited payload is consumed.
             _ => return .{ .unknown = .{
                 .frameType = @backingInt(hdr.frameType),
                 .flags = hdr.flags,
@@ -445,6 +490,7 @@ pub const Frame = union(enum) {
 
 // Writers
 
+/// Writes header.
 pub fn writeHeader(out: *std.ArrayList(u8), gpa: Allocator, length: usize, t: FrameType, flags: u8, streamId: u31) !void {
     if (length > MAX_ALLOWED_FRAME_SIZE) return Error.FrameTooLarge;
     var h: FrameHeader = .{ .length = @intCast(length), .frameType = t, .flags = flags, .streamId = streamId };
@@ -453,6 +499,7 @@ pub fn writeHeader(out: *std.ArrayList(u8), gpa: Allocator, length: usize, t: Fr
     try out.appendSlice(gpa, &b);
 }
 
+/// Writes data.
 pub fn writeData(out: *std.ArrayList(u8), gpa: Allocator, sid: u31, data: []const u8, endStream: bool) !void {
     if (data.len > MAX_ALLOWED_FRAME_SIZE) return Error.FrameTooLarge;
     var flags: u8 = 0;
@@ -461,6 +508,7 @@ pub fn writeData(out: *std.ArrayList(u8), gpa: Allocator, sid: u31, data: []cons
     try out.appendSlice(gpa, data);
 }
 
+/// Writes rst Stream.
 pub fn writeRstStream(out: *std.ArrayList(u8), gpa: Allocator, sid: u31, code: u32) !void {
     var b: [4]u8 = undefined;
     std.mem.writeInt(u32, b[0..4], code, .big);
@@ -468,6 +516,7 @@ pub fn writeRstStream(out: *std.ArrayList(u8), gpa: Allocator, sid: u31, code: u
     try out.appendSlice(gpa, &b);
 }
 
+/// Writes settings.
 pub fn writeSettings(out: *std.ArrayList(u8), gpa: Allocator, entries: []const SettingEntry) !void {
     if (entries.len > MAX_ALLOWED_FRAME_SIZE / 6) return Error.FrameTooLarge;
     try writeHeader(out, gpa, entries.len * 6, .settings, 0, 0);
@@ -478,15 +527,18 @@ pub fn writeSettings(out: *std.ArrayList(u8), gpa: Allocator, entries: []const S
     }
 }
 
+/// Writes settings Ack.
 pub fn writeSettingsAck(out: *std.ArrayList(u8), gpa: Allocator) !void {
     try writeHeader(out, gpa, 0, .settings, ACK, 0);
 }
 
+/// Writes ping.
 pub fn writePing(out: *std.ArrayList(u8), gpa: Allocator, ack: bool, opaqueData: [8]u8) !void {
     try writeHeader(out, gpa, 8, .ping, if (ack) ACK else 0, 0);
     try out.appendSlice(gpa, &opaqueData);
 }
 
+/// Writes window Update.
 pub fn writeWindowUpdate(out: *std.ArrayList(u8), gpa: Allocator, sid: u31, increment: u31) !void {
     var b: [4]u8 = undefined;
     std.mem.writeInt(u32, b[0..4], increment, .big);
@@ -494,6 +546,7 @@ pub fn writeWindowUpdate(out: *std.ArrayList(u8), gpa: Allocator, sid: u31, incr
     try out.appendSlice(gpa, &b);
 }
 
+/// Writes goaway.
 pub fn writeGoaway(out: *std.ArrayList(u8), gpa: Allocator, lastSid: u31, code: u32, debugData: []const u8) !void {
     if (debugData.len > MAX_ALLOWED_FRAME_SIZE - 8) return Error.FrameTooLarge;
     try writeHeader(out, gpa, 8 + debugData.len, .goaway, 0, 0);
@@ -504,6 +557,19 @@ pub fn writeGoaway(out: *std.ArrayList(u8), gpa: Allocator, lastSid: u31, code: 
     try out.appendSlice(gpa, debugData);
 }
 
+/// Writes a PUSH_PROMISE frame header and promised stream ID prefix, followed by
+/// the initial encoded request header block fragment (RFC 9113 Section 6.6).
+pub fn writePushPromise(out: *std.ArrayList(u8), gpa: Allocator, sid: u31, promisedSid: u31, block: []const u8, endHeaders: bool) !void {
+    if (4 + block.len > MAX_ALLOWED_FRAME_SIZE) return Error.FrameTooLarge;
+    const flags: u8 = if (endHeaders) END_HEADERS else 0;
+    try writeHeader(out, gpa, 4 + block.len, .pushPromise, flags, sid);
+    var b: [4]u8 = undefined;
+    std.mem.writeInt(u32, b[0..4], promisedSid & 0x7FFFFFFF, .big);
+    try out.appendSlice(gpa, &b);
+    try out.appendSlice(gpa, block);
+}
+
+/// Writes priority.
 pub fn writePriority(out: *std.ArrayList(u8), gpa: Allocator, sid: u31, p: Priority) !void {
     var b: [5]u8 = undefined;
     const raw: u32 = (@as(u32, if (p.exclusive) 1 else 0) << 31) | p.streamDep;
@@ -513,6 +579,7 @@ pub fn writePriority(out: *std.ArrayList(u8), gpa: Allocator, sid: u31, p: Prior
     try out.appendSlice(gpa, &b);
 }
 
+/// Writes priority Update.
 pub fn writePriorityUpdate(out: *std.ArrayList(u8), gpa: Allocator, prioritizedStreamId: u31, priorityFieldValue: []const u8) !void {
     const len = 4 + priorityFieldValue.len;
     try writeHeader(out, gpa, len, .priorityUpdate, 0, 0);

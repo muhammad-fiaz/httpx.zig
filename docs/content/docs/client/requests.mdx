@@ -1,0 +1,113 @@
+---
+title: Sending Requests
+description: Send GET and POST requests, use the fluent RequestBuilder, run batch requests, and cancel in-flight work.
+keywords:
+  - "httpx.zig"
+  - "Zig"
+  - "Sending Requests"
+  - "client"
+  - "Response"
+  - "ResponseStream"
+  - "get"
+  - "post"
+  - "put"
+---
+
+All request helpers take a URL and an options literal. The client resolves defaults, selects the protocol, applies retries and redirects, and returns a `Response` (or `ResponseStream` for streaming calls).
+
+## Convenience methods
+
+```zig
+var res = try client.get("https://example.com/users", .{
+    .query = .{ .page = "2", .limit = "50" },
+    .headers = .{ .accept = "application/json" },
+    .timeoutMs = 8_000,
+});
+defer res.deinit();
+
+var created = try client.post("https://example.com/users", .{
+    .json = .{ .name = "Alice", .role = "developer" },
+});
+defer created.deinit();
+```
+
+`get`, `post`, `put`, `patch`, `delete`, `head`, and `options` send their named method. `request(url, .{ .method = .DELETE })` selects the method in the options literal.
+
+## RequestBuilder
+
+`client.builder(method, url)` returns a fluent builder. It is useful when headers, auth, and body are assembled conditionally.
+
+```zig
+var req = client.builder(.POST, "https://httpbun.com/post");
+defer req.deinit();
+
+_ = req
+    .bearerAuth("demo-token")
+    .header("X-Client", "httpx.zig")
+    .query("format", "json")
+    .timeoutMs(8_000)
+    .json(.{ .action = "deploy", .ok = true });
+
+var res = try req.send();
+defer res.deinit();
+
+std.debug.print("{d}: {s}\n", .{ res.status, res.bytes() });
+```
+
+`RequestBuilder` exposes `header`, `headers`, `query`, `body`, `contentType`, `json`, `form`, `bearerAuth`, `basicAuth`, `timeoutMs`, `maxRetries`, `retryMs`, `retryStatusCodes`, `retryUnsafeMethods`, `cancel`, `send()`, and `sendStream()`.
+
+The builder allocates internal state with the client's allocator; call `req.deinit()` when finished.
+
+## Batch requests
+
+`client.batch(requests, opts)` sends a slice of `BatchRequest`:
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="BatchRequestItem" />
+
+<auto-type-table path="../../../src/lib/schemas/client.ts" name="BatchOptions" />
+
+```zig
+const requests = [_]httpx.Client.BatchRequest{
+    .{ .url = "https://example.com/a" },
+    .{ .url = "https://example.com/b" },
+};
+
+const results = try client.batch(&requests, .{ .httpVersion = .http2 });
+defer {
+    for (results) |*r| r.deinit();
+    client.allocator.free(results);
+}
+
+for (results) |r| {
+    switch (r) {
+        .ok => |res| std.debug.print("ok {d}\n", .{res.status}),
+        .err => |err| std.debug.print("err {s}\n", .{@errorName(err)}),
+    }
+}
+```
+
+Each `BatchRequest` carries `method`, `url`, optional `body`, `headers`, and `tls`. When all requests share one origin and `httpVersion = .http2` (or `.http3`) and retries are disabled, the client multiplexes them over a single pooled connection. Otherwise it runs each request through the normal path. Every `.ok` result must be deinitialized, then free the results slice with the client allocator.
+
+## Cancellation
+
+Pass a pointer to `std.atomic.Value(bool)` as `.cancel`. The client checks the flag during connection setup, writes, reads, retry delays, and streaming loops, then returns `error.Cancelled`.
+
+```zig
+var cancel = std.atomic.Value(bool).init(false);
+var res = try client.get("https://example.com/slow", .{ .cancel = &cancel });
+```
+
+## Errors
+
+Request methods return the error set exported as `httpx.Client.Error`. Common values include `InvalidConfig`, `InvalidRequestOptions`, `InvalidUrl`, `ConnectFailed`, `DnsFailed`, `Timeout`, `ReadFailed`, `WriteFailed`, `ResponseTooLarge`, `Cancelled`, and protocol errors. See [Errors and ownership](/httpx.zig/docs/fundamentals/errors-and-ownership/).
+
+## Next steps
+
+- [Responses](/httpx.zig/docs/client/responses/)
+- [Bodies and JSON](/httpx.zig/docs/client/bodies-and-json/)
+- [Retries, redirects, and timeouts](/httpx.zig/docs/client/retries-redirects-timeouts/)
+
+## Source
+
+- [HTTP client (`src/client/http/core.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/core.zig)
+- [Request builder (`src/client/http/request.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/client/http/request.zig)
