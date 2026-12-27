@@ -2748,6 +2748,7 @@ pub const Server = struct {
         var upgradeInitial: []const u8 = "";
         const framing = parserMod.framingFull(fields[0..blk.count], .{
             .isHttp10 = reqHead.minorVersion == 0,
+            .maxBody = std.math.maxInt(usize),
         }) catch {
             _ = sendSimpleError(conn, 400, "invalid message framing") catch 0;
             return false;
@@ -2815,12 +2816,16 @@ pub const Server = struct {
                     while (true) {
                         _ = dec.decode(raw.items) catch |e| switch (e) {
                             error.Incomplete => 0,
-                            else => return false,
+                            error.OutOfMemory => return false,
+                            else => {
+                                if (dec.limitExceeded) {
+                                    _ = sendSimpleError(conn, 413, "payload too large") catch 0;
+                                } else {
+                                    _ = sendSimpleError(conn, 400, "invalid chunked framing") catch 0;
+                                }
+                                return false;
+                            },
                         };
-                        if (dec.totalDecoded > self.cfg.maxBody) {
-                            _ = sendSimpleError(conn, 413, "payload too large") catch 0;
-                            return false;
-                        }
                         if (dec.isDone()) {
                             for (parsedTrailers.items) |field| {
                                 try requestTrailers.append(arena, .{
@@ -5345,4 +5350,51 @@ test "Expect: 100-continue with oversized Content-Length returns 413 without 100
     try std.testing.expect(std.mem.indexOf(u8, resp, "100 Continue") == null);
     try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 413"));
     srv.requestShutdown();
+}
+
+test "server reports oversized and malformed request bodies" {
+    if (builtin.single_threaded) return;
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    var srv = try Server.init(a, ctx.io, .{ .host = "127.0.0.1", .port = 0, .maxBody = 8 });
+    defer srv.deinit();
+    try srv.router.post("/echo", echoRawHandler, .{});
+
+    const Runner = struct {
+        fn run(s: *Server) void {
+            s.run();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Runner.run, .{&srv});
+    defer {
+        srv.requestShutdown();
+        t.join();
+    }
+
+    const cases = [_]struct { framing: []const u8, body: []const u8, status: []const u8 }{
+        .{ .framing = "Content-Length: 67108865", .body = "", .status = "HTTP/1.1 413" },
+        .{ .framing = "Transfer-Encoding: chunked", .body = "4\r\nabcd\r\n4\r\nefgh\r\n0\r\n\r\n", .status = "HTTP/1.1 200" },
+        .{ .framing = "Transfer-Encoding: chunked", .body = "9\r\n", .status = "HTTP/1.1 413" },
+        .{ .framing = "Transfer-Encoding: chunked", .body = "5\r\naaaaa\r\n5\r\n", .status = "HTTP/1.1 413" },
+        .{ .framing = "Transfer-Encoding: chunked", .body = "10000000000000000\r\n", .status = "HTTP/1.1 413" },
+        .{ .framing = "Transfer-Encoding: chunked", .body = "5\r\nhelloXX", .status = "HTTP/1.1 400" },
+    };
+    for (cases) |case| {
+        var client = try tcp.connect(ctx.io, "127.0.0.1", srv.localPort());
+        defer client.close();
+        client.setReadTimeoutMs(5000);
+        var reqBuf: [256]u8 = undefined;
+        try client.writeAll(try std.fmt.bufPrint(&reqBuf, "POST /echo HTTP/1.1\r\nHost: x\r\n{s}\r\nConnection: close\r\n\r\n{s}", .{ case.framing, case.body }));
+
+        var buf: [512]u8 = undefined;
+        var total: usize = 0;
+        while (total < buf.len) {
+            const n = try client.read(buf[total..]);
+            if (n == 0) break;
+            total += n;
+        }
+        try std.testing.expectStringStartsWith(buf[0..total], case.status);
+    }
 }

@@ -488,6 +488,8 @@ pub const ChunkedDecoder = struct {
 
     /// Maximum chunk size. Defaults to `DEFAULT_MAX_BODY_BYTES`.
     maxChunkSize: u64 = DEFAULT_MAX_BODY_BYTES,
+    /// Set when decoding fails because the body exceeds `maxChunkSize`.
+    limitExceeded: bool = false,
 
     /// Total bytes of raw chunk overhead (framing/CRLF/extensions).
     totalOverhead: u64 = 0,
@@ -698,13 +700,13 @@ pub const ChunkedDecoder = struct {
 
     fn endSizeLine(self: *ChunkedDecoder) ParseError!void {
         if (self.sizeDigits == 0) return ParseError.InvalidChunkSize;
-        if (self.sizeAcc > self.maxChunkSize) return ParseError.InvalidChunkSize;
         // The limit applies to the decoded message, not each individual
         // chunk. Per-chunk checks alone let an attacker stream an unbounded
         // number of individually small chunks and exhaust memory downstream.
-        const projectedTotal = std.math.add(u64, self.totalDecoded, self.sizeAcc) catch
+        if (self.sizeAcc > self.maxChunkSize -| self.totalDecoded) {
+            self.limitExceeded = true;
             return ParseError.InvalidChunkSize;
-        if (projectedTotal > self.maxChunkSize) return ParseError.InvalidChunkSize;
+        }
         if (self.sizeAcc == 0) {
             self.state = .trailer;
         } else {
