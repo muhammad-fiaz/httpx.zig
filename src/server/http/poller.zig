@@ -70,7 +70,7 @@ pub const Poller = struct {
         if (comptime !supported) return error.Unsupported;
         try self.openWakeup();
         errdefer self.closeWakeup();
-        self.thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, runLoop, .{self});
+        self.thread = try std.Thread.spawn(.{}, runLoop, .{self});
     }
 
     /// Signals shutdown immediately (safe to call from `Server.stop()`).
@@ -211,7 +211,7 @@ pub const Poller = struct {
             errdefer _ = std.c.close(kq);
             var fds: [2]c_int = undefined;
             if (std.c.pipe(&fds) != 0) return error.WakeupFailed;
-            const oNonBlock = @as(c_int, @bitCast(@as(u32, @backingInt(std.c.O.NONBLOCK))));
+            const oNonBlock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
             _ = std.c.fcntl(fds[0], std.c.F.SETFL, oNonBlock);
             _ = std.c.fcntl(fds[1], std.c.F.SETFL, oNonBlock);
             var change = std.c.Kevent{
