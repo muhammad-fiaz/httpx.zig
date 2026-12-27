@@ -334,13 +334,7 @@ pub fn main() !void {
 
 ## Contributing
 
-Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, formatting, test commands, and documentation workflows:
-
-1. Fork the repository
-2. Create a feature branch
-3. Add tests for new functionality
-4. Ensure formatting and tests pass (`zig fmt --check src/ examples/` and `zig build test --summary all`)
-5. Submit a pull request
+Contributions are welcome! Please follow our [Contributing Guidelines](CONTRIBUTING.md) and [Code of Conduct](CODE_OF_CONDUCT.md) before submitting a pull request.
 
 ---
 
