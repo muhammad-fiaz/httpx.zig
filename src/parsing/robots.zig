@@ -37,17 +37,21 @@ pub const RobotsFile = struct {
         self.allocator.free(self.sitemaps);
     }
 
-    /// Returns true when `path` is allowed for `userAgent`.
+    /// Returns true when `path` is allowed for `userAgent` (RFC 9309).
     pub fn isAllowed(self: *const RobotsFile, userAgent: []const u8, path: []const u8) bool {
         var bestGroup: ?*const UserAgentGroup = null;
+        var bestAgentLen: usize = 0;
         var wildcardGroup: ?*const UserAgentGroup = null;
 
         for (self.groups) |*g| {
+            if (g.userAgent.len == 0) continue;
             if (std.mem.eql(u8, g.userAgent, "*")) {
                 wildcardGroup = g;
             } else if (std.ascii.findIgnoreCase(userAgent, g.userAgent) != null) {
-                bestGroup = g;
-                break;
+                if (g.userAgent.len > bestAgentLen) {
+                    bestAgentLen = g.userAgent.len;
+                    bestGroup = g;
+                }
             }
         }
 
@@ -55,10 +59,13 @@ pub const RobotsFile = struct {
 
         var longestMatchLen: usize = 0;
         var allowed = true;
+        var matched = false;
 
         for (group.rules) |r| {
-            if (matchPath(self.allocator, r.pathPrefix, path)) {
-                if (r.pathPrefix.len >= longestMatchLen) {
+            if (matchPath(r.pathPrefix, path)) {
+                // RFC 9309 §2.2.2: longest match wins; on equal length, Allow beats Disallow.
+                if (!matched or r.pathPrefix.len > longestMatchLen or (r.pathPrefix.len == longestMatchLen and r.allow)) {
+                    matched = true;
                     longestMatchLen = r.pathPrefix.len;
                     allowed = r.allow;
                 }
@@ -70,63 +77,37 @@ pub const RobotsFile = struct {
 };
 pub const Robots = RobotsFile;
 
-const regexMod = @import("../utils/regex.zig");
-
-fn matchPath(allocator: Allocator, pattern: []const u8, path: []const u8) bool {
+/// Linear-time RFC 9309 `*` / `$` matcher (zero allocations, ReDoS-immune).
+fn matchPath(pattern: []const u8, path: []const u8) bool {
     if (pattern.len == 0) return true;
-
-    // Fast-path for simple prefix matches without wildcard or end-anchor
-    const hasWildcard = std.mem.indexOfScalar(u8, pattern, '*') != null;
-    const hasAnchor = pattern[pattern.len - 1] == '$';
-
-    if (!hasWildcard and !hasAnchor) {
-        return std.mem.startsWith(u8, path, pattern);
-    }
-    if (!hasWildcard and hasAnchor) {
-        return std.mem.eql(u8, pattern[0 .. pattern.len - 1], path);
-    }
-
-    // RFC 9309 Section 2.2.2 pattern matching with '*' and '$':
-    // A '$' at the end of the pattern anchors to the end of the URL.
-    // Without '$', it is a prefix pattern (anchored only at start).
     const isEndAnchored = pattern[pattern.len - 1] == '$';
-    const effectivePattern = if (isEndAnchored) pattern[0 .. pattern.len - 1] else pattern;
+    const pat = if (isEndAnchored) pattern[0 .. pattern.len - 1] else pattern;
 
-    const reStr = buildRobotsRegex(allocator, effectivePattern, isEndAnchored) catch {
-        return std.mem.startsWith(u8, path, pattern);
-    };
-    defer allocator.free(reStr);
+    var pi: usize = 0;
+    var si: usize = 0;
+    var starPi: ?usize = null;
+    var starSi: usize = 0;
 
-    var re = regexMod.compile(allocator, reStr) catch {
-        return std.mem.startsWith(u8, path, pattern);
-    };
-    defer re.deinit();
-
-    return re.isMatch(path, .{});
-}
-
-fn buildRobotsRegex(allocator: Allocator, pattern: []const u8, isEndAnchored: bool) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-
-    try out.append(allocator, '^');
-    for (pattern) |c| {
-        if (c == '*') {
-            try out.appendSlice(allocator, ".*");
+    while (si < path.len) {
+        if (pi < pat.len and pat[pi] == '*') {
+            while (pi < pat.len and pat[pi] == '*') pi += 1;
+            if (pi == pat.len and !isEndAnchored) return true;
+            starPi = pi;
+            starSi = si;
+        } else if (pi < pat.len and pat[pi] == path[si]) {
+            pi += 1;
+            si += 1;
+        } else if (starPi) |sp| {
+            starSi += 1;
+            si = starSi;
+            pi = sp;
         } else {
-            switch (c) {
-                '.', '+', '?', '(', ')', '[', ']', '{', '}', '^', '$', '|', '\\' => {
-                    try out.append(allocator, '\\');
-                    try out.append(allocator, c);
-                },
-                else => try out.append(allocator, c),
-            }
+            return false;
         }
+        if (pi == pat.len and !isEndAnchored) return true;
     }
-    if (isEndAnchored) {
-        try out.append(allocator, '$');
-    }
-    return out.toOwnedSlice(allocator);
+    while (pi < pat.len and pat[pi] == '*') pi += 1;
+    return pi == pat.len;
 }
 
 /// Parses a `robots.txt` document.
@@ -172,15 +153,16 @@ pub fn parse(allocator: Allocator, src: []const u8) !RobotsFile {
                 currentRules.clearRetainingCapacity();
                 currentDelay = null;
             }
-            try currentAgents.append(allocator, val);
+            if (val.len > 0) try currentAgents.append(allocator, val);
         } else if (std.ascii.eqlIgnoreCase(key, "disallow")) {
-            if (val.len == 0) {
-                try currentRules.append(allocator, .{ .pathPrefix = "/", .allow = true });
-            } else {
+            // RFC 9309 §2.2.2: empty Disallow has no effect (does not override Disallow: /).
+            if (val.len > 0) {
                 try currentRules.append(allocator, .{ .pathPrefix = val, .allow = false });
             }
         } else if (std.ascii.eqlIgnoreCase(key, "allow")) {
-            try currentRules.append(allocator, .{ .pathPrefix = val, .allow = true });
+            if (val.len > 0) {
+                try currentRules.append(allocator, .{ .pathPrefix = val, .allow = true });
+            }
         } else if (std.ascii.eqlIgnoreCase(key, "crawl-delay")) {
             if (std.fmt.parseFloat(f32, val)) |d| currentDelay = d else |_| {}
         } else if (std.ascii.eqlIgnoreCase(key, "sitemap")) {
@@ -243,15 +225,18 @@ test "robots.txt parsing with user agents, disallows, allows, and sitemaps" {
 }
 
 test "robots wildcard and anchor matching" {
-    const a = std.testing.allocator;
-    try std.testing.expect(matchPath(a, "/fish*", "/fish"));
-    try std.testing.expect(matchPath(a, "/fish*", "/fish.html"));
-    try std.testing.expect(matchPath(a, "/fish*", "/fish/salmon.html"));
-    try std.testing.expect(!matchPath(a, "/fish*", "/other/fish.html"));
+    try std.testing.expect(matchPath("/fish*", "/fish"));
+    try std.testing.expect(matchPath("/fish*", "/fish.html"));
+    try std.testing.expect(matchPath("/fish*", "/fish/salmon.html"));
+    try std.testing.expect(!matchPath("/fish*", "/other/fish.html"));
 
-    try std.testing.expect(matchPath(a, "/*.php$", "/index.php"));
-    try std.testing.expect(!matchPath(a, "/*.php$", "/index.php?query=1"));
-    try std.testing.expect(!matchPath(a, "/*.php$", "/index.phps"));
+    try std.testing.expect(matchPath("/*.php$", "/index.php"));
+    try std.testing.expect(!matchPath("/*.php$", "/index.php?query=1"));
+    try std.testing.expect(!matchPath("/*.php$", "/index.phps"));
+    // Empty Disallow must not override Disallow: / (RFC 9309 §2.2.2).
+    var rf = try parse(std.testing.allocator, "User-agent: *\nDisallow: /\nDisallow:\n");
+    defer rf.deinit();
+    try std.testing.expect(!rf.isAllowed("Bot", "/private"));
 }
 
 test "robots applies shared rules to every consecutive User-agent line" {

@@ -158,6 +158,20 @@ pub const ws = if (isWindows) struct {
     pub extern "ws2_32" fn getsockopt(s: usize, level: i32, optname: i32, optval: ?*anyopaque, optlen: *i32) callconv(wsCall) i32;
     /// Declares the `ws2_32` platform function `ioctlsocket`.
     pub extern "ws2_32" fn ioctlsocket(s: usize, cmd: i32, argp: *u32) callconv(wsCall) i32;
+    /// Winsock `WSAPoll` descriptor entry.
+    pub const WSAPOLLFD = extern struct {
+        fd: SOCKET,
+        events: i16,
+        revents: i16,
+    };
+    pub const POLLRDNORM: i16 = 0x0100;
+    pub const POLLRDBAND: i16 = 0x0200;
+    pub const POLLIN: i16 = POLLRDNORM | POLLRDBAND;
+    pub const POLLERR: i16 = 0x0001;
+    pub const POLLHUP: i16 = 0x0002;
+    pub const POLLNVAL: i16 = 0x0004;
+    /// Declares the `ws2_32` platform function `WSAPoll`.
+    pub extern "ws2_32" fn WSAPoll(fdArray: [*]WSAPOLLFD, fds: u32, timeout: i32) callconv(wsCall) i32;
 
     pub const SOL_SOCKET: i32 = 0xFFFF;
     pub const SO_REUSEADDR: i32 = 0x0004;
@@ -338,14 +352,14 @@ pub const posixC = if (!isWindows and builtin.link_libc) struct {
     /// Declares the `c` platform function `fcntl`.
     pub extern "c" fn fcntl(fd: Fd, cmd: c_int, ...) c_int;
 
-    pub const SOL_SOCKET: c_int = 1;
-    pub const SO_REUSEADDR: c_int = 2;
-    pub const SO_KEEPALIVE: c_int = 9;
-    pub const SO_RCVTIMEO: c_int = 20;
-    pub const SO_SNDTIMEO: c_int = 21;
+    pub const SOL_SOCKET: c_int = @intCast(std.posix.SOL.SOCKET);
+    pub const SO_REUSEADDR: c_int = @intCast(std.posix.SO.REUSEADDR);
+    pub const SO_KEEPALIVE: c_int = @intCast(std.posix.SO.KEEPALIVE);
+    pub const SO_RCVTIMEO: c_int = @intCast(std.posix.SO.RCVTIMEO);
+    pub const SO_SNDTIMEO: c_int = @intCast(std.posix.SO.SNDTIMEO);
 
-    pub const IPPROTO_TCP: c_int = 6;
-    pub const TCP_NODELAY: c_int = 1;
+    pub const IPPROTO_TCP: c_int = @intCast(std.posix.IPPROTO.TCP);
+    pub const TCP_NODELAY: c_int = @intCast(std.posix.TCP.NODELAY);
 
     pub const F_GETFL: c_int = 3;
     pub const F_SETFL: c_int = 4;

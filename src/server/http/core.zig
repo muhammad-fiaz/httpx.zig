@@ -30,6 +30,7 @@ const signalsMod = @import("../../signals/root.zig").manager;
 const compression = @import("../../compression/root.zig");
 const http2Transport = @import("../../protocols/http2/root.zig").transport;
 const encoding = @import("encoding.zig");
+const pollerMod = @import("poller.zig");
 const parserMod = @import("../../protocols/http1/common/root.zig").parser;
 const semanticsMod = @import("../../protocols/http1/common/root.zig").semantics;
 const writerMod = @import("../../protocols/http1/common/root.zig").writer;
@@ -254,6 +255,20 @@ pub const StreamConn = union(enum) {
             .tls => |connection| connection.socket.setWriteTimeoutMs(timeoutMs),
         }
     }
+    /// Sets a rolling per-read inactivity timeout in milliseconds.
+    pub fn setReadInactivityTimeoutMs(self: StreamConn, timeoutMs: u32) void {
+        switch (self) {
+            .plain => |socket| socket.setReadInactivityTimeoutMs(timeoutMs),
+            .tls => |connection| connection.socket.setReadInactivityTimeoutMs(timeoutMs),
+        }
+    }
+    /// Sets a rolling per-write inactivity timeout in milliseconds.
+    pub fn setWriteInactivityTimeoutMs(self: StreamConn, timeoutMs: u32) void {
+        switch (self) {
+            .plain => |socket| socket.setWriteInactivityTimeoutMs(timeoutMs),
+            .tls => |connection| connection.socket.setWriteInactivityTimeoutMs(timeoutMs),
+        }
+    }
     /// Reads bytes into `buf`.
     pub fn read(self: StreamConn, buf: []u8) anyerror!usize {
         return switch (self) {
@@ -349,7 +364,13 @@ fn truncateMillis(ms: i64) usize {
 ///
 /// To disable all events (the default): `.logging = .{}` (callback = null).
 const LoggingOptionsSchema = z.objectOf(.{
-    // Optional server event callback. Defaults to `null` (no events delivered).
+    // Enables the built-in default stderr logger when no custom handler or callback is set. Defaults to `false`.
+    .enabled = z.withDefault(z.boolean(.{}), false),
+    // ANSI color policy for the built-in default logger (honors TTY and `NO_COLOR`). Defaults to `.auto`.
+    .color = z.withDefault(z.enumType(logging.ColorMode, .{}), .auto),
+    // Optional context-carrying server event handler (replaces the built-in default).
+    .handler = z.withDefault(typedSchema(?logging.ServerEventHandler), null),
+    // Optional server event callback (replaces the built-in default). Defaults to `null`.
     .callback = z.withDefault(z.custom(?logging.ServerEventCallback, .{
         .check = struct {
             fn accept(_: ?logging.ServerEventCallback) bool {
@@ -357,7 +378,7 @@ const LoggingOptionsSchema = z.objectOf(.{
             }
         }.accept,
     }), null),
-    // Minimum log severity delivered to the callback. Defaults to `.info`.
+    // Minimum log severity delivered to the handler/callback/default logger. Defaults to `.info`.
     .level = z.withDefault(z.enumType(logging.Level, .{}), .info),
 }, .{});
 /// Observability configuration for the server.
@@ -892,12 +913,21 @@ pub const Server = struct {
     h3ReplayCache: ?tlsSessionMod.ReplayCache = null,
     /// Process metrics registry.
     metricsRegistry: metricsMod.Registry = .{},
+    /// Stage B readiness poller parking idle keep-alive connections (plain & TLS).
+    idlePoller: ?*pollerMod.Poller = null,
+    /// Active worker pool pointer while `run()` is executing (used by `idlePoller`).
+    activeWorkers: ?*ConnectionPool = null,
     /// Monotonic server start timestamp in milliseconds.
     startTimeMs: i64 = 0,
 
     const ConnectionTask = struct {
         server: *Server,
         socket: tcp.Socket,
+        tlsConn: ?*tlsServerMod.Server.Connection = null,
+        isTls: bool = false,
+        servedN: usize = 0,
+        resumed: bool = false,
+        countedOpen: bool = false,
     };
 
     const ConnectionPool = @import("../../concurrency/root.zig").workerPool.Pool;
@@ -931,11 +961,12 @@ pub const Server = struct {
         };
 
         // Default: all-interfaces IPv4. Explicit literals (incl. "::") bind
-        // their family; anything unparsable falls back to 0.0.0.0.
+        // their family; invalid host strings fail explicitly instead of
+        // silently exposing all interfaces (0.0.0.0).
         var addr: addressMod.Address = blk: {
             if (std.mem.eql(u8, cfg.host, "0.0.0.0")) break :blk addressMod.Address.unspecified4(cfg.port);
             if (std.mem.eql(u8, cfg.host, "::")) break :blk addressMod.Address.unspecified6(cfg.port);
-            break :blk addressMod.Address.parseIp(cfg.host) catch addressMod.Address.unspecified4(cfg.port);
+            break :blk addressMod.Address.parseIp(cfg.host) catch return error.InvalidHost;
         };
         addr.port = cfg.port;
 
@@ -1580,7 +1611,7 @@ pub const Server = struct {
         // Wake any blocked accept call on the listener socket.
         // Connecting a loopback dummy socket wakes accept() cleanly across all platforms
         // (Windows IOCP, macOS kqueue, Linux epoll) so the loop unblocks and checks stopFlag.
-        tcp.wakeListenerPort(self.listener.localPort());
+        tcp.wakeListener(self.listener.localPort(), self.listener.family);
         if (@import("builtin").os.tag != .windows) {
             self.listener.close(self.io);
         }
@@ -1591,7 +1622,10 @@ pub const Server = struct {
     pub fn stop(self: *Server) void {
         self.requestShutdown();
         self.connsMu.lock();
-        for (self.activeConns.items) |conn| conn.interruptIo();
+        if (self.idlePoller) |p| p.requestStop();
+        for (self.activeConns.items) |conn| {
+            if (!conn.parkedInPoller.load(.acquire)) conn.interruptIo();
+        }
         self.connsMu.unlock();
     }
 
@@ -1641,7 +1675,7 @@ pub const Server = struct {
     pub fn resumeAccepting(self: *Server) void {
         self.paused.store(false, .release);
         if (self.inAccept.load(.acquire)) {
-            tcp.wakeListenerPort(self.listener.localPort());
+            tcp.wakeListener(self.listener.localPort(), self.listener.family);
         }
     }
 
@@ -1802,10 +1836,41 @@ pub const Server = struct {
             .queueCapacity = @intCast(@min(self.cfg.limits.maxQueued, std.math.maxInt(u32))),
             .autoStart = false,
         }) catch return;
+        // When `workers == 0` (auto), allow the pool to grow on demand up to
+        // `maxActive` so idle keep-alive connections do not starve new ones.
+        if (self.cfg.limits.workers == 0) {
+            workers.maxWorkers = self.cfg.limits.maxActive;
+        }
         defer workers.deinit();
         workers.start() catch return;
+
+        var pollerStorage: pollerMod.Poller = undefined;
+        var pollerActive = false;
+        if (pollerMod.supported and self.cfg.keepAlive) {
+            pollerStorage = pollerMod.Poller.init(self.allocator, self.io, onPollerReady, onPollerClose);
+            self.activeWorkers = &workers;
+            if (pollerStorage.start()) |_| {
+                self.connsMu.lock();
+                self.idlePoller = &pollerStorage;
+                self.connsMu.unlock();
+                pollerActive = true;
+            } else |_| {
+                self.activeWorkers = null;
+            }
+        }
+        defer if (pollerActive) {
+            self.connsMu.lock();
+            self.idlePoller = null;
+            self.connsMu.unlock();
+            pollerStorage.deinit();
+            self.activeWorkers = null;
+        };
+
         self.deadlineMonitorStop.store(false, .release);
         self.deadlineMonitorThread = std.Thread.spawn(.{}, monitorConnectionDeadlines, .{self}) catch {
+            // Stop poller threads before draining workers, and let the defer
+            // above close wakeup handles only after `workers.join()` returns.
+            if (pollerActive) pollerStorage.stop();
             workers.shutdownDrain();
             workers.join();
             return;
@@ -1834,9 +1899,24 @@ pub const Server = struct {
             const sock = &task.socket;
             self.connsMu.lock();
             var admitted = false;
-            if (!self.stopFlag.load(.acquire) and self.activeConns.items.len < self.cfg.limits.maxActive) {
-                self.activeConns.append(self.allocator, sock) catch {};
-                admitted = self.activeConns.items.len > 0 and self.activeConns.items[self.activeConns.items.len - 1] == sock;
+            var admittedCount: usize = 0;
+            if (!self.stopFlag.load(.acquire)) {
+                if (self.activeConns.items.len >= self.cfg.limits.maxActive) {
+                    // Under pressure, evict one idle keep-alive connection so
+                    // idle peers cannot starve new incoming requests.
+                    if (self.idlePoller) |p| _ = p.evictOne();
+                    for (self.activeConns.items) |active| {
+                        if (active.idleKeepAlive.load(.acquire) and !active.parkedInPoller.load(.acquire)) {
+                            active.interruptIo();
+                            break;
+                        }
+                    }
+                }
+                if (self.activeConns.items.len < self.cfg.limits.maxActive) {
+                    self.activeConns.append(self.allocator, sock) catch {};
+                    admitted = self.activeConns.items.len > 0 and self.activeConns.items[self.activeConns.items.len - 1] == sock;
+                    if (admitted) admittedCount = self.activeConns.items.len;
+                }
             }
             self.connsMu.unlock();
             if (!admitted) {
@@ -1845,19 +1925,43 @@ pub const Server = struct {
                 continue;
             }
 
-            workers.trySubmit(runConnectionTask, task, null) catch {
+            workers.tryGrowFor(admittedCount);
+            var submitted = false;
+            while (!self.stopFlag.load(.acquire)) {
+                workers.trySubmit(runConnectionTask, task, null) catch |err| switch (err) {
+                    error.QueueBusy => {
+                        std.Thread.yield() catch {};
+                        continue;
+                    },
+                    else => break,
+                };
+                submitted = true;
+                break;
+            }
+            if (!submitted) {
                 self.removeActiveConnection(sock);
                 sock.close();
                 self.allocator.destroy(task);
                 continue;
-            };
+            }
             accepted += 1;
 
             // Stop before blocking on the next accept when asked.
             if (self.stopFlag.load(.acquire)) break;
         }
+        if (pollerActive) {
+            self.connsMu.lock();
+            self.idlePoller = null;
+            self.connsMu.unlock();
+            pollerStorage.stop();
+        }
         workers.shutdownDrain();
         workers.join();
+        if (pollerActive) {
+            pollerStorage.deinit();
+            self.activeWorkers = null;
+            pollerActive = false;
+        }
         self.deadlineMonitorStop.store(true, .release);
         if (self.deadlineMonitorThread) |thread| {
             thread.join();
@@ -1877,32 +1981,82 @@ pub const Server = struct {
         self.emit(.{ .kind = .serverStopped, .level = .info, .message = "shutdown complete" });
     }
 
+    fn destroyConnectionTask(server: *Server, task: *ConnectionTask) void {
+        if (task.countedOpen) {
+            task.countedOpen = false;
+            server.metricsRegistry.connectionClosed();
+        }
+        server.removeActiveConnection(&task.socket);
+        if (task.tlsConn) |tlsPtr| {
+            tlsPtr.deinit();
+            server.allocator.destroy(tlsPtr);
+            task.tlsConn = null;
+        }
+        task.socket.close();
+        server.allocator.destroy(task);
+    }
+
+    fn onPollerReady(ctx: *anyopaque) void {
+        const task: *ConnectionTask = @ptrCast(@alignCast(ctx));
+        const server = task.server;
+        task.resumed = true;
+        if (server.stopFlag.load(.acquire)) {
+            destroyConnectionTask(server, task);
+            return;
+        }
+        const workers = server.activeWorkers orelse {
+            destroyConnectionTask(server, task);
+            return;
+        };
+        while (!server.stopFlag.load(.acquire)) {
+            workers.trySubmit(runConnectionTask, task, null) catch |err| switch (err) {
+                error.QueueBusy => {
+                    std.Thread.yield() catch {};
+                    continue;
+                },
+                else => {
+                    destroyConnectionTask(server, task);
+                    return;
+                },
+            };
+            return;
+        }
+        destroyConnectionTask(server, task);
+    }
+
+    fn onPollerClose(ctx: *anyopaque) void {
+        const task: *ConnectionTask = @ptrCast(@alignCast(ctx));
+        destroyConnectionTask(task.server, task);
+    }
+
     fn runConnectionTask(ctx: ?*anyopaque, _: *std.atomic.Value(bool)) anyerror!void {
         const task: *ConnectionTask = @ptrCast(@alignCast(ctx.?));
         const server = task.server;
-        const socket = &task.socket;
+        var parkedOut = false;
         defer {
-            // Unregister under connsMu before closing the handle. The deadline
-            // monitor holds that lock while it may interrupt this socket; if
-            // we closed first, it could race shutdown against final close.
-            server.removeActiveConnection(socket);
-            socket.close();
-            server.allocator.destroy(task);
+            if (!parkedOut) {
+                destroyConnectionTask(server, task);
+            }
         }
         if (server.stopFlag.load(.acquire)) return;
-        var arena = std.heap.ArenaAllocator.init(server.allocator);
-        defer arena.deinit();
-        server.serveConnection(socket, arena.allocator()) catch |err| {
+        server.serveConnectionTask(task, &parkedOut) catch |err| {
             server.metricsRegistry.recordError();
             return err;
         };
+        if (!parkedOut) {
+            if (task.tlsConn) |tlsPtr| tlsPtr.sendCloseNotify();
+        }
     }
 
     fn monitorConnectionDeadlines(server: *Server) void {
         while (!server.deadlineMonitorStop.load(.acquire)) {
             const now = clock.monotonicMillis(server.io);
             server.connsMu.lock();
-            for (server.activeConns.items) |socket| socket.closeIfIoDeadlineExpired(now);
+            for (server.activeConns.items) |socket| {
+                if (!socket.parkedInPoller.load(.acquire)) {
+                    socket.closeIfIoDeadlineExpired(now);
+                }
+            }
             // Enforce the graceful shutdown deadline: interrupt remaining
             // connection I/O once so workers can observe EOF and finish.
             const started = server.shutdownRequestedAtMs.load(.acquire);
@@ -1911,7 +2065,10 @@ pub const Server = struct {
             if (started != 0 and timeout > 0 and nowMs -% started >= timeout and
                 !server.shutdownForced.swap(true, .acq_rel))
             {
-                for (server.activeConns.items) |socket| socket.interruptIo();
+                for (server.activeConns.items) |socket| {
+                    if (!socket.parkedInPoller.load(.acquire)) socket.interruptIo();
+                }
+                if (server.idlePoller) |p| p.requestStop();
             }
             server.connsMu.unlock();
             clock.sleepMillis(server.io, 5);
@@ -1929,18 +2086,41 @@ pub const Server = struct {
         }
     }
 
-    /// Deliver a structured event to the application callback.
-    /// No-op when callback is null (the default). Level filtering applied here.
-    fn emit(self: *const Server, event: logging.ServerEvent) void {
-        const cb = self.eventCallback orelse return;
-        if (@backingInt(event.level) < @backingInt(self.cfg.logging.level)) return;
-        cb(event);
+    /// True when any event sink (custom handler, callback, or built-in default) is active.
+    inline fn loggingActive(self: *const Server) bool {
+        return self.cfg.logging.handler != null or self.eventCallback != null or self.cfg.logging.enabled;
     }
 
-    fn serveConnection(self: *Server, conn: *tcp.Socket, arenaIn: Allocator) !void {
-        _ = arenaIn;
-        self.metricsRegistry.connectionOpened();
-        defer self.metricsRegistry.connectionClosed();
+    /// Deliver a structured event to the configured sink (custom handler or
+    /// callback replaces the built-in default so events are never duplicated).
+    /// Level filtering runs before formatting or I/O.
+    fn emit(self: *const Server, event: logging.ServerEvent) void {
+        if (!self.loggingActive()) return;
+        if (@backingInt(event.level) < @backingInt(self.cfg.logging.level)) return;
+        if (self.cfg.logging.handler) |h| {
+            h.emit(event);
+        } else if (self.eventCallback) |cb| {
+            cb(event);
+        } else if (self.cfg.logging.enabled) {
+            logging.defaultServerLog(self.io, self.cfg.logging.color, event);
+        }
+    }
+
+    fn serveConnectionTask(self: *Server, task: *ConnectionTask, parkedOut: *bool) !void {
+        const conn = &task.socket;
+        if (!task.countedOpen) {
+            task.countedOpen = true;
+            self.metricsRegistry.connectionOpened();
+        }
+        if (task.resumed) {
+            if (task.tlsConn) |tlsPtr| {
+                tlsPtr.socket = conn;
+                try self.serveHttp1Task(task, parkedOut, .{ .tls = tlsPtr }, true, "");
+            } else {
+                try self.serveHttp1Task(task, parkedOut, .{ .plain = conn }, false, "");
+            }
+            return;
+        }
 
         var peekBuf: [32]u8 = undefined;
         var nPeek: usize = 0;
@@ -1954,24 +2134,33 @@ pub const Server = struct {
 
         // Check for TLS Handshake record (ContentType = 0x16, TLS legacy version 0x03, 0x01..0x03)
         if (protocol == .tls) {
-            var tlsConn = self.tlsServer.?.acceptBuffered(conn, peekBuf[0..nPeek]) catch |err| {
+            const tlsConn = self.tlsServer.?.acceptBuffered(conn, peekBuf[0..nPeek]) catch |err| {
                 var msgBuf: [64]u8 = undefined;
                 const msg = std.fmt.bufPrint(&msgBuf, "TLS handshake failed: {s}", .{@errorName(err)}) catch "TLS handshake failed";
                 self.emit(.{ .kind = .tlsHandshakeFailed, .level = .warn, .message = msg });
                 return;
             };
-            defer tlsConn.deinit();
+            const tlsPtr = self.allocator.create(tlsServerMod.Server.Connection) catch {
+                var tmp = tlsConn;
+                tmp.deinit();
+                return;
+            };
+            tlsPtr.* = tlsConn;
+            tlsPtr.socket = conn;
+            task.tlsConn = tlsPtr;
+            task.isTls = true;
 
-            const streamConn = StreamConn{ .tls = &tlsConn };
-            if (self.cfg.protocols.http2 and tlsConn.alpn != null and tlsConn.alpn.? == .h2) {
+            const streamConn = StreamConn{ .tls = tlsPtr };
+            if (self.cfg.protocols.http2 and tlsPtr.alpn != null and tlsPtr.alpn.? == .h2) {
                 try self.serveHttp2Connection(streamConn, true, "");
             } else {
-                try self.serveHttp1Connection(streamConn, true, "");
+                try self.serveHttp1Task(task, parkedOut, streamConn, true, "");
             }
             return;
         }
 
-        if (protocol == .http2 and (self.tlsServer == null or self.cfg.tls.?.allowPlainHttp)) {
+        const h2OnlyCleartext = self.cfg.protocols.http2 and !self.cfg.protocols.http11 and !self.cfg.protocols.http10;
+        if ((protocol == .http2 or h2OnlyCleartext) and (self.tlsServer == null or (self.cfg.tls != null and self.cfg.tls.?.allowPlainHttp))) {
             const streamConn = StreamConn{ .plain = conn };
             try self.serveHttp2Connection(streamConn, false, peekBuf[0..nPeek]);
             return;
@@ -1983,7 +2172,7 @@ pub const Server = struct {
             _ = sendSimpleError(streamConn, 400, "The plain HTTP request was sent to HTTPS port") catch 0;
             return;
         }
-        try self.serveHttp1Connection(streamConn, false, peekBuf[0..nPeek]);
+        try self.serveHttp1Task(task, parkedOut, streamConn, false, peekBuf[0..nPeek]);
     }
 
     const InitialProtocol = enum { needMore, http1, http2, tls };
@@ -2188,8 +2377,8 @@ pub const Server = struct {
         };
         var h2io = H2Io{ .conn = conn };
 
-        conn.setWriteTimeoutMs(self.cfg.timeouts.write);
-        conn.setReadTimeoutMs(self.cfg.timeouts.keepAliveIdle);
+        conn.setWriteInactivityTimeoutMs(self.cfg.timeouts.write);
+        conn.setReadInactivityTimeoutMs(self.cfg.timeouts.keepAliveIdle);
 
         try transportMod.serveStream(self.allocator, .{
             .ctx = &h2io,
@@ -2608,7 +2797,7 @@ pub const Server = struct {
         self.metricsRegistry.recordResponseFull(res.status, self.elapsedNanos(h3StartNs), wire.items.len);
         h3MetricsPending = false;
     }
-    fn serveHttp1Connection(self: *Server, conn: StreamConn, isTlsConn: bool, initial: []const u8) !void {
+    fn serveHttp1Task(self: *Server, task: ?*ConnectionTask, parkedOut: ?*bool, conn: StreamConn, isTlsConn: bool, initial: []const u8) !void {
         // Reuse one head buffer across all requests on this connection so the
         // per-request loop avoids repeated 32 KiB stack probes on Windows.
         var headBuf: [maxHeadBytes]u8 = undefined;
@@ -2625,7 +2814,14 @@ pub const Server = struct {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
 
-        var servedN: usize = 0;
+        var pollerOpt: ?*pollerMod.Poller = null;
+        if (task != null) {
+            self.connsMu.lock();
+            pollerOpt = self.idlePoller;
+            self.connsMu.unlock();
+        }
+
+        var servedN: usize = if (task) |t| t.servedN else 0;
         while (servedN < self.cfg.maxRequestsPerConn) : (servedN += 1) {
             if (self.stopFlag.load(.acquire)) break;
             _ = arena.reset(.retain_capacity);
@@ -2633,6 +2829,29 @@ pub const Server = struct {
             const wantMore = self.serveOneRequestBuffered(conn, arena.allocator(), &headBuf, servedN, false, initBytes, isTlsConn, &batch) catch return;
             if (batch.requests >= 64) batch.flush(&self.metricsRegistry);
             if (!wantMore) break;
+            // Stage B: park genuinely idle keep-alive connections in the
+            // readiness poller so they hold zero worker threads or stacks.
+            // Wait briefly (1 ms) before parking while few connections are
+            // parked so hot back-to-back keep-alive traffic avoids a poller
+            // round-trip; switch to non-blocking (0 ms) once idle pressure rises.
+            if (task) |t| {
+                if (pollerOpt) |poller| {
+                    if (servedN + 1 < self.cfg.maxRequestsPerConn and !self.stopFlag.load(.acquire)) {
+                        const hasTlsLeftover = if (t.tlsConn) |tc| tc.leftoverLen > 0 else false;
+                        if (!hasTlsLeftover) {
+                            const waitMs: i32 = if (poller.parkedCount() < 16) 1 else 0;
+                            if (!t.socket.pollReadable(waitMs)) {
+                                const deadline = clock.monotonicMillis(self.io) + @as(i64, @intCast(self.cfg.timeouts.keepAliveIdle));
+                                t.servedN = servedN + 1;
+                                if (poller.park(t, &t.socket, deadline)) {
+                                    if (parkedOut) |p| p.* = true;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2667,7 +2886,17 @@ pub const Server = struct {
             if (allowLf and filled >= 2 and std.mem.indexOf(u8, headBuf[scanFrom..filled], "\n\n") != null) {
                 break;
             }
-            const n = conn.read(headBuf[filled..]) catch return false;
+            const rawSock = switch (conn) {
+                .plain => |s| s,
+                .tls => |t| t.socket,
+            };
+            const waitingIdle = requestIndex > 0 and !headerDeadlineStarted;
+            if (waitingIdle) rawSock.idleKeepAlive.store(true, .release);
+            const n = conn.read(headBuf[filled..]) catch {
+                if (waitingIdle) rawSock.idleKeepAlive.store(false, .release);
+                return false;
+            };
+            if (waitingIdle) rawSock.idleKeepAlive.store(false, .release);
             if (n == 0) return false; // peer closed
             scanFrom = if (filled > 3) filled - 3 else 0;
             filled += n;
@@ -2921,7 +3150,7 @@ pub const Server = struct {
             const takeoverDurNs = self.elapsedNanos(startNs);
             batch.recordResponse(101, takeoverDurNs, 0);
             metricsPending = false;
-            if (self.eventCallback != null) {
+            if (self.loggingActive()) {
                 self.emitAccess(reqHead.method, reqHead.path, 101, body.len, 0, takeoverDurNs);
             }
             return false;
@@ -2931,7 +3160,9 @@ pub const Server = struct {
         // A response may ask for the connection to close after it is written
         // (`Connection: close`). That is a valid server-side decision, so it
         // participates in the reuse decision alongside the client's request.
-        const closeAfterResponse = clientClose or responseWantsClose(res);
+        const closeAfterResponse = clientClose or responseWantsClose(res) or
+            requestIndex + 1 >= self.cfg.maxRequestsPerConn or
+            self.stopFlag.load(.acquire);
         const bytesOut = writeResponse(conn, arena, reqHead.minorVersion, try self.withLiveReload(arena, res, isHead), isHead, if (closeAfterResponse) "close" else "keep-alive", ctx.header("Accept-Encoding"), self.cfg.compression, self.cfg.maxCompressionInput) catch {
             // The deferred abort records the error and releases the request.
             return false;
@@ -2941,7 +3172,7 @@ pub const Server = struct {
         const durNs = self.elapsedNanos(startNs);
         batch.recordResponse(res.status, durNs, bytesOut);
         metricsPending = false;
-        if (self.eventCallback != null) {
+        if (self.loggingActive()) {
             self.emit(.{
                 .kind = .requestCompleted,
                 .level = .info,
@@ -3025,146 +3256,169 @@ pub const Server = struct {
     }
 
     fn writeResponse(conn: StreamConn, arena: Allocator, minor: u8, res: Response, isHead: bool, connHdr: []const u8, acceptEncoding: ?[]const u8, compressionConfig: compression.Config, maxCompressionInput: usize) !usize {
-        // Zero-alloc stack fast path for small uncompressed HTTP/1.x responses
-        // without custom response headers or Accept-Encoding negotiation. Emits
-        // status, headers, and body in a single writeAll with zero allocations.
+        if (!writerMod.validStatus(res.status)) return error.InvalidStatus;
+        var encodedBody: ?[]u8 = null;
+        defer if (encodedBody) |b| arena.free(b);
+
+        var bodyOut: []const u8 = res.body;
+        var contentEncoding: ?[]const u8 = null;
+        var varyAcceptEncoding = false;
+
         const canSkipCompression = acceptEncoding == null or acceptEncoding.?.len == 0 or
             (compressionConfig.preferSmaller and res.body.len < encoding.minCompressSize and
                 std.ascii.findIgnoreCase(acceptEncoding.?, "q=0") == null and
                 std.ascii.findIgnoreCase(acceptEncoding.?, "identity") == null);
-        if (!isHead and res.headers.len == 0 and res.status >= 200 and
-            res.status != 204 and res.status != 205 and res.status != 304 and
-            res.body.len <= 768 and canSkipCompression)
+
+        if (res.status != 204 and res.status != 205 and res.status != 304 and
+            !hasHeader(res.headers, "content-encoding"))
         {
-            const rp0 = writerMod.reasonPhrase(res.status);
-            const reasonFast: []const u8 = if (rp0.len > 0) rp0 else statusMod.reasonPhrase(res.status);
-            const connVal = if (connHdr.len > 0) connHdr else "close";
-            const includeVary = res.body.len > 0 and res.body.len <= maxCompressionInput;
-            const ctOk = if (res.contentType) |ct| writerMod.validHeaderValue(ct) else true;
-            if (ctOk and writerMod.validStatus(res.status)) {
-                var fastBuf: [1024]u8 = undefined;
-                var pos: usize = 0;
-                const ok = appendBytes(&fastBuf, &pos, if (minor == 0) "HTTP/1.0 " else "HTTP/1.1 ") and
-                    appendDec(&fastBuf, &pos, res.status) and
-                    appendBytes(&fastBuf, &pos, " ") and
-                    appendBytes(&fastBuf, &pos, reasonFast) and
-                    appendBytes(&fastBuf, &pos, "\r\nConnection: ") and
-                    appendBytes(&fastBuf, &pos, connVal) and
-                    appendBytes(&fastBuf, &pos, "\r\n") and
-                    (if (res.contentType) |ct|
-                        appendBytes(&fastBuf, &pos, "Content-Type: ") and appendBytes(&fastBuf, &pos, ct) and appendBytes(&fastBuf, &pos, "\r\n")
-                    else
-                        true) and
-                    (if (includeVary) appendBytes(&fastBuf, &pos, "Vary: Accept-Encoding\r\n") else true) and
-                    appendBytes(&fastBuf, &pos, "Content-Length: ") and
-                    appendDec(&fastBuf, &pos, res.body.len) and
-                    appendBytes(&fastBuf, &pos, "\r\n\r\n") and
-                    appendBytes(&fastBuf, &pos, res.body);
-                if (ok) {
-                    try conn.writeAll(fastBuf[0..pos]);
-                    return pos;
-                }
+            if (canSkipCompression) {
+                varyAcceptEncoding = res.body.len > 0 and res.body.len <= maxCompressionInput;
+            } else {
+                const coding = encoding.encodeResponseBody(
+                    arena,
+                    res.body,
+                    acceptEncoding,
+                    compressionConfig,
+                    maxCompressionInput,
+                ) catch |err| switch (err) {
+                    error.NotAcceptable => return writeResponse(
+                        conn,
+                        arena,
+                        minor,
+                        .{ .status = 406, .body = "" },
+                        isHead,
+                        connHdr,
+                        null,
+                        compressionConfig,
+                        maxCompressionInput,
+                    ),
+                    else => return err,
+                };
+                bodyOut = coding.body;
+                encodedBody = if (coding.contentEncoding != null) @constCast(coding.body) else null;
+                contentEncoding = coding.contentEncoding;
+                varyAcceptEncoding = coding.varyAcceptEncoding;
             }
         }
 
-        // connHdr selects the Connection header emitted ("" -> legacy close).
-        var lines: std.ArrayList([]const u8) = .empty;
-        defer lines.deinit(arena);
+        // Write status line and validated headers directly into a stack buffer
+        // (spilling to `arena` only if headers exceed 4 KiB). Avoids `lines`,
+        // `allocPrint`, re-splitting on `:`, and copying large response bodies.
+        const HeadSink = struct {
+            stack: [4096]u8 = undefined,
+            len: usize = 0,
+            spill: std.ArrayList(u8) = .empty,
+            spilled: bool = false,
+            arena: Allocator,
 
-        lines.append(arena, if (connHdr.len > 0)
-            try std.fmt.allocPrint(arena, "Connection: {s}", .{connHdr})
-        else
-            "Connection: close") catch |e| return e;
+            fn deinit(self: *@This()) void {
+                if (self.spilled) self.spill.deinit(self.arena);
+            }
+            fn append(self: *@This(), bytes: []const u8) !void {
+                if (!self.spilled) {
+                    if (self.len + bytes.len <= self.stack.len) {
+                        @memcpy(self.stack[self.len..][0..bytes.len], bytes);
+                        self.len += bytes.len;
+                        return;
+                    }
+                    try self.spill.ensureTotalCapacity(self.arena, self.len + bytes.len + 256);
+                    self.spill.appendSliceAssumeCapacity(self.stack[0..self.len]);
+                    self.spilled = true;
+                }
+                try self.spill.appendSlice(self.arena, bytes);
+            }
+            fn appendDec(self: *@This(), value: usize) !void {
+                var numBuf: [24]u8 = undefined;
+                const s = std.fmt.bufPrint(&numBuf, "{d}", .{value}) catch return error.OutOfMemory;
+                try self.append(s);
+            }
+            fn appendHeader(self: *@This(), name: []const u8, value: []const u8) !void {
+                if (!writerMod.validToken(name)) return error.InvalidHeader;
+                const trimmed = std.mem.trim(u8, value, " \t");
+                if (!writerMod.validHeaderValue(trimmed)) return error.InvalidHeader;
+                try self.append(name);
+                try self.append(": ");
+                try self.append(trimmed);
+                try self.append("\r\n");
+            }
+            fn slice(self: *const @This()) []const u8 {
+                return if (self.spilled) self.spill.items else self.stack[0..self.len];
+            }
+            fn remainingStack(self: *const @This()) usize {
+                return if (self.spilled) 0 else self.stack.len - self.len;
+            }
+        };
 
+        var sink = HeadSink{ .arena = arena };
+        defer sink.deinit();
+
+        const rp0 = writerMod.reasonPhrase(res.status);
+        const reason: []const u8 = if (rp0.len > 0) rp0 else statusMod.reasonPhrase(res.status);
+        try sink.append(if (minor == 0) "HTTP/1.0 " else "HTTP/1.1 ");
+        try sink.appendDec(res.status);
+        if (reason.len > 0) {
+            try sink.append(" ");
+            try sink.append(reason);
+        }
+        try sink.append("\r\n");
+
+        const connVal = if (connHdr.len > 0) connHdr else "close";
+        try sink.appendHeader("Connection", connVal);
         if (res.contentType) |ct| {
-            const line = try std.fmt.allocPrint(arena, "Content-Type: {s}", .{ct});
-            try lines.append(arena, line);
+            try sink.appendHeader("Content-Type", ct);
         }
         for (res.headers) |h| {
-            // `connHdr` is the single source of truth for connection reuse.
-            // Skip any handler-supplied hop-by-hop connection headers so the
-            // response never carries two conflicting Connection lines.
             if (std.ascii.eqlIgnoreCase(h.name, "connection") or
                 std.ascii.eqlIgnoreCase(h.name, "keep-alive") or
                 std.ascii.eqlIgnoreCase(h.name, "content-length") or
                 std.ascii.eqlIgnoreCase(h.name, "transfer-encoding") or
                 std.ascii.eqlIgnoreCase(h.name, "te") or
                 isOverriddenContentType(res, h.name)) continue;
-            const line = try std.fmt.allocPrint(arena, "{s}: {s}", .{ h.name, h.value });
-            try lines.append(arena, line);
+            try sink.appendHeader(h.name, h.value);
+        }
+        if (varyAcceptEncoding) try sink.append("Vary: Accept-Encoding\r\n");
+        if (contentEncoding) |ce| try sink.appendHeader("Content-Encoding", ce);
+
+        const bodyless = res.status < 200 or res.status == 204 or res.status == 205 or res.status == 304;
+        if (bodyless) {
+            try sink.append("\r\n");
+            const hbytes = sink.slice();
+            try conn.writeAll(hbytes);
+            return hbytes.len;
+        }
+        if (isHead) {
+            const declaredLen: ?usize = if (res.body.len == 0) declaredHeadContentLength(res.headers) else null;
+            const declaredLength = declaredLen orelse bodyOut.len;
+            try sink.append("Content-Length: ");
+            try sink.appendDec(declaredLength);
+            try sink.append("\r\n\r\n");
+            const hbytes = sink.slice();
+            try conn.writeAll(hbytes);
+            return hbytes.len;
         }
 
-        var encodedBody: ?[]u8 = null;
-        defer if (encodedBody) |b| arena.free(b);
-        // HEAD carries the metadata for the corresponding GET representation,
-        // including negotiated coding and encoded Content-Length, but the
-        // serializer suppresses the representation bytes via `isHead`.
-        var bodyOut: []const u8 = res.body;
-        var contentEncoding: ?[]const u8 = null;
-        // 204 and 304 never carry a body, so there is nothing to code.
-        if (res.status != 204 and res.status != 205 and res.status != 304 and
-            !hasHeader(res.headers, "content-encoding"))
-        {
-            const coding = encoding.encodeResponseBody(
-                arena,
-                res.body,
-                acceptEncoding,
-                compressionConfig,
-                maxCompressionInput,
-            ) catch |err| switch (err) {
-                error.NotAcceptable => return writeResponse(
-                    conn,
-                    arena,
-                    minor,
-                    .{ .status = 406, .body = "" },
-                    isHead,
-                    connHdr,
-                    null,
-                    compressionConfig,
-                    maxCompressionInput,
-                ),
-                else => return err,
-            };
-            bodyOut = coding.body;
-            encodedBody = if (coding.contentEncoding != null) @constCast(coding.body) else null;
-            contentEncoding = coding.contentEncoding;
-            if (coding.varyAcceptEncoding) try lines.append(arena, "Vary: Accept-Encoding");
+        try sink.append("Content-Length: ");
+        try sink.appendDec(bodyOut.len);
+        try sink.append("\r\n\r\n");
+
+        // Coalesce headers + small bodies into the stack buffer for one syscall;
+        // stream larger bodies directly without allocating or copying them.
+        if (bodyOut.len == 0) {
+            const hbytes = sink.slice();
+            try conn.writeAll(hbytes);
+            return hbytes.len;
         }
-        if (contentEncoding) |ce| {
-            const line = try std.fmt.allocPrint(arena, "Content-Encoding: {s}", .{ce});
-            try lines.append(arena, line);
+        if (!sink.spilled and bodyOut.len <= sink.remainingStack()) {
+            try sink.append(bodyOut);
+            const combined = sink.slice();
+            try conn.writeAll(combined);
+            return combined.len;
         }
-        if (isHead and res.status >= 200 and res.status != 204 and res.status != 205 and res.status != 304) {
-            // HEAD reports the selected representation's length: preserve a
-            // valid handler declaration (e.g. static files, ranges) instead
-            // of deriving zero from the intentionally empty body.
-            const declaredLen: ?usize = if (isHead and res.body.len == 0) declaredHeadContentLength(res.headers) else null;
-            const declaredLength = declaredLen orelse bodyOut.len;
-            const line = try std.fmt.allocPrint(arena, "Content-Length: {d}", .{declaredLength});
-            try lines.append(arena, line);
-        }
-        const reason: []const u8 = if (writerMod.reasonPhrase(res.status).len > 0)
-            writerMod.reasonPhrase(res.status)
-        else
-            statusMod.reasonPhrase(res.status);
-        var respHeaders = try arena.alloc(writerMod.Header, lines.items.len);
-        for (lines.items, 0..) |line, i| {
-            const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidHeader;
-            respHeaders[i] = .{
-                .name = std.mem.trim(u8, line[0..colon], " "),
-                .value = std.mem.trim(u8, line[colon + 1 ..], " "),
-            };
-        }
-        const raw = try writerMod.buildResponse(
-            arena,
-            res.status,
-            reason,
-            bodyOut,
-            .{ .minorVersion = minor, .headers = respHeaders },
-            isHead,
-        );
-        try conn.writeAll(raw);
-        return raw.len;
+        const hbytes = sink.slice();
+        try conn.writeAll(hbytes);
+        try conn.writeAll(bodyOut);
+        return hbytes.len + bodyOut.len;
     }
 
     fn sendSimpleError(conn: StreamConn, status: u16, text: []const u8) !usize {
@@ -5345,4 +5599,235 @@ test "Expect: 100-continue with oversized Content-Length returns 413 without 100
     try std.testing.expect(std.mem.indexOf(u8, resp, "100 Continue") == null);
     try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 413"));
     srv.requestShutdown();
+}
+
+test "idle keep-alive connections beyond default workers do not starve new requests" {
+    if (builtin.single_threaded) return;
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    var srv = try Server.init(a, ctx.io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .keepAlive = true,
+        .limits = .{
+            .maxConnections = 0,
+            .maxActive = 32,
+            .maxQueued = 32,
+            .workers = 0,
+        },
+        .timeouts = .{
+            .initialRequest = 5_000,
+            .keepAliveIdle = 5_000,
+        },
+    });
+    defer srv.deinit();
+    try srv.router.get("/ping", struct {
+        fn handle(_: *routerMod.Context) anyerror!routerMod.Response {
+            return .{ .status = 200, .body = "pong", .contentType = "text/plain" };
+        }
+    }.handle, .{});
+
+    const Runner = struct {
+        fn run(s: *Server) void {
+            s.run();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Runner.run, .{&srv});
+    defer {
+        srv.requestShutdown();
+        t.join();
+    }
+
+    const port = srv.localPort();
+
+    // Open 20 keep-alive connections (more than the 16-worker cap) and send one
+    // request on each so every connection enters the idle keep-alive loop.
+    var idle: [20]tcp.Socket = undefined;
+    var opened: usize = 0;
+    defer for (idle[0..opened]) |*s| s.close();
+
+    var buf: [512]u8 = undefined;
+    for (&idle) |*s| {
+        s.* = try tcp.connect(ctx.io, "127.0.0.1", port);
+        opened += 1;
+        s.setReadTimeoutMs(500);
+        try s.writeAll("GET /ping HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n");
+        const n = s.read(&buf) catch 0;
+        try std.testing.expect(n > 0);
+        try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200"));
+    }
+
+    // With all 20 connections parked idle, a 21st connection must still be
+    // served promptly well before the 5 s keepAliveIdle timeout.
+    var fresh = try tcp.connect(ctx.io, "127.0.0.1", port);
+    defer fresh.close();
+    fresh.setReadTimeoutMs(500);
+    try fresh.writeAll("GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    const n = try fresh.read(&buf);
+    try std.testing.expect(n > 0);
+    try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200"));
+}
+
+test "Stage B readiness poller serves 20 idle keep-alive connections with 2 workers" {
+    if (builtin.single_threaded or !pollerMod.supported) return;
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    const Ping = struct {
+        fn handle(_: *Context) anyerror!Response {
+            return .{ .status = 200, .body = "ok" };
+        }
+    };
+    var srv = try Server.init(a, ctx.io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .keepAlive = true,
+        .limits = .{ .workers = 2, .maxActive = 64, .maxConnections = 64 },
+        .timeouts = .{ .keepAliveIdle = 5000, .initialRequest = 5000, .headerRead = 5000 },
+    });
+    defer srv.deinit();
+    try srv.router.get("/ping", Ping.handle, .{});
+
+    const Runner = struct {
+        fn run(s: *Server) void {
+            s.run();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Runner.run, .{&srv});
+    defer {
+        srv.stop();
+        t.join();
+    }
+
+    const port = srv.localPort();
+    var idle: [20]tcp.Socket = undefined;
+    var opened: usize = 0;
+    defer for (idle[0..opened]) |*s| s.close();
+
+    var buf: [512]u8 = undefined;
+    for (&idle) |*s| {
+        s.* = try tcp.connect(ctx.io, "127.0.0.1", port);
+        opened += 1;
+        s.setReadTimeoutMs(1000);
+        try s.writeAll("GET /ping HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n");
+        const n = try s.read(&buf);
+        try std.testing.expect(n > 0);
+        try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200"));
+    }
+
+    // Give the 2 workers a moment to hand idle sockets to the poller.
+    try std.Io.sleep(ctx.io, .fromMilliseconds(25), .awake);
+    const p = srv.idlePoller orelse return error.PollerNotStarted;
+    try std.testing.expect(p.parkedCount() >= 18);
+
+    // Send a second request on the first parked socket to prove wakeup/resume.
+    try idle[0].writeAll("GET /ping HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n");
+    const n2 = try idle[0].read(&buf);
+    try std.testing.expect(n2 > 0);
+    try std.testing.expect(std.mem.startsWith(u8, buf[0..n2], "HTTP/1.1 200"));
+
+    // A brand-new connection must still succeed immediately with only 2 workers.
+    var fresh = try tcp.connect(ctx.io, "127.0.0.1", port);
+    defer fresh.close();
+    fresh.setReadTimeoutMs(1000);
+    try fresh.writeAll("GET /ping HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    const n3 = try fresh.read(&buf);
+    try std.testing.expect(n3 > 0);
+    try std.testing.expect(std.mem.startsWith(u8, buf[0..n3], "HTTP/1.1 200"));
+}
+
+test "Stage B readiness poller serves 8 idle TLS 1.3 keep-alive connections with 2 workers" {
+    if (builtin.single_threaded or !pollerMod.supported) return;
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    const certPem = @embedFile("../../protocols/tls/testdata/localhostCert.pem");
+    const keyPem = @embedFile("../../protocols/tls/testdata/localhostKey.pem");
+
+    const Ping = struct {
+        fn handle(_: *Context) anyerror!Response {
+            return .{ .status = 200, .body = "ok" };
+        }
+    };
+    var srv = try Server.init(a, ctx.io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .keepAlive = true,
+        .tls = .{ .certificatePem = certPem, .privateKeyPem = keyPem },
+        .protocols = .{ .http10 = false, .http11 = true, .http2 = false },
+        .limits = .{ .workers = 2, .maxActive = 32, .maxConnections = 32 },
+        .timeouts = .{ .keepAliveIdle = 5000, .initialRequest = 5000, .headerRead = 5000 },
+    });
+    defer srv.deinit();
+    try srv.router.get("/ping", Ping.handle, .{});
+
+    const Runner = struct {
+        fn run(s: *Server) void {
+            s.run();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Runner.run, .{&srv});
+    defer {
+        srv.stop();
+        t.join();
+    }
+
+    const tlsClientMod = @import("../../protocols/tls/root.zig").client;
+    var tlsCli = try tlsClientMod.Client.init(a, ctx.io, .{});
+    defer tlsCli.deinit();
+
+    const port = srv.localPort();
+    var socks: [8]tcp.Socket = undefined;
+    var conns: [8]tlsClientMod.Client.Connection = undefined;
+    var opened: usize = 0;
+    defer {
+        for (conns[0..opened]) |*c| c.deinit();
+        for (socks[0..opened]) |*s| s.close();
+    }
+
+    var buf: [512]u8 = undefined;
+    for (0..8) |i| {
+        socks[i] = try tcp.connect(ctx.io, "127.0.0.1", port);
+        socks[i].setReadTimeoutMs(2000);
+        conns[i] = tlsCli.connect(&socks[i], "127.0.0.1", .{
+            .verify = .caBundle,
+            .caPem = certPem,
+            .alpn = &.{.@"http/1.1"},
+        }) catch |err| {
+            socks[i].close();
+            return err;
+        };
+        opened += 1;
+        try conns[i].writeAll("GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n");
+        const n = try conns[i].read(&buf);
+        try std.testing.expect(n > 0);
+        try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200"));
+    }
+
+    try std.Io.sleep(ctx.io, .fromMilliseconds(40), .awake);
+    const p = srv.idlePoller orelse return error.PollerNotStarted;
+    try std.testing.expect(p.parkedCount() >= 6);
+
+    try conns[0].writeAll("GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n");
+    const n2 = try conns[0].read(&buf);
+    try std.testing.expect(n2 > 0);
+    try std.testing.expect(std.mem.startsWith(u8, buf[0..n2], "HTTP/1.1 200"));
+
+    var freshSock = try tcp.connect(ctx.io, "127.0.0.1", port);
+    defer freshSock.close();
+    freshSock.setReadTimeoutMs(2000);
+    var freshConn = try tlsCli.connect(&freshSock, "127.0.0.1", .{
+        .verify = .caBundle,
+        .caPem = certPem,
+        .alpn = &.{.@"http/1.1"},
+    });
+    defer freshConn.deinit();
+    try freshConn.writeAll("GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    const n3 = try freshConn.read(&buf);
+    try std.testing.expect(n3 > 0);
+    try std.testing.expect(std.mem.startsWith(u8, buf[0..n3], "HTTP/1.1 200"));
 }

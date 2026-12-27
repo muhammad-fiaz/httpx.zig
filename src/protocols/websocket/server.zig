@@ -42,7 +42,9 @@ pub const Callbacks = struct {
     /// Callback invoked after the upgrade completes.
     onOpen: ?*const fn (session: *Session, context: ?*anyopaque) anyerror!void = null,
     /// Runs for each complete text/binary message. `message` is borrowed for
-    /// the duration of the call only; call `message.deinit()` to keep it.
+    /// the duration of the call only and is released by `run()` when the
+    /// callback returns; duplicate `message.data` if you need to retain it,
+    /// and do not call `message.deinit()`.
     onMessage: ?*const fn (session: *Session, message: *Message, context: ?*anyopaque) anyerror!void = null,
     /// Callback invoked when the connection closes.
     onClose: ?*const fn (session: *Session, info: CloseInfo, context: ?*anyopaque) void = null,

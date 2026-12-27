@@ -1257,7 +1257,7 @@ export const CORE_FEATURES: readonly FeatureEntry[] = [
     category: 'http-caching',
     scope: 'client',
     libraries: {
-      'httpx.zig': sup('native', httpxSrc('src/client/cache.zig'), 'lookupStaleWhileRevalidate() returning stale representation and conditional validators (RFC 5861)'),
+      'httpx.zig': sup('native', httpxSrc('src/client/cache.zig'), 'lookupStaleWhileRevalidate() returns stale representation and conditional validators (RFC 5861); automatic background refresh is not scheduled by Client'),
       'std.http': no(),
     },
   },

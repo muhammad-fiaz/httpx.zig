@@ -45,19 +45,14 @@ fn mapError(err: anyerror) Error {
     return Error.CorruptData;
 }
 
-/// Compresses `data` with explicit options into an owned Brotli stream.
-pub fn compressWithOptions(allocator: Allocator, data: []const u8, options: Options) Error![]u8 {
+/// Compresses `data` into an owned Brotli stream using `options`.
+pub fn compress(allocator: Allocator, data: []const u8, options: Options) Error![]u8 {
     const quality = @min(options.quality, dep.maxQuality);
     const lgWin = std.math.clamp(options.windowBits, dep.minWindowBits, dep.maxWindowBits);
     return dep.compressWithOptions(allocator, data, .{
         .quality = quality,
         .lgWin = lgWin,
     }) catch |err| return mapError(err);
-}
-
-/// Compresses `data` with default options.
-pub fn compress(allocator: Allocator, data: []const u8) Error![]u8 {
-    return compressWithOptions(allocator, data, .{});
 }
 
 /// Decompresses a Brotli stream with the default output ceiling.
@@ -79,13 +74,13 @@ pub fn decompressLimited(allocator: Allocator, data: []const u8, maxSize: usize)
 test "brotli independent roundtrip, empty, large, malformed, and bounded" {
     const a = std.testing.allocator;
     const original = common.repeated("brotli independent roundtrip payload ", 64);
-    const coded = try compress(a, original);
+    const coded = try compress(a, original, .{});
     defer a.free(coded);
     const back = try decompress(a, coded);
     defer a.free(back);
     try std.testing.expectEqualStrings(original, back);
 
-    const empty = try compress(a, "");
+    const empty = try compress(a, "", .{});
     defer a.free(empty);
     const emptyBack = try decompressLimited(a, empty, 0);
     defer a.free(emptyBack);
@@ -101,7 +96,7 @@ test "brotli independent roundtrip, empty, large, malformed, and bounded" {
     var prng = std.Random.DefaultPrng.init(99);
     prng.random().bytes(large);
     for (0..large.len / 64) |i| @memset(large[i * 64 ..][0..32], 'b');
-    const largeCoded = try compress(a, large);
+    const largeCoded = try compress(a, large, .{});
     defer a.free(largeCoded);
     const largeBack = try decompressLimited(a, largeCoded, large.len);
     defer a.free(largeBack);

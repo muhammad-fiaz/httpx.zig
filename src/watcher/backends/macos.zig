@@ -51,6 +51,8 @@ pub const RawKind = enum {
 const WatchedDir = struct {
     /// File descriptor.
     fd: std.posix.fd_t,
+    /// Stable monotonic token placed in `kevent.udata` (unaffected by array shifts or fd reuse).
+    token: usize,
     path: []u8,
 };
 
@@ -59,9 +61,10 @@ pub const Backend = struct {
     allocator: Allocator,
     io: std.Io,
     kq: c_int = -1,
-    /// udata index -> watched directory (fd stays open for the watch).
+    nextToken: usize = 1,
+    /// Watched directories (fd stays open for the watch).
     dirs: std.ArrayList(WatchedDir),
-    /// path -> index in dirs (owned keys for lookup).
+    /// path -> index in dirs (borrowed keys pointing into `dirs[].path`).
     byPath: std.StringHashMap(usize),
     recursive: bool = true,
     dirty: bool = false,
@@ -111,7 +114,10 @@ pub const Backend = struct {
             return;
         };
         const idx = self.dirs.items.len;
-        self.dirs.append(self.allocator, .{ .fd = fd, .path = ownedPath }) catch {
+        const token = self.nextToken;
+        self.nextToken +%= 1;
+        if (self.nextToken == 0) self.nextToken = 1;
+        self.dirs.append(self.allocator, .{ .fd = fd, .token = token, .path = ownedPath }) catch {
             self.allocator.free(ownedPath);
             _ = close(fd);
             return;
@@ -128,7 +134,7 @@ pub const Backend = struct {
             .flags = EV_ADD | EV_ENABLE | EV_CLEAR,
             .fflags = VNODE_MASK,
             .data = 0,
-            .udata = idx,
+            .udata = token,
         };
         var evts: [1]std.c.Kevent = undefined;
         const rc = std.c.kevent(self.kq, @ptrCast(&change), 1, &evts, 0, null);
@@ -188,8 +194,8 @@ pub const Backend = struct {
                 self.dirty = true;
                 continue;
             }
-            const idx: usize = @intCast(ev.udata);
-            if (idx >= self.dirs.items.len) continue;
+            const token: usize = @intCast(ev.udata);
+            const idx = self.findByToken(token) orelse continue;
             const dirPath = self.dirs.items[idx].path;
             if (ev.fflags & (NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE) != 0) {
                 // Copy the path BEFORE removeWatch frees it.
@@ -210,6 +216,13 @@ pub const Backend = struct {
                 });
             }
         }
+    }
+
+    fn findByToken(self: *const Backend, token: usize) ?usize {
+        for (self.dirs.items, 0..) |entry, i| {
+            if (entry.token == token) return i;
+        }
+        return null;
     }
 
     fn removeWatch(self: *Backend, idx: usize) void {

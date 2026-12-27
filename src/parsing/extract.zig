@@ -394,6 +394,7 @@ pub fn extractNodeText(tree: *const Tree, rootIdx: u32, allocator: Allocator) ![
         const node = tree.get(idx);
         if (node.kind == .element) {
             if (node.hasTag("script") or node.hasTag("style") or node.hasTag("noscript")) {
+                w.skipChildren();
                 continue;
             }
         }

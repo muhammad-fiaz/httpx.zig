@@ -11,7 +11,7 @@
 //!   - RFC 3986 Section 2.2 — Reserved Characters
 //!   - RFC 3986 Section 3 — URI Components (scheme, authority, path, query)
 //!   - RFC 3986 Section 4.1 — Scheme-Based Parsing
-//!   - RFC 6874 — IPv6 Zone Identifiers in URIs
+//!   - RFC 9844 — Entering IPv6 Zone Identifiers in User Interfaces (obsoletes RFC 6874)
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -137,8 +137,8 @@ pub fn parse(input: []const u8) !Uri {
         // Validate bracketed literals as actual IPv6 addresses. The generic
         // authority scanner only checks brackets and ports; without this,
         // `[example.com]` is later treated as a DNS hostname after losing its
-        // brackets. URI zone identifiers (RFC 6874) remain unsupported here
-        // until the URL-to-resolver path can decode and preserve the zone.
+        // brackets. Zone identifiers (e.g. `%25eth0`) are excluded from
+        // generic URI syntax by RFC 9844 (which obsoleted RFC 6874).
         if (!validators.isIpv6(auth.host)) return error.InvalidUri;
     } else if (!validRegName(auth.host)) {
         // Keep the generic authority parser permissive for socket-address
@@ -168,8 +168,7 @@ fn validRegName(host: []const u8) bool {
 
 /// Validates an IPv6 URI literal (RFC 4291 textual form, including the
 /// embedded IPv4 tail). zigantic's `isIpv6` implements exactly that grammar
-/// and rejects zone identifiers, so URI scope identifiers stay unsupported
-/// until URL resolution carries the decoded scope end to end.
+/// and rejects zone identifiers per RFC 9844 (obsoleting RFC 6874).
 /// RFC 3986 Section 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
 fn validScheme(scheme: []const u8) bool {
     if (scheme.len == 0 or !std.ascii.isAlphabetic(scheme[0])) return false;
@@ -198,9 +197,6 @@ pub fn hasPathTraversal(decodedPath: []const u8) bool {
         var sub = std.mem.splitScalar(u8, seg, '\\');
         while (sub.next()) |part| {
             if (std.mem.eql(u8, part, "..") or std.mem.eql(u8, part, ".")) return true;
-            if (part.len >= 2 and part[0] == '.' and part[1] == '.') {
-                // catch "..." etc. already, but also "%2e%2e" is decoded before call
-            }
         }
     }
     // Also check backslash variants for Windows

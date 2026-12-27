@@ -952,7 +952,7 @@ fn testSection(
     const ric = enc.sectionRic();
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(a);
-    try enc.encodePrefix(&out, ric, ric);
+    try enc.encodePrefix(&out, ric, enc.sectionBaseValue());
     try out.appendSlice(a, block.items);
     return out.toOwnedSlice(a);
 }
@@ -1490,7 +1490,7 @@ test "h3stream qpack blocked parks then resumes" {
     const ric = penc.sectionRic();
     var section = std.ArrayList(u8).empty;
     defer section.deinit(a);
-    try penc.encodePrefix(&section, ric, ric);
+    try penc.encodePrefix(&section, ric, penc.sectionBaseValue());
     try section.appendSlice(a, field.items);
     const encBytes = try penc.takeEncoderBytes();
     defer a.free(encBytes);

@@ -494,9 +494,9 @@ pub fn hasEarlyDataExtension(msg: []const u8) bool {
     return false;
 }
 
-/// Mutable span of the u32 obfuscatedTicketAge of identity `index`
-/// (big-endian on the wire). The engine patches the real age here.
-pub fn pskAgeSpan(msg: []u8, index: usize) ![4]u8 {
+/// Mutable slice of the u32 obfuscatedTicketAge of identity `index`
+/// (big-endian on the wire). The engine patches the real age in place here.
+pub fn pskAgeSpan(msg: []u8, index: usize) !*[4]u8 {
     const ext = try pskExtBody(msg);
     const body = msg[ext.start..][0..ext.len];
     if (body.len < 2) return error.ProtocolViolation;
@@ -510,7 +510,7 @@ pub fn pskAgeSpan(msg: []u8, index: usize) ![4]u8 {
         if (p + 2 + ilen + 4 > listEnd) return error.ProtocolViolation;
         if (i == index) {
             const abs = ext.start + p + 2 + ilen;
-            return msg[abs..][0..4].*;
+            return msg[abs..][0..4];
         }
         p += 2 + ilen + 4;
     }
@@ -620,13 +620,18 @@ pub const ServerHello = struct {
         const extEnd = pos + extLen;
         if (extEnd > body.len) return error.ServerHelloTruncated;
 
+        var seenKeyShare = false;
+        var seenPsk = false;
         while (pos + 4 <= extEnd) {
             const extType = std.mem.readInt(u16, body[pos..][0..2], .big);
             const extDataLen: usize = (@as(usize, body[pos + 2]) << 8) | body[pos + 3];
             pos += 4;
-            if (pos + extDataLen > extEnd) return error.ServerHelloTruncated;
+            const extDataEnd = std.math.add(usize, pos, extDataLen) catch return error.ServerHelloTruncated;
+            if (extDataEnd > extEnd) return error.ServerHelloTruncated;
 
             if (extType == @backingInt(ExtensionType.key_share)) {
+                if (seenKeyShare) return error.DuplicateExtension;
+                seenKeyShare = true;
                 if (extDataLen == 2) {
                     // HelloRetryRequest form: selected group only, no
                     // keyExchange bytes (RFC 8446 Section 4.1.4).
@@ -634,20 +639,22 @@ pub const ServerHello = struct {
                 } else if (extDataLen >= 4) {
                     const group = std.mem.readInt(u16, body[pos..][0..2], .big);
                     const ksLen: usize = (@as(usize, body[pos + 2]) << 8) | body[pos + 3];
-                    if (pos + 4 + ksLen <= extEnd) {
-                        result.keyShare = .{
-                            .group = @fromBackingInt(@intCast(group)),
-                            .keyExchange = body[pos + 4 ..][0..ksLen],
-                        };
-                    }
+                    if (4 + ksLen != extDataLen) return error.ServerHelloTruncated;
+                    result.keyShare = .{
+                        .group = @fromBackingInt(@intCast(group)),
+                        .keyExchange = body[pos + 4 ..][0..ksLen],
+                    };
+                } else {
+                    return error.ServerHelloTruncated;
                 }
             } else if (extType == @backingInt(ExtensionType.pre_shared_key)) {
+                if (seenPsk) return error.DuplicateExtension;
+                seenPsk = true;
                 // ServerHello preSharedKey: selectedIdentity u16.
-                if (extDataLen == 2) {
-                    result.selectedPskIdentity = std.mem.readInt(u16, body[pos..][0..2], .big);
-                }
+                if (extDataLen != 2) return error.ServerHelloTruncated;
+                result.selectedPskIdentity = std.mem.readInt(u16, body[pos..][0..2], .big);
             }
-            pos += extDataLen;
+            pos = extDataEnd;
         }
         return result;
     }
@@ -994,11 +1001,16 @@ pub const Alert = struct {
         return .{ @backingInt(self.level), @backingInt(self.description) };
     }
 
-    /// Decodes a two-byte TLS alert record.
-    pub fn decode(data: [2]u8) Alert {
+    /// Decodes a two-byte TLS alert record, rejecting invalid alert levels.
+    pub fn decode(data: [2]u8) !Alert {
+        const level: AlertLevel = switch (data[0]) {
+            1 => .warning,
+            2 => .fatal,
+            else => return error.InvalidAlertLevel,
+        };
         return .{
-            .level = @fromBackingInt(@intCast(data[0])),
-            .description = @fromBackingInt(@intCast(data[1])),
+            .level = level,
+            .description = @fromBackingInt(data[1]),
         };
     }
 };
@@ -1069,9 +1081,10 @@ test "ServerHello decode roundtrip" {
 test "Alert encode/decode roundtrip" {
     const a = Alert{ .level = .fatal, .description = .handshakeFailure };
     const encoded = a.encode();
-    const decoded = Alert.decode(encoded);
+    const decoded = try Alert.decode(encoded);
     try std.testing.expectEqual(.fatal, decoded.level);
     try std.testing.expectEqual(.handshakeFailure, decoded.description);
+    try std.testing.expectError(error.InvalidAlertLevel, Alert.decode(.{ 99, 0 }));
 }
 
 test "ClientHello with earlyData and PSK offers early_data and computes pskTruncatedLen" {

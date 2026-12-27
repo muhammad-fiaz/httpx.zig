@@ -98,6 +98,7 @@ pub const DownloadError = error{
     ProtocolViolation,
     OutOfMemory,
     UnexpectedEof,
+    Unsupported,
 };
 
 fn validateOptions(comptime Schema: type, options: anytype) DownloadError!void {
@@ -668,7 +669,8 @@ pub fn verifyFile(path: []const u8, opts: VerifyOptions) DownloadError!void {
         return;
     }
 
-    if (comptime builtin.cpu.arch == .wasm32) return;
+    // Never report success without verifying requested checksums.
+    if (comptime builtin.cpu.arch == .wasm32) return DownloadError.Unsupported;
     var threaded: std.Io.Threaded = .init_single_threaded;
     const io = threaded.io();
     const file = FileOps.openRead(io, path) orelse return DownloadError.FileReadFailed;
@@ -1052,8 +1054,9 @@ pub const Downloader = struct {
             customHeaders.append(self.allocator, .{ .name = "Connection", .value = "close" }) catch return DownloadError.OutOfMemory;
         }
 
-        // Execute request
-        var resp = self.client.get(url, .{
+        // Execute streaming request so response bodies are never buffered in RAM.
+        var resp = self.client.requestStream(url, .{
+            .method = .GET,
             .headers = customHeaders.items,
             .followRedirects = options.followRedirects,
             .maxRedirects = options.maxRedirects,
@@ -1170,13 +1173,11 @@ pub const Downloader = struct {
             }
         }
 
-        // Stream body
+        // Stream body incrementally straight to disk.
         var writtenBytes: u64 = actualOffset;
-        const bodyData = resp.body;
-        var chunkPos: usize = 0;
-        const chunkSize: usize = 32 * 1024;
+        var chunkBuf: [32 * 1024]u8 = undefined;
 
-        while (chunkPos < bodyData.len) {
+        while (true) {
             if (options.cancel) |cf| {
                 if (cf.load(.acquire)) {
                     tracker.cancel();
@@ -1184,8 +1185,13 @@ pub const Downloader = struct {
                 }
             }
 
-            const end = @min(chunkPos + chunkSize, bodyData.len);
-            const chunk = bodyData[chunkPos..end];
+            const n = resp.body.read(&chunkBuf) catch |e| {
+                tracker.fail();
+                if (e == error.Cancelled) return DownloadError.Cancelled;
+                return DownloadError.HttpError;
+            };
+            if (n == 0) break;
+            const chunk = chunkBuf[0..n];
 
             if (options.verify.maxSize) |max| {
                 if (chunk.len > max -| writtenBytes) {
@@ -1198,8 +1204,6 @@ pub const Downloader = struct {
             hasher.update(chunk);
 
             writtenBytes +|= chunk.len;
-            chunkPos = end;
-
             tracker.update(writtenBytes);
         }
 

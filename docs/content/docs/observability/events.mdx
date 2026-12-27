@@ -12,14 +12,19 @@ keywords:
 
 Use client event callbacks and server request observers to trace connections, retries, redirects, protocol upgrades, and request timings without modifying route or request call sites.
 
-## Client event callback
+## Client event handler
 
 ```zig
 const std = @import("std");
 const httpx = @import("httpx");
 
-fn onClientEvent(event: httpx.logging.ClientEvent, _: ?*anyopaque) void {
-    std.debug.print("client event: {s}\n", .{@tagName(event)});
+fn onClientEvent(event: httpx.logging.ClientEvent) void {
+    std.debug.print("{s} {s} {s} {d}\n", .{
+        @tagName(event.kind),
+        event.method,
+        event.url,
+        event.status,
+    });
 }
 
 pub fn main() !void {
@@ -29,17 +34,21 @@ pub fn main() !void {
     const io = std.Io.Threaded.global_single_threaded.io();
 
     var client = httpx.Client.init(allocator, io, .{
-        .eventCallback = onClientEvent,
+        .logging = .{
+            .callback = onClientEvent,
+            .level = .info,
+        },
         .timeoutMs = 10_000,
     });
     defer client.deinit();
 }
 ```
 
-```text
-client event: requestStart
-client event: responseComplete
+```bash
+requestCompleted GET https://example.com/?token=[REDACTED] 200
 ```
+
+`ClientEvent.url` is always redacted via `httpx.logging.redactUrl` before invoking any handler, callback, or built-in default logger. Use `.logging = .{ .enabled = true }` for built-in default stderr logging, or `.logging = .{ .handler = .{ .ctx = &state, .onEvent = handlerFn } }` to pass caller state and replace the default without duplicates.
 
 ## Server request observer and status hooks
 

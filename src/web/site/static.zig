@@ -160,8 +160,8 @@ pub fn register(router: *routerMod.Router, cfg: Config) MountError!void {
         return MountError.OutOfMemory;
     };
     router.get(p2, serveFileHandler, .{ .userData = st, .deinitData = DestroyHelper.run }) catch {
+        // `router.remove` invokes `deinitData` which destroys `st`.
         _ = router.remove(.GET, p1);
-        st.destroy();
         return MountError.OutOfMemory;
     };
 }

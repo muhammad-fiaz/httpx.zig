@@ -317,9 +317,9 @@ pub const DynTable = struct {
 
         // Evict oldest entries until the new one fits.
         while (self.currentSize > self.maxSize - total and self.entries.items.len > 0) {
+            self.baseIndex = std.math.add(u64, self.baseIndex, 1) catch return Error.OutOfMemory;
             const old = self.entries.orderedRemove(0);
             self.currentSize -%= old.totalSize;
-            self.baseIndex = std.math.add(u64, self.baseIndex, 1) catch return Error.OutOfMemory;
             allocator.free(old.name);
             allocator.free(old.value);
         }
@@ -387,6 +387,11 @@ pub const Encoder = struct {
     /// Set while encoding a section whenever a dynamic reference is
     /// emitted. Builders read it via `sectionRic` to size the prefix.
     sectionUsedDynamic: bool = false,
+    /// Snapshot of `insertCount()` taken at `beginSection()`. Pre-base
+    /// references are encoded relative to this fixed Base; entries inserted
+    /// during the section use RFC 9204 post-base references so later inserts
+    /// never invalidate earlier field encodings in the same section.
+    sectionBase: u64 = 0,
     /// Optional section minimum Ref. Defaults to `null`.
     sectionMinRef: ?u64 = null,
     /// Allows blocking for section. Defaults to `true`.
@@ -486,6 +491,8 @@ pub const Encoder = struct {
             .minRef = minRef,
             .requiredInsertCount = self.sectionRic(),
         });
+        self.sectionMinRef = null;
+        self.sectionUsedDynamic = false;
         self.recomputeEvictBarrier();
     }
 
@@ -563,8 +570,13 @@ pub const Encoder = struct {
                 i -= 1;
                 const e = dt.entries.items[i];
                 if (std.mem.eql(u8, e.name, name) and std.mem.eql(u8, e.value, value)) {
-                    if (dt.baseIndex + i >= self.peerKnownInserts and !self.allowBlockingForSection) break;
-                    try self.encodeIndexedDynamic(out, dt.baseIndex + i, dt.nextIndex);
+                    const abs = dt.baseIndex + i;
+                    if (abs >= self.peerKnownInserts and !self.allowBlockingForSection) continue;
+                    if (abs < self.sectionBase) {
+                        try self.encodeIndexedDynamic(out, abs, self.sectionBase);
+                    } else {
+                        try self.encodeIndexedPostBase(out, abs, self.sectionBase);
+                    }
                     return;
                 }
             }
@@ -589,15 +601,23 @@ pub const Encoder = struct {
                 i -= 1;
                 const e = dt.entries.items[i];
                 if (std.mem.eql(u8, e.name, name)) {
-                    if (dt.baseIndex + i >= self.peerKnownInserts and !self.allowBlockingForSection) break;
-                    const rel = dt.nextIndex - (dt.baseIndex + i) - 1;
+                    const abs = dt.baseIndex + i;
+                    if (abs >= self.peerKnownInserts and !self.allowBlockingForSection) continue;
                     var ib: [10]u8 = undefined;
-                    const n = try encodeInt(&ib, 4, rel);
-                    ib[0] |= 0x40 | (neverIndexBit(name) << 5);
-                    try out.appendSlice(self.allocator, ib[0..n]);
+                    if (abs < self.sectionBase) {
+                        const rel = self.sectionBase - abs - 1;
+                        const n = try encodeInt(&ib, 4, rel);
+                        ib[0] |= 0x40 | (neverIndexBit(name) << 5);
+                        try out.appendSlice(self.allocator, ib[0..n]);
+                    } else {
+                        const rel = abs - self.sectionBase;
+                        const n = try encodeInt(&ib, 3, rel);
+                        ib[0] |= neverIndexBit(name) << 3;
+                        try out.appendSlice(self.allocator, ib[0..n]);
+                    }
                     try self.emitString(out, value, 7);
                     self.sectionUsedDynamic = true;
-                    self.sectionMinRef = @min(self.sectionMinRef orelse (dt.baseIndex + i), dt.baseIndex + i);
+                    self.sectionMinRef = @min(self.sectionMinRef orelse abs, abs);
                     return;
                 }
             }
@@ -606,7 +626,11 @@ pub const Encoder = struct {
         // No match: insert on first use, else literal without name ref.
         if (self.dyn != null and self.allowBlockingForSection) {
             if (try self.insertDynamic(name, value)) |abs| {
-                try self.encodeIndexedDynamic(out, abs, self.insertCount());
+                if (abs < self.sectionBase) {
+                    try self.encodeIndexedDynamic(out, abs, self.sectionBase);
+                } else {
+                    try self.encodeIndexedPostBase(out, abs, self.sectionBase);
+                }
                 return;
             }
         }
@@ -671,9 +695,13 @@ pub const Encoder = struct {
         try self.emitString(&ins, value, 7);
         try self.pending.ensureUnusedCapacity(self.allocator, ins.items.len);
 
+        const effectiveBarrier = if (self.sectionMinRef) |m|
+            @min(self.evictBarrier, m)
+        else
+            self.evictBarrier;
         while (dt.currentSize > dt.maxSize - total and dt.entries.items.len > 0) {
             const oldestAbs = dt.baseIndex;
-            if (oldestAbs >= self.evictBarrier) return null;
+            if (oldestAbs >= effectiveBarrier) return null;
             const old = dt.entries.orderedRemove(0);
             dt.currentSize -%= old.totalSize;
             dt.baseIndex +%= 1;
@@ -712,10 +740,12 @@ pub const Encoder = struct {
         try out.appendSlice(self.allocator, tmp[0..m]);
     }
 
-    /// Starts a section: clears the dynamic-reference flag. After
-    /// encoding the section's fields, `sectionRic` gives the prefix RIC.
+    /// Starts a section: clears the dynamic-reference flag and snapshots
+    /// `sectionBase` so every dynamic reference in this section uses a
+    /// consistent Base (pre-base relative or RFC 9204 post-base).
     pub fn beginSection(self: *Encoder) void {
         self.sectionUsedDynamic = false;
+        self.sectionBase = self.insertCount();
         self.sectionMinRef = null;
         self.allowBlockingForSection = true;
     }
@@ -725,6 +755,12 @@ pub const Encoder = struct {
     pub fn sectionRic(self: *const Encoder) u64 {
         if (!self.sectionUsedDynamic) return 0;
         return self.insertCount();
+    }
+
+    /// Base for the section currently being encoded (0 when static-only).
+    pub fn sectionBaseValue(self: *const Encoder) u64 {
+        if (!self.sectionUsedDynamic) return 0;
+        return self.sectionBase;
     }
 
     /// Attempts to encode using a static table indexed match.
@@ -755,6 +791,19 @@ pub const Encoder = struct {
         var ib: [10]u8 = undefined;
         const n = try encodeInt(&ib, 6, rel);
         ib[0] |= 0x80; // 1 | T=0 (dynamic)
+        try out.appendSlice(self.allocator, ib[0..n]);
+        self.sectionUsedDynamic = true;
+        self.sectionMinRef = @min(self.sectionMinRef orelse absoluteIndex, absoluteIndex);
+    }
+
+    /// Encodes a dynamic-table entry inserted during the current section
+    /// using an RFC 9204 §4.5.3 post-base indexed field (0001 | rel(4+)).
+    pub fn encodeIndexedPostBase(self: *Encoder, out: *std.ArrayList(u8), absoluteIndex: u64, base: u64) !void {
+        std.debug.assert(absoluteIndex >= base);
+        const rel = absoluteIndex - base;
+        var ib: [10]u8 = undefined;
+        const n = try encodeInt(&ib, 4, rel);
+        ib[0] |= 0x10;
         try out.appendSlice(self.allocator, ib[0..n]);
         self.sectionUsedDynamic = true;
         self.sectionMinRef = @min(self.sectionMinRef orelse absoluteIndex, absoluteIndex);
@@ -1421,7 +1470,7 @@ test "qpack dynamic roundtrip through encoder and decoder streams" {
 
     var section = std.ArrayList(u8).empty;
     defer section.deinit(a);
-    try enc.encodePrefix(&section, ric, ric);
+    try enc.encodePrefix(&section, ric, enc.sectionBaseValue());
     try section.appendSlice(a, field.items);
 
     // Flush encoder-stream instructions (Set Capacity + Insert).
@@ -1465,7 +1514,7 @@ test "qpack blocked section retries after encoder data arrives" {
     const ric = enc.sectionRic();
     var section = std.ArrayList(u8).empty;
     defer section.deinit(a);
-    try enc.encodePrefix(&section, ric, ric);
+    try enc.encodePrefix(&section, ric, enc.sectionBaseValue());
     try section.appendSlice(a, field.items);
     const encBytes = try enc.takeEncoderBytes();
     defer a.free(encBytes);

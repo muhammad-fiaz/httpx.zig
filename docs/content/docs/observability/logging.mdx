@@ -12,18 +12,13 @@ keywords:
   - "Record"
 ---
 
-`httpx.logging` defines log levels (`debug`, `info`, `warn`, `error`, `off`), structured `Record` values, and server log callbacks. `httpx.zig` never prints to stdout or stderr implicitly; tests and embedded binaries stay silent unless you attach a callback.
+`httpx.logging` defines log levels (`.trace`, `.debug`, `.info`, `.warn`, `.err`, `.fatal`), structured `Record`, `ServerEvent`, and `ClientEvent` types, built-in default stderr logging (`.enabled = true`, using `tint.zig` ANSI colors only on a TTY and honoring `NO_COLOR`), and replacement custom handlers (`.handler` or `.callback`). Supplying a custom handler or callback replaces the built-in default so events are never emitted twice. When logging is disabled, no formatting or allocation occurs; in `fast` builds (`builtin.mode == .fast`), `Logger.log` strips levels below `.info` at compile time via `comptimeMinLevel`.
 
-## Server logging callback
+## Built-in default logging
 
 ```zig
 const std = @import("std");
 const httpx = @import("httpx");
-
-fn logCallback(event: httpx.logging.ServerEvent, ctx: ?*anyopaque) void {
-    _ = ctx;
-    std.debug.print("server event: {s}\n", .{@tagName(event)});
-}
 
 pub fn main() !void {
     var gpa: std.heap.DebugAllocator(.{}) = .init;
@@ -35,7 +30,55 @@ pub fn main() !void {
         .host = "127.0.0.1",
         .port = 8080,
         .logging = .{
-            .callback = logCallback,
+            .enabled = true,
+            .level = .info,
+            .color = .auto,
+        },
+    });
+    defer server.deinit();
+}
+```
+
+```bash
+INFO  [server:serverStarted] 127.0.0.1 status=8080 msg=server started
+```
+
+## Custom replacement handler
+
+Use `ServerEventHandler` (or `ServerEventCallback`) to pass caller context without global or `threadlocal` state:
+
+```zig
+const std = @import("std");
+const httpx = @import("httpx");
+
+const LogState = struct {
+    count: usize = 0,
+
+    fn onEvent(ctx: ?*anyopaque, event: httpx.logging.ServerEvent) void {
+        const self: *LogState = @ptrCast(@alignCast(ctx.?));
+        self.count += 1;
+        std.debug.print("{s} [{s}] {s} {s} {d}\n", .{
+            event.level.label(),
+            @tagName(event.kind),
+            event.method,
+            event.path,
+            event.status,
+        });
+    }
+};
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var state = LogState{};
+    var server = try httpx.Server.init(allocator, io, .{
+        .host = "127.0.0.1",
+        .port = 8080,
+        .logging = .{
+            .handler = .{ .ctx = &state, .onEvent = LogState.onEvent },
             .level = .info,
         },
     });
@@ -43,16 +86,20 @@ pub fn main() !void {
 }
 ```
 
-```text
-server event: listening
+```bash
+INFO  [serverStarted]  127.0.0.1 8080
 ```
+
+## Secret redaction and safety
+
+- `Client` automatically redacts URL `userinfo@` and sensitive query parameters (`token`, `access_token`, `api_key`, `key`, `secret`, `password`, `code`, `sig`, `signature`, AWS auth params) via `logging.redactUrl` before invoking any sink.
+- `logging.isSensitiveHeader` flags credentials, cookies (`cookie`, `cookie2`, `set-cookie`, `set-cookie2`), CSRF/XSRF tokens, WebSocket keys, and auth headers.
+- `WriterSink` escapes control characters (`\r`, `\n`, `\t`, `\xNN`) to prevent log injection, drops same-thread reentrant calls instead of deadlocking, and accepts an explicit `std.Io` via `WriterSink.initWithIo` so slow writers block on `std.Io.Mutex` instead of spinning.
+- Oversized `Logger.log` messages append an explicit `"...[truncated]"` marker.
 
 ## Configuration
 
 <auto-type-table path="../../../src/lib/schemas/server.ts" name="ServerLoggingOptions" />
-
-- `.logging.callback` runs in the normal execution context, so callbacks can allocate, format JSON logs, or forward to an external sink.
-- `.logging.level` filters emitted events by severity.
 
 ## Next steps
 

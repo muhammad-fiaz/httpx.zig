@@ -73,7 +73,20 @@ pub fn parse(allocator: Allocator, src: []const u8, contentType: ?[]const u8) !F
     return parseRss(allocator, &tree);
 }
 
+fn dupFeedStr(allocator: Allocator, owned: *std.ArrayList([]const u8), s: []const u8) ![]const u8 {
+    if (s.len == 0) return "";
+    const copy = try allocator.dupe(u8, s);
+    errdefer allocator.free(copy);
+    try owned.append(allocator, copy);
+    return copy;
+}
+
 fn parseRss(allocator: Allocator, tree: *const dom.Tree) !Feed {
+    var owned: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (owned.items) |s| allocator.free(s);
+        owned.deinit(allocator);
+    }
     var f = Feed{
         .kind = .rss,
     };
@@ -93,10 +106,10 @@ fn parseRss(allocator: Allocator, tree: *const dom.Tree) !Feed {
             while (cw.next()) |cidx| {
                 const cn = tree.get(cidx);
                 if (cn.kind != .element) continue;
-                if (cn.hasTag("title") and f.title.len == 0) f.title = getText(tree, cidx);
-                if (cn.hasTag("link") and f.link.len == 0) f.link = getText(tree, cidx);
-                if (cn.hasTag("description") and f.description.len == 0) f.description = getText(tree, cidx);
-                if (cn.hasTag("language") and f.language.len == 0) f.language = getText(tree, cidx);
+                if (cn.hasTag("title") and f.title.len == 0) f.title = try dupFeedStr(allocator, &owned, getText(tree, cidx));
+                if (cn.hasTag("link") and f.link.len == 0) f.link = try dupFeedStr(allocator, &owned, getText(tree, cidx));
+                if (cn.hasTag("description") and f.description.len == 0) f.description = try dupFeedStr(allocator, &owned, getText(tree, cidx));
+                if (cn.hasTag("language") and f.language.len == 0) f.language = try dupFeedStr(allocator, &owned, getText(tree, cidx));
                 if (cn.hasTag("item")) try items.append(allocator, cidx);
             }
             break;
@@ -113,21 +126,27 @@ fn parseRss(allocator: Allocator, tree: *const dom.Tree) !Feed {
         while (iw.next()) |iCidx| {
             const in = tree.get(iCidx);
             if (in.kind != .element) continue;
-            if (in.hasTag("title")) entry.title = getText(tree, iCidx);
-            if (in.hasTag("link")) entry.link = getText(tree, iCidx);
-            if (in.hasTag("guid")) entry.id = getText(tree, iCidx);
-            if (in.hasTag("description")) entry.description = getText(tree, iCidx);
-            if (in.hasTag("pubDate")) entry.published = getText(tree, iCidx);
-            if (in.hasTag("author")) entry.author = getText(tree, iCidx);
+            if (in.hasTag("title")) entry.title = try dupFeedStr(allocator, &owned, getText(tree, iCidx));
+            if (in.hasTag("link")) entry.link = try dupFeedStr(allocator, &owned, getText(tree, iCidx));
+            if (in.hasTag("guid")) entry.id = try dupFeedStr(allocator, &owned, getText(tree, iCidx));
+            if (in.hasTag("description")) entry.description = try dupFeedStr(allocator, &owned, getText(tree, iCidx));
+            if (in.hasTag("pubDate")) entry.published = try dupFeedStr(allocator, &owned, getText(tree, iCidx));
+            if (in.hasTag("author")) entry.author = try dupFeedStr(allocator, &owned, getText(tree, iCidx));
         }
         try entries.append(allocator, entry);
     }
 
     f.entries = try entries.toOwnedSlice(allocator);
+    f.owned = try owned.toOwnedSlice(allocator);
     return f;
 }
 
 fn parseAtom(allocator: Allocator, tree: *const dom.Tree) !Feed {
+    var owned: std.ArrayList([]const u8) = .empty;
+    errdefer {
+        for (owned.items) |s| allocator.free(s);
+        owned.deinit(allocator);
+    }
     var f = Feed{
         .kind = .atom,
     };
@@ -140,10 +159,10 @@ fn parseAtom(allocator: Allocator, tree: *const dom.Tree) !Feed {
     while (w.next()) |idx| {
         const node = tree.get(idx);
         if (node.kind != .element) continue;
-        if (node.hasTag("title") and f.title.len == 0) f.title = getText(tree, idx);
-        if (node.hasTag("subtitle") and f.description.len == 0) f.description = getText(tree, idx);
+        if (node.hasTag("title") and f.title.len == 0) f.title = try dupFeedStr(allocator, &owned, getText(tree, idx));
+        if (node.hasTag("subtitle") and f.description.len == 0) f.description = try dupFeedStr(allocator, &owned, getText(tree, idx));
         if (node.hasTag("link") and f.link.len == 0) {
-            f.link = node.attr("href") orelse getText(tree, idx);
+            f.link = try dupFeedStr(allocator, &owned, node.attr("href") orelse getText(tree, idx));
         }
         if (node.hasTag("entry")) try items.append(allocator, idx);
     }
@@ -158,18 +177,19 @@ fn parseAtom(allocator: Allocator, tree: *const dom.Tree) !Feed {
         while (iw.next()) |iCidx| {
             const in = tree.get(iCidx);
             if (in.kind != .element) continue;
-            if (in.hasTag("title")) entry.title = getText(tree, iCidx);
-            if (in.hasTag("link")) entry.link = in.attr("href") orelse getText(tree, iCidx);
-            if (in.hasTag("id")) entry.id = getText(tree, iCidx);
-            if (in.hasTag("summary")) entry.description = getText(tree, iCidx);
-            if (in.hasTag("content")) entry.content = getText(tree, iCidx);
-            if (in.hasTag("published")) entry.published = getText(tree, iCidx);
-            if (in.hasTag("updated")) entry.updated = getText(tree, iCidx);
+            if (in.hasTag("title")) entry.title = try dupFeedStr(allocator, &owned, getText(tree, iCidx));
+            if (in.hasTag("link")) entry.link = try dupFeedStr(allocator, &owned, in.attr("href") orelse getText(tree, iCidx));
+            if (in.hasTag("id")) entry.id = try dupFeedStr(allocator, &owned, getText(tree, iCidx));
+            if (in.hasTag("summary")) entry.description = try dupFeedStr(allocator, &owned, getText(tree, iCidx));
+            if (in.hasTag("content")) entry.content = try dupFeedStr(allocator, &owned, getText(tree, iCidx));
+            if (in.hasTag("published")) entry.published = try dupFeedStr(allocator, &owned, getText(tree, iCidx));
+            if (in.hasTag("updated")) entry.updated = try dupFeedStr(allocator, &owned, getText(tree, iCidx));
         }
         try entries.append(allocator, entry);
     }
 
     f.entries = try entries.toOwnedSlice(allocator);
+    f.owned = try owned.toOwnedSlice(allocator);
     return f;
 }
 

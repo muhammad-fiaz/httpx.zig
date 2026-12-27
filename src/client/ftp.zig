@@ -79,6 +79,7 @@ pub const FtpError = error{
     WriteFailed,
     UnexpectedEof,
     ReplyTooLarge,
+    Cancelled,
     Unsupported,
 };
 
@@ -933,6 +934,8 @@ pub const DownloadRequest = struct {
 fn mapFtpError(err: anyerror) DownloadError {
     return switch (err) {
         error.OutOfMemory => DownloadError.OutOfMemory,
+        error.Cancelled => DownloadError.Cancelled,
+        error.Unsupported => DownloadError.Unsupported,
         error.InvalidConfig => DownloadError.InvalidConfig,
         error.ConnectFailed, error.TlsHandshakeFailed, error.CertificateUntrusted, error.CertificateHostMismatch, error.CertificateExpired => DownloadError.ConnectionFailed,
         error.ProtocolError, error.MalformedReply, error.MalformedPasv => DownloadError.ProtocolViolation,
@@ -1044,7 +1047,7 @@ pub const Downloader = struct {
 
             fn sink(ctx: *@This(), chunk: []const u8) FtpError!void {
                 if (ctx.cancel) |cf| {
-                    if (cf.load(.acquire)) return FtpError.ProtocolError;
+                    if (cf.load(.acquire)) return FtpError.Cancelled;
                 }
                 if (!FileOps.writeAll(ctx.io, ctx.hFile, chunk)) return FtpError.WriteFailed;
                 ctx.h.update(chunk);

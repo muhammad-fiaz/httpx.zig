@@ -356,6 +356,11 @@ pub const Socket = struct {
     readInterrupted: std.atomic.Value(bool) = .init(false),
     /// Set when a blocking write was interrupted.
     writeInterrupted: std.atomic.Value(bool) = .init(false),
+    /// True while a server worker is blocked waiting for the next request on
+    /// an idle keep-alive connection.
+    idleKeepAlive: std.atomic.Value(bool) = .init(false),
+    /// True while ownership of this socket is parked inside the readiness poller.
+    parkedInPoller: std.atomic.Value(bool) = .init(false),
     /// Peer IP text captured at accept time. Empty for client sockets.
     peerAddressBuf: [64]u8 = undefined,
     /// Peer address length. Defaults to `0`.
@@ -379,6 +384,36 @@ pub const Socket = struct {
     /// Construct from a net.Stream (non-Windows client connects + all accepts).
     pub fn init(stream: net.Stream, io: std.Io) Socket {
         return .{ .inner = .{ .stream = stream }, .io = io };
+    }
+
+    /// Returns true if the socket is immediately readable (or has EOF/error
+    /// pending) within `timeoutMs` (`0` for non-blocking check).
+    pub fn pollReadable(self: *const Socket, timeoutMs: i32) bool {
+        if (self.closeFlag.load(.acquire)) return true;
+        return switch (self.inner) {
+            .winsock => |s| blk: {
+                if (!isWindows) unreachable;
+                var pfd = [_]ws.WSAPOLLFD{.{
+                    .fd = s,
+                    .events = ws.POLLRDNORM,
+                    .revents = 0,
+                }};
+                const rc = ws.WSAPoll(&pfd, 1, timeoutMs);
+                if (rc <= 0) break :blk false;
+                break :blk (pfd[0].revents & (ws.POLLRDNORM | ws.POLLHUP | ws.POLLERR | ws.POLLNVAL)) != 0;
+            },
+            .stream => |st| blk: {
+                if (isWindows or comptime builtin.cpu.arch == .wasm32) break :blk false;
+                var pfd = [_]posix.pollfd{.{
+                    .fd = st.socket.handle,
+                    .events = posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = posix.poll(&pfd, timeoutMs) catch break :blk false;
+                if (rc <= 0) break :blk false;
+                break :blk (pfd[0].revents & (posix.POLL.IN | posix.POLL.HUP | posix.POLL.ERR | posix.POLL.NVAL)) != 0;
+            },
+        };
     }
 
     /// Peer IP as text, or an empty slice when it was not captured.
@@ -1117,6 +1152,41 @@ pub fn initWinsock() void {
 /// Connect a dummy socket to the listening port to wake any blocked accept()
 /// call naturally across all platforms (Windows, Linux, macOS) so the accept
 /// thread exits without hanging or triggering runtime teardown race conditions.
+/// Connect a dummy socket to the listening port matching `family` so a blocked
+/// `accept()` wakes cleanly on IPv4 and IPv6-only listeners alike.
+pub fn wakeListener(port: u16, family: addressMod.Family) void {
+    if (family == .ip6) {
+        if (isWindows) {
+            initWinsock();
+            const sock = ws.socket(ws.AF_INET6, ws.SOCK_STREAM, ws.IPPROTO_TCP);
+            if (sock == ws.INVALID_SOCKET) return;
+            var sa = ws.sockaddrIn6{
+                .family = @intCast(ws.AF_INET6),
+                .port = @byteSwap(port),
+                .flowinfo = 0,
+                .addr = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+                .scopeId = 0,
+            };
+            _ = ws.connect(sock, &sa, @sizeOf(ws.sockaddrIn6));
+            _ = ws.closesocket(sock);
+        } else if (comptime builtin.os.tag != .wasi) {
+            const fd = std.c.socket(@intCast(posix.AF.INET6), @intCast(posix.SOCK.STREAM), 0);
+            if (fd < 0) return;
+            defer _ = std.c.close(fd);
+            const addr = posix.sockaddr.in6{
+                .family = posix.AF.INET6,
+                .port = std.mem.nativeToBig(u16, port),
+                .flowinfo = 0,
+                .addr = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+                .scope_id = 0,
+            };
+            _ = std.c.connect(fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in6));
+        }
+        return;
+    }
+    wakeListenerPort(port);
+}
+
 pub fn wakeListenerPort(port: u16) void {
     if (isWindows) {
         initWinsock();

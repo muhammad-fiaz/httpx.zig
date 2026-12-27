@@ -24,7 +24,7 @@ The library supports:
 - Brotli (`httpx.compression.brotli`, backed by the `brotli` dependency)
 - Zstd (`httpx.compression.zstd`, backed by the `zstd` dependency)
 
-Each algorithm has its own focused module. `flate.zig` shares the DEFLATE-family window and bounded decompression logic, while `common.zig` holds `Error`, `Algorithm`, `Config`, `Compressed`, and validation. The high-level API exposes `compress`, `compressWithConfig`, `decompress`, and `decompressLimited`; codec-specific `Options`, streaming types, and dependency contexts remain available from the algorithm modules. All operations take an explicit allocator and clear ownership is returned to the caller.
+Each algorithm has its own focused module. `flate.zig` shares the DEFLATE-family bounded direct decompression logic, while `common.zig` holds `Error`, `Algorithm`, `Config`, `Compressed`, and validation. The high-level API exposes `compress(allocator, algorithm, data, config)`, `decompress`, and `decompressLimited`; codec-specific `Options`, streaming types, and dependency contexts remain available from the algorithm modules. All operations take an explicit allocator and clear ownership is returned to the caller.
 
 ## Client behavior
 
@@ -47,14 +47,13 @@ Server responses are compressed when all conditions hold:
 
 - The request advertises an encoding in `Accept-Encoding`.
 - The response is compressible (text, JSON, XML, JS, CSS, and similar types).
-- `compression.enable` is true in the server configuration.
-- The response body does not exceed `.maxCompressionInput` (default 128 KiB).
+- `maxCompressionInput` is greater than 0 (default 128 KiB) and the response body does not exceed it.
 
 ```zig
 var server = try httpx.Server.init(allocator, io, .{
     .host = "127.0.0.1",
     .port = 8080,
-    .compression = .{ .enable = true },
+    .compression = .{ .preferSmaller = true },
     .maxCompressionInput = 128 * 1024,
 });
 defer server.deinit();

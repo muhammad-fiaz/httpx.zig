@@ -340,16 +340,16 @@ pub fn extractKey(
             break :blk try std.fmt.bufPrint(buf, "ip:{s}", .{ip});
         },
         .userId => blk: {
-            if (ctx.bearerToken()) |tok| {
-                break :blk try std.fmt.bufPrint(buf, "user:{s}", .{tok});
+            if (ctx.authenticatedSubject) |sub| {
+                break :blk try std.fmt.bufPrint(buf, "user:{s}", .{sub});
             }
-            if (ctx.header("X-User-Id")) |uid| {
-                break :blk try std.fmt.bufPrint(buf, "user:{s}", .{uid});
+            if (ctx.bearerToken()) |tok| {
+                break :blk try std.fmt.bufPrint(buf, "bearer:{s}", .{tok});
             }
             if (ctx.cookie("session_id")) |sid| {
                 break :blk try std.fmt.bufPrint(buf, "session:{s}", .{sid});
             }
-            // Fallback to IP if unauthenticated
+            // Fallback to IP if unauthenticated (never trust client-supplied X-User-Id).
             const ip = ctx.remoteAddress() orelse "127.0.0.1";
             break :blk try std.fmt.bufPrint(buf, "anon:{s}", .{ip});
         },
@@ -363,14 +363,14 @@ pub fn extractKey(
             const ip = ctx.remoteAddress() orelse "127.0.0.1";
             break :blk try std.fmt.bufPrint(buf, "nokey:{s}", .{ip});
         },
-        .route => try std.fmt.bufPrint(buf, "route:{s} {s}", .{ ctx.method.name(), ctx.path }),
+        .route => try std.fmt.bufPrint(buf, "route:{s} {s}", .{ ctx.method.toString(), ctx.path }),
         .userAndRoute => blk: {
-            const u = ctx.bearerToken() orelse ctx.header("X-User-Id") orelse (ctx.remoteAddress() orelse "anon");
-            break :blk try std.fmt.bufPrint(buf, "u:{s}|r:{s} {s}", .{ u, ctx.method.name(), ctx.path });
+            const u = ctx.authenticatedSubject orelse ctx.bearerToken() orelse (ctx.remoteAddress() orelse "anon");
+            break :blk try std.fmt.bufPrint(buf, "u:{s}|r:{s} {s}", .{ u, ctx.method.toString(), ctx.path });
         },
         .ipAndRoute => blk: {
             const ip = ctx.remoteAddress() orelse "127.0.0.1";
-            break :blk try std.fmt.bufPrint(buf, "ip:{s}|r:{s} {s}", .{ ip, ctx.method.name(), ctx.path });
+            break :blk try std.fmt.bufPrint(buf, "ip:{s}|r:{s} {s}", .{ ip, ctx.method.toString(), ctx.path });
         },
         .custom => "custom",
     };
@@ -501,4 +501,28 @@ test "concurrent requests safety" {
         t.join();
     }
     try std.testing.expect(rl.entryCount() >= 4);
+}
+
+test "extractKey ignores spoofed X-User-Id and prefers authenticatedSubject" {
+    const a = std.testing.allocator;
+    const hdrs = [_]Header{.{ .name = "X-User-Id", .value = "spoofed-admin" }};
+    var buf: [128]u8 = undefined;
+
+    var unauth = Context{
+        .allocator = a,
+        .headers = &hdrs,
+        .peerAddress = "198.51.100.1",
+        .path = "/api",
+        .method = .GET,
+    };
+    const k1 = try extractKey(&unauth, .userId, &buf);
+    try std.testing.expectEqualStrings("anon:198.51.100.1", k1);
+    const k2 = try extractKey(&unauth, .userAndRoute, &buf);
+    try std.testing.expectEqualStrings("u:198.51.100.1|r:GET /api", k2);
+
+    unauth.authenticatedSubject = "real-alice";
+    const k3 = try extractKey(&unauth, .userId, &buf);
+    try std.testing.expectEqualStrings("user:real-alice", k3);
+    const k4 = try extractKey(&unauth, .userAndRoute, &buf);
+    try std.testing.expectEqualStrings("u:real-alice|r:GET /api", k4);
 }

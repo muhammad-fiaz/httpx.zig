@@ -471,6 +471,23 @@ pub const Client = struct {
         deadlineMs: u64,
         maxBytes: usize,
     ) !u64 {
+        return self.startRequestStreamingInner(method, scheme, authority, path, extra, bodySource, null, pump, dest, deadlineMs, maxBytes);
+    }
+
+    fn startRequestStreamingInner(
+        self: *Client,
+        method: []const u8,
+        scheme: []const u8,
+        authority: []const u8,
+        path: []const u8,
+        extra: []const Header,
+        bodySource: ?BodySource,
+        sink: ?ResponseSink,
+        pump: ?*quicEp.Pump,
+        dest: std.Io.net.IpAddress,
+        deadlineMs: u64,
+        maxBytes: usize,
+    ) !u64 {
         const a = self.allocator;
         if (self.responses.count() == 0) self.ioError = null;
 
@@ -492,6 +509,7 @@ pub const Client = struct {
         errdefer self.cancelRequest(sid, dest);
         try self.responses.put(sid, .{
             .sid = sid,
+            .sink = sink,
             .maxBytes = @min(maxBytes, 64 * 1024 * 1024),
             .maxHeader = self.maxHeader,
         });
@@ -573,6 +591,7 @@ pub const Client = struct {
                     for (rawTrailers.?) |th| {
                         if (!semanticsMod.trailerAllowed(th.name)) return error.ProtocolViolation;
                         const lower = try a.alloc(u8, th.name.len);
+                        errdefer a.free(lower);
                         for (th.name, 0..) |c, i| lower[i] = std.ascii.toLower(c);
                         try qtrailers.append(a, .{ .name = lower, .value = th.value });
                     }
@@ -624,6 +643,7 @@ pub const Client = struct {
                             for (rawTrailers.?) |th| {
                                 if (!semanticsMod.trailerAllowed(th.name)) return error.ProtocolViolation;
                                 const lower = try a.alloc(u8, th.name.len);
+                                errdefer a.free(lower);
                                 for (th.name, 0..) |c, i| lower[i] = std.ascii.toLower(c);
                                 try qtrailers.append(a, .{ .name = lower, .value = th.value });
                             }
@@ -777,13 +797,14 @@ pub const Client = struct {
         deadlineMs: u64,
         maxBytes: usize,
     ) !H3Response {
-        const sid = try self.startRequestStreaming(
+        const sid = try self.startRequestStreamingInner(
             method,
             scheme,
             authority,
             path,
             extra,
             bodySource,
+            null,
             pump,
             dest,
             deadlineMs,
@@ -809,19 +830,19 @@ pub const Client = struct {
         dest: std.Io.net.IpAddress,
         deadlineMs: u64,
     ) !u16 {
-        const sid = try self.startRequestStreaming(
+        const sid = try self.startRequestStreamingInner(
             method,
             scheme,
             authority,
             path,
             extra,
             bodySource,
+            sink,
             pump,
             dest,
             deadlineMs,
             0,
         );
-        if (self.responses.getPtr(sid)) |r| r.sink = sink;
         var resp = try self.waitResponse(sid, pump, dest, deadlineMs);
         defer resp.deinit();
         return resp.status;
@@ -925,7 +946,9 @@ pub const PooledConn = struct {
         const conn = try quicConn.Connection.init(allocator, io, opts.quic);
         errdefer conn.deinit();
 
-        const ep = try quicEp.Endpoint.init(allocator, io, conn, .{});
+        var ep = try quicEp.Endpoint.init(allocator, io, conn, .{ .ipv6 = (dest == .ip6) });
+        var epMoved = false;
+        errdefer if (!epMoved) ep.deinit();
 
         const driver = try allocator.create(quicHs.Handshake);
         errdefer allocator.destroy(driver);
@@ -959,6 +982,7 @@ pub const PooledConn = struct {
             .id = nextPooledConnId.fetchAdd(1, .monotonic),
             .handshakeCount = 1,
         };
+        epMoved = true;
         errdefer self.ep.deinit();
 
         self.client.* = Client.init(allocator, &self.ep);

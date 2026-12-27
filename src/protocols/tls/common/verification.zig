@@ -353,6 +353,7 @@ fn verifyChainLinks(
 
     // 1. Verify leaf certificate
     const leaf = chain.leaf() orelse return TlsError.InvalidCertificate;
+    try leaf.checkCriticalExtensions();
 
     // Check validity period
     if (leaf.isNotYetValid(nowSec)) return TlsError.CertificateNotYetValid;
@@ -378,6 +379,7 @@ fn verifyChainLinks(
     var i: usize = 1;
     while (i < chain.count()) : (i += 1) {
         const issuerCert = chain.get(i) orelse return TlsError.InvalidCertificateChain;
+        try issuerCert.checkCriticalExtensions();
 
         // Intermediate certificate must be a CA with pathLenConstraint respected.
         const bc = issuerCert.basicConstraints() orelse return TlsError.InvalidCertificateChain;
@@ -389,6 +391,10 @@ fn verifyChainLinks(
         if (issuerCert.keyUsageBits()) |ku| {
             if ((ku & 0x04) == 0) return TlsError.InvalidCertificateChain;
         }
+        // RFC 5280 §4.2.1.10: enforce NameConstraints against both the leaf
+        // and any subordinate intermediate certificate.
+        try issuerCert.checkNameConstraints(leaf);
+        if (i > 1) try issuerCert.checkNameConstraints(current);
 
         // Verify validity of intermediate
         if (issuerCert.isNotYetValid(nowSec)) return TlsError.CertificateNotYetValid;

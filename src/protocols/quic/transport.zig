@@ -134,7 +134,10 @@ pub const Pump = struct {
     }
 
     fn wakeReader(self: *Pump) void {
-        const dest = std.Io.net.IpAddress.parseIp4("127.0.0.1", self.ep.localPort()) catch return;
+        const dest = switch (self.ep.sock.socket.address) {
+            .ip4 => |v| std.Io.net.IpAddress.parseIp4("127.0.0.1", v.port) catch return,
+            .ip6 => |v| std.Io.net.IpAddress.parseIp6("::1", v.port) catch return,
+        };
         self.ep.sock.sendTo(&dest, &.{0}) catch {};
     }
 
@@ -183,6 +186,7 @@ pub const Endpoint = struct {
 
     const OptionsSchema = z.objectOf(.{
         .port = z.withDefault(z.integer(u16, .{}), 0),
+        .ipv6 = z.withDefault(z.boolean(.{}), false),
     }, .{});
     /// QUIC endpoint transport options.
     pub const Options = OptionsSchema.Value;
@@ -190,7 +194,11 @@ pub const Endpoint = struct {
     /// Binds `options.port` (0 = ephemeral by default) for `conn`. Servers bind a known
     /// port so clients can address them; clients use ephemeral ports.
     pub fn init(allocator: Allocator, io: std.Io, conn: *Connection, opts: Options) !Endpoint {
-        const sock = try udpMod.Socket.init(allocator, io, .{ .port = opts.port });
+        const sock = if (opts.ipv6) blk: {
+            var s = try udpMod.Socket.bindIp6(io, opts.port);
+            s.allocator = allocator;
+            break :blk s;
+        } else try udpMod.Socket.init(allocator, io, .{ .port = opts.port });
         // No SO_RCVTIMEO on purpose: a receive timeout surfaces as
         // error.WouldBlock, which the Threaded std.Io backend treats as
         // unreachable and aborts the process. The socket stays fully
@@ -213,9 +221,20 @@ pub const Endpoint = struct {
         };
     }
 
+    /// Promotes `candidatePeer` to the active peer path once the connection
+    /// completes authenticated `PATH_CHALLENGE`/`PATH_RESPONSE` validation
+    /// (RFC 9000 §8.2 & §9). Returns `false` if unvalidated or no candidate exists.
+    pub fn promoteCandidatePeer(self: *Endpoint) bool {
+        const cand = self.candidatePeer orelse return false;
+        if (!self.conn.isPathValidated()) return false;
+        self.peer = cand;
+        self.candidatePeer = null;
+        return true;
+    }
+
     /// Processes one datagram from a source address. Datagrams from a new
-    /// address are not allowed to replace the active route until migration
-    /// promotion is wired to authenticated PATH_RESPONSE handling.
+    /// address are held in `candidatePeer` and never replace `peer` until
+    /// `promoteCandidatePeer()` observes completed path validation.
     pub fn receiveFrom(self: *Endpoint, data: []const u8, from: std.Io.net.IpAddress, nowMs: u64) !bool {
         if (self.peer) |active| {
             if (!active.eql(&from)) {
@@ -497,4 +516,20 @@ test "coalesced packets are never split across datagrams" {
         received += 1;
     }
     try std.testing.expectEqual(@as(usize, 2), received);
+}
+
+test "quic transport Endpoint ipv6 binds and Pump stops cleanly" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var c = try Connection.init(a, io, .{ .role = .client });
+    defer c.deinit();
+    var ep = Endpoint.init(a, io, c, .{ .ipv6 = true }) catch |err| switch (err) {
+        error.AddressFamilyUnsupported => return,
+        else => return err,
+    };
+    defer ep.deinit();
+    try std.testing.expect(ep.sock.socket.address == .ip6);
+    var pump: Pump = .{};
+    try pump.start(&ep, a);
+    pump.stop();
 }

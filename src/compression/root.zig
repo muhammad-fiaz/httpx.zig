@@ -41,10 +41,8 @@ pub const Config = common.Config;
 /// Compressed payload with the algorithm actually applied.
 pub const Compressed = common.Compressed;
 
-/// Compresses data with the requested algorithm.
+/// Compresses data with the requested algorithm and configuration.
 pub const compress = codec.compress;
-/// Compresses data with configuration and reports the algorithm applied.
-pub const compressWithConfig = codec.compressWithConfig;
 /// Decompresses data with the given algorithm.
 pub const decompress = codec.decompress;
 /// Decompresses data while enforcing a maximum output size.

@@ -530,7 +530,7 @@ fn filterAbs(_: Allocator, value: Value, args: []const Value, kwargs: []const Fi
     _ = kwargs;
     _ = args;
     return switch (value) {
-        .integer => |i| .{ .integer = if (i < 0) -i else i },
+        .integer => |i| .{ .integer = if (i < 0) (std.math.negate(i) catch return error.RenderError) else i },
         .float => |f| .{ .float = @abs(f) },
         else => value,
     };
@@ -541,8 +541,8 @@ fn filterRound(_: Allocator, value: Value, args: []const Value, kwargs: []const 
     var prec: i32 = 0;
     if (args.len > 0) {
         prec = switch (args[0]) {
-            .integer => |i| @intCast(@max(i, 0)),
-            .float => |f| @intFromFloat(@max(f, 0)),
+            .integer => |i| @intCast(std.math.clamp(i, 0, 15)),
+            .float => |f| @intFromFloat(std.math.clamp(f, 0.0, 15.0)),
             else => 0,
         };
     }
@@ -1156,12 +1156,13 @@ fn filterFormat(allocator: Allocator, value: Value, args: []const Value, kwargs:
                     else => return error.RenderError,
                 };
                 const p = prec orelse 6;
+                if (p > 60) return error.RenderError;
                 const pow10 = std.math.pow(f64, 10.0, @floatFromInt(p));
                 const neg = f < 0;
                 const af = @abs(f);
-                var num: [64]u8 = undefined;
+                var num: [128]u8 = undefined;
                 var body: []const u8 = undefined;
-                if (!std.math.isFinite(f) or af >= 1e18) {
+                if (!std.math.isFinite(f) or af >= 1e18 or !std.math.isFinite(af * pow10)) {
                     body = std.fmt.bufPrint(&num, "{d}", .{f}) catch return error.RenderError;
                 } else if (p == 0) {
                     const w: u64 = @intFromFloat(@trunc(af));
@@ -1173,8 +1174,14 @@ fn filterFormat(allocator: Allocator, value: Value, args: []const Value, kwargs:
                     }
                 } else {
                     const scaled = @round(af * pow10);
-                    const whole: u64 = @intFromFloat(@trunc(scaled / pow10));
-                    const frac: u64 = @intFromFloat(scaled - @as(f64, @floatFromInt(whole)) * pow10);
+                    var whole: u64 = @intFromFloat(@trunc(scaled / pow10));
+                    const fracRaw = scaled - @as(f64, @floatFromInt(whole)) * pow10;
+                    var frac: u64 = if (fracRaw <= 0)
+                        0
+                    else if (fracRaw >= pow10) blk: {
+                        whole +%= 1;
+                        break :blk 0;
+                    } else @intFromFloat(fracRaw);
                     var fracBuf: [32]u8 = undefined;
                     const fs = std.fmt.bufPrint(&fracBuf, "{d}", .{frac}) catch return error.RenderError;
                     var padBuf: [64]u8 = undefined;
@@ -1187,12 +1194,12 @@ fn filterFormat(allocator: Allocator, value: Value, args: []const Value, kwargs:
                         const sign: []const u8 = if (plus) "+" else if (space) " " else "";
                         body = std.fmt.bufPrint(&num, "{s}{d}.{s}", .{ sign, whole, padBuf[0 .. pi + fs.len] }) catch return error.RenderError;
                     }
+                    _ = &frac;
                 }
                 if (spec == 'F') {
-                    var up: [64]u8 = undefined;
-                    @memcpy(up[0..body.len], body);
-                    for (up[0..body.len]) |*ch| ch.* = std.ascii.toUpper(ch.*);
-                    body = up[0..body.len];
+                    // `body` always slices into `num` (mutable outer stack buffer).
+                    for (num[0..body.len]) |*ch| ch.* = std.ascii.toUpper(ch.*);
+                    body = num[0..body.len];
                 }
                 try padFormatted(&out, allocator, body, width, left, zero);
             },
@@ -1301,12 +1308,14 @@ fn filterGroupby(allocator: Allocator, value: Value, args: []const Value, kwargs
             try members.items[fi].append(allocator, item);
         } else {
             var mem = std.ArrayList(Value).empty;
-            errdefer mem.deinit(allocator);
+            var memMoved = false;
+            errdefer if (!memMoved) mem.deinit(allocator);
             try mem.append(allocator, item);
-            errdefer members.deinit(allocator);
-            try members.append(allocator, mem);
-            errdefer _ = members.pop();
-            try groupKeys.append(allocator, key);
+            try members.ensureUnusedCapacity(allocator, 1);
+            try groupKeys.ensureUnusedCapacity(allocator, 1);
+            members.appendAssumeCapacity(mem);
+            memMoved = true;
+            groupKeys.appendAssumeCapacity(key);
         }
     }
     var groups = std.ArrayList(Value).empty;
@@ -1591,10 +1600,23 @@ fn filterToJson(allocator: Allocator, value: Value, args: []const Value, kwargs:
         if (raw < 0 or raw > 16) return error.RenderError;
         indent = @intCast(raw);
     }
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    try writeJsonValue(&out, allocator, value, indent, 0);
-    return .{ .rawHtml = try out.toOwnedSlice(allocator) };
+    var raw = std.ArrayList(u8).empty;
+    defer raw.deinit(allocator);
+    try writeJsonValue(&raw, allocator, value, indent, 0);
+    // Escape HTML-significant characters as valid JSON \uXXXX escapes so
+    // `tojson` returned as `.rawHtml` cannot break out of `<script>` or attributes.
+    var safe = std.ArrayList(u8).empty;
+    errdefer safe.deinit(allocator);
+    for (raw.items) |ch| {
+        switch (ch) {
+            '<' => try safe.appendSlice(allocator, "\\u003c"),
+            '>' => try safe.appendSlice(allocator, "\\u003e"),
+            '&' => try safe.appendSlice(allocator, "\\u0026"),
+            '\'' => try safe.appendSlice(allocator, "\\u0027"),
+            else => try safe.append(allocator, ch),
+        }
+    }
+    return .{ .rawHtml = try safe.toOwnedSlice(allocator) };
 }
 
 fn filterUnique(allocator: Allocator, value: Value, args: []const Value, kwargs: []const FilterKwarg) !Value {
@@ -2660,9 +2682,21 @@ pub const Renderer = struct {
     const ExprParser = struct {
         src: []const u8,
         pos: usize = 0,
+        depth: usize = 0,
         renderer: *const Renderer,
         ctx: *const Context,
         state: RenderState,
+
+        const maxDepth: usize = 64;
+
+        fn enter(self: *ExprParser) !void {
+            if (self.depth >= maxDepth) return TemplateError.DepthLimitExceeded;
+            self.depth += 1;
+        }
+
+        fn leave(self: *ExprParser) void {
+            self.depth -= 1;
+        }
 
         fn eof(self: *ExprParser) bool {
             self.skipWs();
@@ -2702,6 +2736,8 @@ pub const Renderer = struct {
         }
 
         fn parseTernary(self: *ExprParser) anyerror!Value {
+            try self.enter();
+            defer self.leave();
             const first = try self.parseOr();
             if (self.eatWord("if")) {
                 const cond = try self.parseOr();
@@ -2731,6 +2767,8 @@ pub const Renderer = struct {
         }
 
         fn parseNot(self: *ExprParser) anyerror!Value {
+            try self.enter();
+            defer self.leave();
             self.skipWs();
             const save = self.pos;
             if (self.eatWord("not")) {
@@ -2874,10 +2912,14 @@ pub const Renderer = struct {
                     }
                     const right = try self.parseUnary();
                     if (left == .string and right == .integer and right.integer >= 0) {
+                        const count: usize = std.math.cast(usize, right.integer) orelse return TemplateError.SizeLimitExceeded;
+                        const totalLen = std.math.mul(usize, left.string.len, count) catch return TemplateError.SizeLimitExceeded;
+                        if (totalLen > self.state.outputCap) return TemplateError.SizeLimitExceeded;
                         var out = std.ArrayList(u8).empty;
                         errdefer out.deinit(self.state.alloc);
-                        var k: i64 = 0;
-                        while (k < right.integer) : (k += 1) try out.appendSlice(self.state.alloc, left.string);
+                        try out.ensureTotalCapacity(self.state.alloc, totalLen);
+                        var k: usize = 0;
+                        while (k < count) : (k += 1) try out.appendSlice(self.state.alloc, left.string);
                         left = .{ .string = try out.toOwnedSlice(self.state.alloc) };
                     } else {
                         left = try numericBinop(left, right, .mul);
@@ -2894,6 +2936,8 @@ pub const Renderer = struct {
         }
 
         fn parseUnary(self: *ExprParser) anyerror!Value {
+            try self.enter();
+            defer self.leave();
             if (self.eatOp("-")) {
                 const inner = try self.parseUnary();
                 return switch (inner) {
@@ -3355,6 +3399,7 @@ pub const Renderer = struct {
         // recursive loop body over a new sequence (one level deeper).
         if (std.mem.eql(u8, name, "loop")) {
             const frame = state.loopRecurse orelse return .nullVal;
+            if (state.loopDepth >= state.maxMacroDepth) return TemplateError.DepthLimitExceeded;
             if (args.len != 1 or kwargs.len != 0) return error.RenderError;
             if (args[0] != .list) return error.RenderError;
             var items = args[0].list;
@@ -3414,8 +3459,20 @@ pub const Renderer = struct {
             } else return .nullVal;
             if (step == 0) return .nullVal;
             // Memory guard: materializing gigantic ranges would exhaust the arena.
-            const est: i64 = if (step > 0) @divFloor(stop - start + step - 1, step) else @divFloor(start - stop - step - 1, -step);
-            if (est < 0 or est > @as(i64, @intCast(state.maxRangeItems))) return TemplateError.SizeLimitExceeded;
+            const est: u128 = blk: {
+                if (step > 0) {
+                    if (stop <= start) break :blk 0;
+                    const diff: u128 = @intCast(@as(i128, stop) - @as(i128, start));
+                    const s: u128 = @intCast(step);
+                    break :blk (diff + s - 1) / s;
+                } else {
+                    if (start <= stop) break :blk 0;
+                    const diff: u128 = @intCast(@as(i128, start) - @as(i128, stop));
+                    const s: u128 = @intCast(-@as(i128, step));
+                    break :blk (diff + s - 1) / s;
+                }
+            };
+            if (est > state.maxRangeItems) return TemplateError.SizeLimitExceeded;
             var out = std.ArrayList(Value).empty;
             errdefer out.deinit(state.alloc);
             var i = start;
@@ -4334,7 +4391,7 @@ test "Renderer supports extended Jinja filters" {
         .{ .src = "{{ users|sum(\"age\") }}", .want = "72" },
         .{ .src = "{{ [1]|sum(start=10) }}", .want = "11" },
         .{ .src = "{{ m|tojson }}", .want = "{\"a\": 1}" },
-        .{ .src = "{{ \"<b>\"|tojson }}", .want = "\"<b>\"" },
+        .{ .src = "{{ \"<b>\"|tojson }}", .want = "\"\\u003cb\\u003e\"" },
         .{ .src = "{{ \"a\x01b\"|tojson }}", .want = "\"a\\u0001b\"" },
         .{ .src = "{{ [1,2,1,3]|unique|join(\",\") }}", .want = "1,2,3" },
         .{ .src = "{{ [\"a\",\"A\",\"b\"]|unique|join(\",\") }}", .want = "a,b" },
@@ -4975,4 +5032,49 @@ test "Renderer urlFor-style globals take kwargs" {
     const out = try renderer.renderToString(alloc, &ast, &ctx, null);
     defer alloc.free(out);
     try testing.expectEqualStrings("/user/7", out);
+}
+
+test "Renderer rejects deeply nested expressions and oversized string repeat" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    var ctx = try Context.init(alloc, .{});
+    defer ctx.deinit();
+    const renderer = Renderer{ .options = .{ .maxOutput = 1024 } };
+
+    // Deeply nested parentheses.
+    {
+        var src = std.ArrayList(u8).empty;
+        defer src.deinit(alloc);
+        try src.appendSlice(alloc, "{{ ");
+        for (0..80) |_| try src.append(alloc, '(');
+        try src.append(alloc, '1');
+        for (0..80) |_| try src.append(alloc, ')');
+        try src.appendSlice(alloc, " }}");
+        var parser = parserMod.Parser.init(alloc, "deep.html", src.items);
+        var ast = try parser.parse();
+        defer ast.deinit();
+        try testing.expectError(error.DepthLimitExceeded, renderer.renderToString(alloc, &ast, &ctx, null));
+    }
+
+    // String repetition exceeding maxOutput.
+    {
+        var parser = parserMod.Parser.init(alloc, "rep.html", "{{ \"abcdefgh\" * 10000 }}");
+        var ast = try parser.parse();
+        defer ast.deinit();
+        try testing.expectError(error.SizeLimitExceeded, renderer.renderToString(alloc, &ast, &ctx, null));
+    }
+
+    // Extreme range bounds must not overflow.
+    {
+        var parser = parserMod.Parser.init(alloc, "rng.html", "{{ range(-9223372036854775807, 9223372036854775807)|length }}");
+        var ast = try parser.parse();
+        defer ast.deinit();
+        try testing.expectError(error.SizeLimitExceeded, renderer.renderToString(alloc, &ast, &ctx, null));
+    }
+
+    // filterAbs on minInt(i64) returns error instead of panicking.
+    try testing.expectError(error.RenderError, filterAbs(alloc, .{ .integer = std.math.minInt(i64) }, &.{}, &.{}));
+
+    // filterFormat rejects excessive float precision safely.
+    try testing.expectError(error.RenderError, filterFormat(alloc, .{ .string = "%.100f" }, &.{.{ .float = 1.5 }}, &.{}));
 }

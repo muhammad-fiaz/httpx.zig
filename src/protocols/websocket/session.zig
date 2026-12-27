@@ -404,10 +404,29 @@ pub const Session = struct {
             }
 
             const payloadLen: usize = @intCast(header.payloadLen);
-            const payload = self.allocator.alloc(u8, payloadLen) catch return error.OutOfMemory;
+            // Grow incrementally in bounded chunks so a peer announcing a huge
+            // frame length without sending payload bytes cannot force an
+            // immediate multi-megabyte allocation (pre-parse alloc DoS).
+            const payload = if (payloadLen <= 64 * 1024) blk: {
+                const buf = self.allocator.alloc(u8, payloadLen) catch return error.OutOfMemory;
+                errdefer self.allocator.free(buf);
+                try self.readExact(buf);
+                break :blk buf;
+            } else blk: {
+                var acc = std.ArrayList(u8).empty;
+                errdefer acc.deinit(self.allocator);
+                var got: usize = 0;
+                var chunk: [64 * 1024]u8 = undefined;
+                while (got < payloadLen) {
+                    const want = @min(chunk.len, payloadLen - got);
+                    try self.readExact(chunk[0..want]);
+                    acc.appendSlice(self.allocator, chunk[0..want]) catch return error.OutOfMemory;
+                    got += want;
+                }
+                break :blk acc.toOwnedSlice(self.allocator) catch return error.OutOfMemory;
+            };
             var payloadOwned = true;
             defer if (payloadOwned) self.allocator.free(payload);
-            try self.readExact(payload);
             if (header.masked) frameMod.applyMask(payload, header.maskKey.?);
 
             switch (header.opcode) {
@@ -532,7 +551,7 @@ pub const Session = struct {
         var maskKey: ?[4]u8 = null;
         if (self.role == .client) {
             var key: [4]u8 = undefined;
-            self.io.random(&key);
+            self.io.randomSecure(&key) catch return error.IoError;
             maskKey = key;
         }
         const n = frameMod.buildFrameHeaderWithRsv(&header, fin, rsv1, opcode, payload.len, maskKey);

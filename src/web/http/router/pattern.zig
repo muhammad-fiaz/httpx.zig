@@ -145,6 +145,7 @@ pub const Pattern = struct {
             }
         }
         if (self.count == 0) {
+            if (pos >= buf.len) return error.TooManySegments;
             buf[pos] = '/';
             pos += 1;
         }

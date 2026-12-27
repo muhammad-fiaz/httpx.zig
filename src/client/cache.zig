@@ -621,12 +621,19 @@ pub const HttpCache = struct {
         const tmp = arena.allocator();
 
         self.mu.lock();
+        errdefer self.mu.unlock();
         const snapEntries = try tmp.alloc(SerializedEntry, self.entries.items.len);
         for (self.entries.items, 0..) |e, idx| {
             const hdrs = try tmp.alloc(SerializedHeader, e.headers.len);
-            for (e.headers, 0..) |h, hi| hdrs[hi] = .{ .name = h.name, .value = h.value };
+            for (e.headers, 0..) |h, hi| hdrs[hi] = .{
+                .name = try tmp.dupe(u8, h.name),
+                .value = try tmp.dupe(u8, h.value),
+            };
             const vhdrs = try tmp.alloc(SerializedHeader, e.varyHeaders.len);
-            for (e.varyHeaders, 0..) |vh, vi| vhdrs[vi] = .{ .name = vh.name, .value = vh.value };
+            for (e.varyHeaders, 0..) |vh, vi| vhdrs[vi] = .{
+                .name = try tmp.dupe(u8, vh.name),
+                .value = try tmp.dupe(u8, vh.value),
+            };
 
             const b64Len = std.base64.standard.Encoder.calcSize(e.body.len);
             const b64Buf = try tmp.alloc(u8, b64Len);

@@ -35,8 +35,8 @@ pub fn compress(allocator: Allocator, alg: Algorithm, rawCertBody: []const u8) !
     if (rawCertBody.len == 0 or rawCertBody.len > maxUncompressedCertLen) return error.InvalidCertificate;
     return switch (alg) {
         .zlib => compression.zlib.compress(allocator, rawCertBody) catch return error.CompressionFailed,
-        .brotli => compression.brotli.compress(allocator, rawCertBody) catch return error.CompressionFailed,
-        .zstd => compression.zstd.compress(allocator, rawCertBody) catch return error.CompressionFailed,
+        .brotli => compression.brotli.compress(allocator, rawCertBody, .{}) catch return error.CompressionFailed,
+        .zstd => compression.zstd.compress(allocator, rawCertBody, .{}) catch return error.CompressionFailed,
         _ => error.UnsupportedAlgorithm,
     };
 }

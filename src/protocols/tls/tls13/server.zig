@@ -233,6 +233,8 @@ pub const Server = struct {
         .clientAuth = z.withDefault(z.enumType(ClientAuthMode, .{}), .disabled),
         // PEM-encoded CA certificate(s) used to verify client certificates.
         .clientCaPem = z.optional(z.string(.{ .min = 1 })),
+        // Optional server-side TLS 1.2 session-ID resumption store.
+        .sessionStore = z.optional(typedSchema(*tls12Server.SessionStore)),
         // Optional ticket keys for session resumption across connections.
         .ticketKeys = z.optional(typedSchema(sessionMod.TicketKeys)),
         // Session-ticket lifetime in seconds. Defaults to `7200`.
@@ -309,6 +311,30 @@ pub const Server = struct {
             return if (self.tls12Conn != null) .tls12 else .tls13;
         }
 
+        /// Sends an encrypted TLS `close_notify` warning alert (RFC 8446 §6.1 / RFC 4217 §10)
+        /// without closing the underlying borrowed socket.
+        pub fn sendCloseNotify(self: *Connection) void {
+            if (self.tls12Conn) |*c| {
+                c.closeNotify();
+                return;
+            }
+            if (self.txSeq == std.math.maxInt(u64)) return;
+            const alertBytes = (handshakeMod.Alert{
+                .level = .warning,
+                .description = .closeNotify,
+            }).encode();
+            const encoded = recordMod.encodeRecord(
+                .alert,
+                &alertBytes,
+                self.txSeq,
+                self.appKeys.serverKeySlice(),
+                &self.appKeys.serverIv,
+                self.appKeys.cipher,
+            ) catch return;
+            self.txSeq += 1;
+            self.socket.writeAll(encoded.bytes[0..encoded.len]) catch return;
+        }
+
         /// Releases resources owned by this instance.
         pub fn deinit(self: *Connection) void {
             if (self.tls12Conn) |*c| {
@@ -324,27 +350,54 @@ pub const Server = struct {
             if (self.sni) |hostname| self.allocator.free(hostname);
         }
 
-        /// Encrypt and send application data.
+        /// Encrypt and send application data, coalescing multiple records into
+        /// `self.writeBuf` to minimize syscalls and avoid stack/copy overhead.
         pub fn writeAll(self: *Connection, plaintext: []const u8) Error!void {
             if (self.tls12Conn) |*c| {
                 c.writeAll(plaintext) catch |e| return mapTls12Err(e);
                 return;
             }
             var offset: usize = 0;
+            var outLen: usize = 0;
             while (offset < plaintext.len) {
                 const chunkLen = @min(plaintext.len - offset, recordMod.maxRecordPlaintext);
-                const encoded = try recordMod.encodeRecord(
-                    .application_data,
-                    plaintext[offset..][0..chunkLen],
-                    self.txSeq,
-                    self.appKeys.serverKeySlice(),
-                    &self.appKeys.serverIv,
-                    self.appKeys.cipher,
-                );
-                self.socket.writeAll(encoded.bytes[0..encoded.len]) catch return error.IoError;
+                const wireLen = 5 + chunkLen + 1 + self.appKeys.cipher.tagLen();
+                if (wireLen <= self.writeBuf.len) {
+                    if (outLen + wireLen > self.writeBuf.len) {
+                        self.socket.writeAll(self.writeBuf[0..outLen]) catch return error.IoError;
+                        outLen = 0;
+                    }
+                    const written = try recordMod.encodeRecordInto(
+                        self.writeBuf[outLen..],
+                        .application_data,
+                        plaintext[offset..][0..chunkLen],
+                        self.txSeq,
+                        self.appKeys.serverKeySlice(),
+                        &self.appKeys.serverIv,
+                        self.appKeys.cipher,
+                    );
+                    outLen += written;
+                } else {
+                    if (outLen > 0) {
+                        self.socket.writeAll(self.writeBuf[0..outLen]) catch return error.IoError;
+                        outLen = 0;
+                    }
+                    const encoded = try recordMod.encodeRecord(
+                        .application_data,
+                        plaintext[offset..][0..chunkLen],
+                        self.txSeq,
+                        self.appKeys.serverKeySlice(),
+                        &self.appKeys.serverIv,
+                        self.appKeys.cipher,
+                    );
+                    self.socket.writeAll(encoded.bytes[0..encoded.len]) catch return error.IoError;
+                }
                 if (self.txSeq == std.math.maxInt(u64)) return error.SequenceOverflow;
                 self.txSeq += 1;
                 offset += chunkLen;
+            }
+            if (outLen > 0) {
+                self.socket.writeAll(self.writeBuf[0..outLen]) catch return error.IoError;
             }
         }
 
@@ -440,7 +493,7 @@ pub const Server = struct {
                     },
                     .alert => {
                         if (result.plaintext.len != 2) return error.TlsRecordError;
-                        const alert = handshakeMod.Alert.decode(.{ result.plaintext[0], result.plaintext[1] });
+                        const alert = handshakeMod.Alert.decode(.{ result.plaintext[0], result.plaintext[1] }) catch return error.TlsRecordError;
                         if (alert.description == .closeNotify) return error.TlsCloseNotify;
                         return error.TlsFatalAlert;
                     },
@@ -610,6 +663,7 @@ pub const Server = struct {
                     .required => .required,
                 },
                 .clientCaPem = self.config.clientCaPem,
+                .sessionStore = self.config.sessionStore,
                 .ticketKeys = if (self.config.ticketKeys) |tk| .{
                     .current = tk.current,
                     .previous = tk.previous,
@@ -841,7 +895,8 @@ pub const Server = struct {
         }
 
         // Allocate read/write buffers for application records
-        const writeBuf = try a.alloc(u8, recordMod.maxRecordWire);
+        // Stay under 64 KiB (fits slab allocators) while batching up to 3 full records per send().
+        const writeBuf = try a.alloc(u8, 3 * (5 + recordMod.maxRecordPlaintext + 1 + 16));
         errdefer a.free(writeBuf);
         const readBufApp = try a.alloc(u8, recordMod.maxRecordWire);
         errdefer a.free(readBufApp);

@@ -3,6 +3,7 @@
 pub const alpn = @import("alpn.zig");
 pub const certCompress = @import("cert_compress.zig");
 pub const certificate = @import("certificate.zig");
+pub const crl = @import("crl.zig");
 pub const key = @import("key.zig");
 pub const keylog = @import("keylog.zig");
 pub const ocsp = @import("ocsp.zig");
@@ -23,6 +24,7 @@ test {
     _ = alpn;
     _ = certCompress;
     _ = certificate;
+    _ = crl;
     _ = key;
     _ = keylog;
     _ = ocsp;

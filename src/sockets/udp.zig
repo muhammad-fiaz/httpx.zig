@@ -90,7 +90,7 @@ pub const Socket = struct {
 
     /// Sends using the configured default destination.
     pub fn send(self: *Socket, data: []const u8) !void {
-        const d = self.defaultDest orelse error.NoDefaultDestination;
+        const d = self.defaultDest orelse return error.NoDefaultDestination;
         try self.sendTo(&d, data);
     }
 
@@ -272,4 +272,12 @@ test "udp receive timeout returns timeout or reports backend limitation" {
     } else {
         try std.testing.expectError(error.Timeout, timed);
     }
+}
+
+test "udp send returns NoDefaultDestination without defaultDest" {
+    var ctx = try @import("tcp.zig").IoContext.init(std.testing.allocator);
+    defer ctx.deinit();
+    var sock = try Socket.bind(ctx.io, 0);
+    defer sock.close();
+    try std.testing.expectError(error.NoDefaultDestination, sock.send("hi"));
 }

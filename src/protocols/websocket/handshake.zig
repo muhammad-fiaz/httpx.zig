@@ -92,18 +92,8 @@ fn validFieldValue(value: []const u8) bool {
 /// Builds a client handshake request head (without leading CRLF).
 /// Rejects invalid authorities, request targets, keys, and header lines so
 /// caller-supplied values cannot inject additional request lines.
-pub fn buildUpgradeRequest(
-    allocator: Allocator,
-    host: []const u8,
-    path: []const u8,
-    keyB64: []const u8,
-    extraHeaders: []const []const u8,
-) BuildError![]u8 {
-    return buildUpgradeRequestWithOptions(allocator, host, path, keyB64, .{ .extraHeaders = extraHeaders });
-}
-
 /// Builds a client handshake request with structured optional fields.
-pub fn buildUpgradeRequestWithOptions(
+pub fn buildUpgradeRequest(
     allocator: Allocator,
     host: []const u8,
     path: []const u8,
@@ -258,7 +248,7 @@ test "accept computation matches RFC example" {
 
 test "upgrade request contains required headers" {
     const a = std.testing.allocator;
-    const req = try buildUpgradeRequest(a, "srv.example.com", "/chat", "dGhlIHNhbXBsZSBub25jZQ==", &.{});
+    const req = try buildUpgradeRequest(a, "srv.example.com", "/chat", "dGhlIHNhbXBsZSBub25jZQ==", .{});
     defer a.free(req);
 
     try std.testing.expect(std.mem.indexOf(u8, req, "GET /chat HTTP/1.1\r\n") != null);
@@ -304,17 +294,17 @@ test "upgrade response cannot be spoofed by accept-like text in another field" {
 test "upgrade request rejects CRLF injection and reserved headers" {
     const a = std.testing.allocator;
     const key = "dGhlIHNhbXBsZSBub25jZQ==";
-    try std.testing.expectError(error.InvalidRequest, buildUpgradeRequest(a, "srv.example.com", "/chat", key, &.{"X-Test: ok\r\nInjected: yes"}));
-    try std.testing.expectError(error.InvalidRequest, buildUpgradeRequest(a, "srv.example.com", "/chat", key, &.{"Host: evil.example"}));
-    try std.testing.expectError(error.InvalidRequest, buildUpgradeRequest(a, "srv.example.com", "/chat", key, &.{"Sec-WebSocket-Key: bad"}));
-    try std.testing.expectError(error.InvalidRequest, buildUpgradeRequest(a, "srv.example.com", "/chat\r\nX: y", key, &.{}));
-    try std.testing.expectError(error.InvalidRequest, buildUpgradeRequest(a, "srv.example.com\r\nX: y", "/chat", key, &.{}));
-    try std.testing.expectError(error.InvalidRequest, buildUpgradeRequest(a, "srv.example.com", "/chat", "not-base64", &.{}));
+    try std.testing.expectError(error.InvalidRequest, buildUpgradeRequest(a, "srv.example.com", "/chat", key, .{ .extraHeaders = &.{"X-Test: ok\r\nInjected: yes"} }));
+    try std.testing.expectError(error.InvalidRequest, buildUpgradeRequest(a, "srv.example.com", "/chat", key, .{ .extraHeaders = &.{"Host: evil.example"} }));
+    try std.testing.expectError(error.InvalidRequest, buildUpgradeRequest(a, "srv.example.com", "/chat", key, .{ .extraHeaders = &.{"Sec-WebSocket-Key: bad"} }));
+    try std.testing.expectError(error.InvalidRequest, buildUpgradeRequest(a, "srv.example.com", "/chat\r\nX: y", key, .{}));
+    try std.testing.expectError(error.InvalidRequest, buildUpgradeRequest(a, "srv.example.com\r\nX: y", "/chat", key, .{}));
+    try std.testing.expectError(error.InvalidRequest, buildUpgradeRequest(a, "srv.example.com", "/chat", "not-base64", .{}));
 }
 
 test "upgrade request accepts valid extra headers" {
     const a = std.testing.allocator;
-    const req = try buildUpgradeRequest(a, "srv.example.com:8080", "/chat?x=1", "dGhlIHNhbXBsZSBub25jZQ==", &.{"X-Test: ok"});
+    const req = try buildUpgradeRequest(a, "srv.example.com:8080", "/chat?x=1", "dGhlIHNhbXBsZSBub25jZQ==", .{ .extraHeaders = &.{"X-Test: ok"} });
     defer a.free(req);
     try std.testing.expect(std.mem.indexOf(u8, req, "X-Test: ok\r\n") != null);
 }

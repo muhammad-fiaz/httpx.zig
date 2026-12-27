@@ -440,11 +440,18 @@ pub const Document = struct {
     /// prior handles are invalidated. Returns the number of changed ranges.
     pub fn incrementalUpdate(self: *Document, newSource: []const u8) !usize {
         const changed = try html.changedRanges(self.allocator, self.source, newSource);
+        // Build replacement arena & tree first so any parse/OOM error leaves
+        // `self` intact instead of dangling a deinitialized arena.
+        var newArena = std.heap.ArenaAllocator.init(self.allocator);
+        errdefer newArena.deinit();
+        const al = newArena.allocator();
+        const newTree = switch (self.kind) {
+            .xml => try xml.parse(al, newSource, .{}),
+            else => try html.parse(al, newSource, .{}),
+        };
         self.arena.deinit();
-        self.arena = std.heap.ArenaAllocator.init(self.allocator);
-        errdefer self.arena.deinit();
-        const al = self.arenaAllocator();
-        self.tree = try html.parse(al, newSource, .{});
+        self.arena = newArena;
+        self.tree = newTree;
         self.source = newSource;
         return changed;
     }

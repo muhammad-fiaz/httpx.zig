@@ -91,7 +91,7 @@ pub const Resolver = struct {
         const port = opts.port orelse self.config.port;
         const family = opts.family orelse self.config.family;
         const raw = lookupIoImpl(self.allocator, self.io, host, port) catch |err| switch (err) {
-            error.HostNotFound, error.NoAddresses => lookupImpl(self.allocator, host, port) catch return err,
+            error.HostNotFound, error.NoAddresses => lookupImpl(self.allocator, host, port) catch |fallbackErr| return fallbackErr,
             else => |e| return e,
         };
         if (family == .any) return raw;
@@ -152,7 +152,7 @@ fn lookupImpl(allocator: Allocator, host: []const u8, port: u16) Error![]address
         out.append(allocator, ip4) catch return error.OutOfMemory;
         return out.toOwnedSlice(allocator) catch error.OutOfMemory;
     }
-    return error.HostNotFound;
+    return error.ResolverUnsupported;
 }
 
 // Wire structs kept local so we don't depend on platform sockaddr exports.
@@ -302,7 +302,8 @@ fn lookupWindows(allocator: Allocator, host: []const u8, port: u16) Error![]addr
     const rc = ws2Ffi.GetAddrInfoW(@ptrCast(&hostWide), @ptrCast(&portWide), &hints, &result);
     if (rc != 0) {
         return switch (rc) {
-            11001, 11002 => error.HostNotFound, // WSAHOST_NOT_FOUND / TRY_AGAIN
+            11001 => error.HostNotFound, // WSAHOST_NOT_FOUND
+            11002 => error.TemporaryFailure, // WSATRY_AGAIN
             else => error.TemporaryFailure,
         };
     }
@@ -331,8 +332,15 @@ fn lookupPosix(allocator: Allocator, host: []const u8, port: u16) Error![]addres
 
     var hints = PosixHints{};
     var result: ?*PosixAddrinfo = null;
-    if (posixFfi.getaddrinfo(@ptrCast(&hostZ), @ptrCast(&portBuf), &hints, &result) != 0)
+    const rc = posixFfi.getaddrinfo(@ptrCast(&hostZ), @ptrCast(&portBuf), &hints, &result);
+    if (rc != 0) {
+        if (@hasDecl(std.c, "EAI")) {
+            const eai = std.c.EAI;
+            if (@hasDecl(eai, "AGAIN") and rc == @backingInt(eai.AGAIN)) return error.TemporaryFailure;
+            if (@hasDecl(eai, "MEMORY") and rc == @backingInt(eai.MEMORY)) return error.OutOfMemory;
+        }
         return error.HostNotFound;
+    }
     defer if (result) |r| posixFfi.freeaddrinfo(r);
 
     var out: std.ArrayList(addressMod.Address) = .empty;
