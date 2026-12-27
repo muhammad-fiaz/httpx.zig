@@ -1,5 +1,8 @@
 <div align="center">
-<img src="https://github.com/user-attachments/assets/ae3e1cc2-41f8-4326-b757-c9afcf6c8fea" alt="httpx.zig logo" width="400" />
+<img  height="200" alt="android-chrome-512x512" src="https://github.com/user-attachments/assets/3ffd4bcf-31e8-480f-b767-3a781baa1566" />
+    
+<h1>HTTPX.Zig</h1>
+
 
 <a href="https://muhammad-fiaz.github.io/httpx.zig/"><img src="https://img.shields.io/badge/docs-muhammad--fiaz.github.io-blue" alt="Documentation"></a>
 <a href="https://ziglang.org/"><img src="https://img.shields.io/badge/Zig-0.17.0-orange.svg?logo=zig" alt="Zig Version"></a>
