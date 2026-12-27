@@ -235,7 +235,7 @@ pub const Pool = struct {
         var current = self.threads.len + self.extraThreads.items.len;
         while (current < target) {
             self.extraThreads.ensureUnusedCapacity(self.allocator, 1) catch return;
-            const th = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, workerMain, .{ self, @as(u32, @intCast(current)) }) catch return;
+            const th = std.Thread.spawn(.{}, workerMain, .{ self, @as(u32, @intCast(current)) }) catch return;
             self.extraThreads.appendAssumeCapacity(th);
             current += 1;
         }
