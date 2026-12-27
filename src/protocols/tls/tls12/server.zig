@@ -75,6 +75,9 @@ pub const SessionStore = struct {
     pub fn put(self: *SessionStore, entry: CachedSession) void {
         self.mutex.lock();
         defer self.mutex.unlock();
+        if (self.entries[self.nextSlot]) |*old| {
+            std.crypto.secureZero(u8, &old.masterSecret);
+        }
         self.entries[self.nextSlot] = entry;
         self.nextSlot = (self.nextSlot + 1) % self.entries.len;
     }
@@ -562,6 +565,7 @@ pub fn acceptWithClientHello(
         defer allocator.free(cFinRec.fragment);
         if (cFinRec.ct != .handshake) return error.TlsHandshakeFailed;
         var plainBuf: [rec.maxPlaintext]u8 = undefined;
+        defer std.crypto.secureZero(u8, &plainBuf);
         const cFinPlain = rec.open(.handshake, cFinRec.fragment, 0, keys.clientKeySlice(), keys.clientIvSlice(), suite, &plainBuf) catch |e| return mapRecErr(e);
         if (cFinPlain.len != 16 or cFinPlain[0] != @backingInt(hs.HandshakeType.finished) or cFinPlain[3] != 12) {
             return error.TlsHandshakeFailed;
@@ -963,6 +967,7 @@ pub fn acceptWithClientHello(
     defer allocator.free(cFinRec.fragment);
     if (cFinRec.ct != .handshake) return error.TlsHandshakeFailed;
     var plainBuf: [rec.maxPlaintext]u8 = undefined;
+    defer std.crypto.secureZero(u8, &plainBuf);
     const cFinPlain = rec.open(.handshake, cFinRec.fragment, 0, keys.clientKeySlice(), keys.clientIvSlice(), suite, &plainBuf) catch |e| return mapRecErr(e);
     if (cFinPlain.len != 16 or cFinPlain[0] != @backingInt(hs.HandshakeType.finished) or cFinPlain[3] != 12) {
         return error.TlsHandshakeFailed;
