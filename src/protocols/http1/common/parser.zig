@@ -508,6 +508,10 @@ pub const ChunkedDecoder = struct {
 
     totalDecoded: u64 = 0,
 
+    /// Set when `InvalidChunkSize` is returned because a configured size limit
+    /// was exceeded (rather than malformed chunk framing).
+    limitExceeded: bool = false,
+
     /// Raw bytes consumed from the most recent decode() input. On
     /// error.Incomplete the caller drops this prefix, appends new data,
     /// and calls again (phrDecodeChunked-style).
@@ -698,13 +702,21 @@ pub const ChunkedDecoder = struct {
 
     fn endSizeLine(self: *ChunkedDecoder) ParseError!void {
         if (self.sizeDigits == 0) return ParseError.InvalidChunkSize;
-        if (self.sizeAcc > self.maxChunkSize) return ParseError.InvalidChunkSize;
+        if (self.sizeDigits > 16 or self.sizeAcc > self.maxChunkSize) {
+            self.limitExceeded = true;
+            return ParseError.InvalidChunkSize;
+        }
         // The limit applies to the decoded message, not each individual
         // chunk. Per-chunk checks alone let an attacker stream an unbounded
         // number of individually small chunks and exhaust memory downstream.
-        const projectedTotal = std.math.add(u64, self.totalDecoded, self.sizeAcc) catch
+        const projectedTotal = std.math.add(u64, self.totalDecoded, self.sizeAcc) catch {
+            self.limitExceeded = true;
             return ParseError.InvalidChunkSize;
-        if (projectedTotal > self.maxChunkSize) return ParseError.InvalidChunkSize;
+        };
+        if (projectedTotal > self.maxChunkSize) {
+            self.limitExceeded = true;
+            return ParseError.InvalidChunkSize;
+        }
         if (self.sizeAcc == 0) {
             self.state = .trailer;
         } else {
