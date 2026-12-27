@@ -34,6 +34,14 @@
 > [!TIP]
 > If you build with httpx.zig, make sure to give it a ⭐ star.
 
+<p align="center">
+  <img
+    src="https://github.com/user-attachments/assets/e1bf1b1c-ab9d-4d53-8e20-ec669ccca762"
+    alt="HTTPX.Zig v0.2.7 performance benchmarks"
+    width="600"
+  />
+</p>
+
 ---
 
 <details>
