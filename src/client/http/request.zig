@@ -1313,8 +1313,7 @@ const Http1StreamState = struct {
                         _ = self.chunkDecoder.decode(self.wire.items) catch |err| switch (err) {
                             error.Incomplete => {},
                             error.InvalidChunkSize => {
-                                const projected = std.math.add(u64, self.chunkDecoder.totalDecoded, self.chunkDecoder.sizeAcc) catch std.math.maxInt(u64);
-                                if (projected > self.maxBodySize) return Error.ResponseTooLarge;
+                                if (self.chunkDecoder.limitExceeded) return Error.ResponseTooLarge;
                                 return Error.MalformedResponse;
                             },
                             else => return Error.MalformedResponse,
@@ -2602,6 +2601,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                 .status = respHead.statusCode,
                 .requestMethod = if (method == .HEAD) "HEAD" else "",
                 .isHttp10 = respHead.minorVersion == 0,
+                .maxBody = std.math.maxInt(usize),
             }) catch return Error.MalformedResponse;
 
             const headers = a.alloc(Header, blkHeader.count) catch return Error.OutOfMemory;
@@ -3230,6 +3230,7 @@ fn readFullResponseWithOptions(
         .status = respHead.statusCode,
         .requestMethod = if (isHead) "HEAD" else "",
         .isHttp10 = respHead.minorVersion == 0,
+        .maxBody = std.math.maxInt(usize),
     }) catch return Error.MalformedResponse;
 
     var hasContentEncoding = false;
@@ -3481,7 +3482,10 @@ fn readChunkedResponseBody(
         _ = decoder.decode(wire.items) catch |err| switch (err) {
             error.Incomplete => {},
             error.OutOfMemory => return Error.OutOfMemory,
-            else => return Error.MalformedResponse,
+            else => {
+                if (decoder.limitExceeded) return Error.ResponseTooLarge;
+                return Error.MalformedResponse;
+            },
         };
         if (decoder.isDone()) {
             for (parsedTrailers.items) |field| {

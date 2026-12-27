@@ -2977,6 +2977,10 @@ pub const Server = struct {
         var upgradeInitial: []const u8 = "";
         const framing = parserMod.framingFull(fields[0..blk.count], .{
             .isHttp10 = reqHead.minorVersion == 0,
+            // Defer Content-Length enforcement to cfg.maxBody below so values
+            // above the parser's 64 MiB default return 413 (or are accepted
+            // when cfg.maxBody allows them).
+            .maxBody = std.math.maxInt(usize),
         }) catch {
             _ = sendSimpleError(conn, 400, "invalid message framing") catch 0;
             return false;
@@ -3044,7 +3048,14 @@ pub const Server = struct {
                     while (true) {
                         _ = dec.decode(raw.items) catch |e| switch (e) {
                             error.Incomplete => 0,
-                            else => return false,
+                            else => {
+                                if (dec.limitExceeded) {
+                                    _ = sendSimpleError(conn, 413, "payload too large") catch 0;
+                                } else {
+                                    _ = sendSimpleError(conn, 400, "invalid chunked encoding") catch 0;
+                                }
+                                return false;
+                            },
                         };
                         if (dec.totalDecoded > self.cfg.maxBody) {
                             _ = sendSimpleError(conn, 413, "payload too large") catch 0;
@@ -5599,6 +5610,60 @@ test "Expect: 100-continue with oversized Content-Length returns 413 without 100
     try std.testing.expect(std.mem.indexOf(u8, resp, "100 Continue") == null);
     try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 413"));
     srv.requestShutdown();
+}
+
+test "HTTP/1.1 body limits return 413 for oversized and 400 for malformed chunked framing" {
+    if (builtin.single_threaded) return;
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    var srv = try Server.init(a, ctx.io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .maxBody = 16,
+        .limits = .{ .maxConnections = 4 },
+    });
+    defer srv.deinit();
+    try srv.router.post("/upload", echoRawHandler, .{});
+
+    const Runner = struct {
+        fn run(s: *Server) void {
+            s.run();
+        }
+        fn sendAndRead(io: std.Io, port: u16, req: []const u8, buf: []u8) ![]const u8 {
+            var client = try tcp.connect(io, "127.0.0.1", port);
+            defer client.close();
+            try client.writeAll(req);
+            var total: usize = 0;
+            while (total < buf.len) {
+                const n = client.read(buf[total..]) catch break;
+                if (n == 0) break;
+                total += n;
+            }
+            return buf[0..total];
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Runner.run, .{&srv});
+    defer t.join();
+    defer srv.requestShutdown();
+
+    var buf: [512]u8 = undefined;
+    // Content-Length above parser's 64 MiB default and above cfg.maxBody -> 413.
+    const rCl = try Runner.sendAndRead(ctx.io, srv.localPort(), "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 67108865\r\nConnection: close\r\n\r\n", &buf);
+    try std.testing.expect(std.mem.startsWith(u8, rCl, "HTTP/1.1 413"));
+
+    // Chunked body over cfg.maxBody -> 413.
+    const rChunkOver = try Runner.sendAndRead(ctx.io, srv.localPort(), "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n11\r\n0123456789abcdef0\r\n0\r\n\r\n", &buf);
+    try std.testing.expect(std.mem.startsWith(u8, rChunkOver, "HTTP/1.1 413"));
+
+    // Chunk size > 16 hex digits -> 413 (RFC 9112 §7.1 has no length limit).
+    const rChunkDigits = try Runner.sendAndRead(ctx.io, srv.localPort(), "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n10000000000000000\r\n\r\n", &buf);
+    try std.testing.expect(std.mem.startsWith(u8, rChunkDigits, "HTTP/1.1 413"));
+
+    // Malformed chunked framing -> 400.
+    const rMalformed = try Runner.sendAndRead(ctx.io, srv.localPort(), "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nZZ\r\n\r\n", &buf);
+    try std.testing.expect(std.mem.startsWith(u8, rMalformed, "HTTP/1.1 400"));
 }
 
 test "idle keep-alive connections beyond default workers do not starve new requests" {

@@ -744,12 +744,6 @@ pub const Schema = struct {
         }
 
         if (fieldDef == null) {
-            // Check if parent is a JSON object with this key
-            if (parentVal) |pv| {
-                if (pv == .object) {
-                    if (pv.object.get(field.name)) |v| return v;
-                }
-            }
             return .null;
         }
 

@@ -255,7 +255,14 @@ pub const Encoder = struct {
         if (self.options.boundary) |value| return value;
         if (self.hasGeneratedBoundary) return &self.generatedBoundary;
         self.hasGeneratedBoundary = true;
-        return generateBoundary(&self.generatedBoundary);
+        var raw: [16]u8 = undefined;
+        if (self.io.randomSecure(&raw)) |_| {
+            const hex = std.fmt.bytesToHex(raw, .lower);
+            @memcpy(&self.generatedBoundary, &hex);
+            return &self.generatedBoundary;
+        } else |_| {
+            return generateBoundary(&self.generatedBoundary);
+        }
     }
 
     /// Writes the encoder content type into `buf` and returns it.
