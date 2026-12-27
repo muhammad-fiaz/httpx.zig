@@ -2602,6 +2602,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                 .status = respHead.statusCode,
                 .requestMethod = if (method == .HEAD) "HEAD" else "",
                 .isHttp10 = respHead.minorVersion == 0,
+                .maxBody = std.math.maxInt(usize),
             }) catch return Error.MalformedResponse;
 
             const headers = a.alloc(Header, blkHeader.count) catch return Error.OutOfMemory;
@@ -3230,6 +3231,7 @@ fn readFullResponseWithOptions(
         .status = respHead.statusCode,
         .requestMethod = if (isHead) "HEAD" else "",
         .isHttp10 = respHead.minorVersion == 0,
+        .maxBody = std.math.maxInt(usize),
     }) catch return Error.MalformedResponse;
 
     var hasContentEncoding = false;
