@@ -61,6 +61,7 @@ pub const TrustStore = struct {
     pub fn loadSystemTrust(self: *TrustStore) TlsError!void {
         self.lock.lock(self.io) catch return TlsError.IoError;
         defer self.lock.unlock(self.io);
+        if (self.mode == .customOnly or self.mode == .selfSigned or self.mode == .none) return;
         if (self.loadedSystem) return;
         const now = std.Io.Clock.real.now(self.io);
         self.bundle.rescan(self.allocator, self.io, now) catch return TlsError.TlsCaUnavailable;
@@ -71,6 +72,7 @@ pub const TrustStore = struct {
     /// Follows `Bundle.parseCert` semantics: the bytes are appended to the
     /// bundle store and indexed by subject (expired anchors are skipped).
     pub fn addCertDer(self: *TrustStore, derBytes: []const u8) TlsError!void {
+        if (self.mode == .systemOnly) return TlsError.InvalidCertificate;
         const certMod = @import("certificate.zig");
         if (!certMod.checkDerStructure(derBytes)) return TlsError.InvalidCertificate;
         self.lock.lock(self.io) catch return TlsError.IoError;
@@ -127,7 +129,9 @@ pub const TrustStore = struct {
     }
 
     /// Returns the number of trusted root CA certificates currently in the store.
-    pub fn count(self: *const TrustStore) usize {
+    pub fn count(self: *TrustStore) usize {
+        self.lock.lockShared(self.io) catch return 0;
+        defer self.lock.unlockShared(self.io);
         return self.bundle.map.count();
     }
 };

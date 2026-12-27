@@ -221,9 +221,20 @@ pub const Endpoint = struct {
         };
     }
 
+    /// Promotes `candidatePeer` to the active peer path once the connection
+    /// completes authenticated `PATH_CHALLENGE`/`PATH_RESPONSE` validation
+    /// (RFC 9000 §8.2 & §9). Returns `false` if unvalidated or no candidate exists.
+    pub fn promoteCandidatePeer(self: *Endpoint) bool {
+        const cand = self.candidatePeer orelse return false;
+        if (!self.conn.isPathValidated()) return false;
+        self.peer = cand;
+        self.candidatePeer = null;
+        return true;
+    }
+
     /// Processes one datagram from a source address. Datagrams from a new
-    /// address are not allowed to replace the active route until migration
-    /// promotion is wired to authenticated PATH_RESPONSE handling.
+    /// address are held in `candidatePeer` and never replace `peer` until
+    /// `promoteCandidatePeer()` observes completed path validation.
     pub fn receiveFrom(self: *Endpoint, data: []const u8, from: std.Io.net.IpAddress, nowMs: u64) !bool {
         if (self.peer) |active| {
             if (!active.eql(&from)) {

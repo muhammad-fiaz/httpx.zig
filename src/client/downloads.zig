@@ -98,6 +98,7 @@ pub const DownloadError = error{
     ProtocolViolation,
     OutOfMemory,
     UnexpectedEof,
+    Unsupported,
 };
 
 fn validateOptions(comptime Schema: type, options: anytype) DownloadError!void {
@@ -668,7 +669,8 @@ pub fn verifyFile(path: []const u8, opts: VerifyOptions) DownloadError!void {
         return;
     }
 
-    if (comptime builtin.cpu.arch == .wasm32) return;
+    // Never report success without verifying requested checksums.
+    if (comptime builtin.cpu.arch == .wasm32) return DownloadError.Unsupported;
     var threaded: std.Io.Threaded = .init_single_threaded;
     const io = threaded.io();
     const file = FileOps.openRead(io, path) orelse return DownloadError.FileReadFailed;

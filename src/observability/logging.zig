@@ -25,9 +25,18 @@
 //!   - RFC 5424 — The Syslog Protocol (severity levels mapping)
 
 const std = @import("std");
+const builtin = @import("builtin");
 const z = @import("zigantic");
-const sync = @import("../common/sync.zig");
 const tint = @import("tint");
+
+/// Compile-time floor below which `Logger.log` / `isComptimeEnabled` strip
+/// formatting and dispatch completely.
+pub const comptimeMinLevel: Level = if (builtin.mode == .fast) .info else .trace;
+
+/// Returns `true` at comptime when `level` passes `comptimeMinLevel`.
+pub fn isComptimeEnabled(comptime level: Level) bool {
+    return @backingInt(level) >= @backingInt(comptimeMinLevel);
+}
 
 // Levels
 
@@ -131,6 +140,10 @@ pub const ServerEvent = struct {
     bytesOut: usize = 0,
     /// Optional human-readable message for diagnostic context.
     message: []const u8 = "",
+    /// Monotonic request identifier (0 when not applicable).
+    requestId: u64 = 0,
+    /// Monotonic connection identifier (0 when not applicable).
+    connectionId: u64 = 0,
 
     /// Convenience accessor — same as `event.method`.
     pub fn methodName(self: ServerEvent) []const u8 {
@@ -159,6 +172,19 @@ pub const ServerEvent = struct {
 ///
 /// HTTPX does not print anything itself — the callback owns output.
 pub const ServerEventCallback = *const fn (event: ServerEvent) void;
+
+/// Context-carrying server event handler (avoids global/threadlocal state).
+pub const ServerEventHandler = struct {
+    /// Caller-owned opaque context borrowed for the lifetime of the server.
+    ctx: ?*anyopaque = null,
+    /// Callback invoked synchronously for each emitted `ServerEvent`.
+    onEvent: *const fn (ctx: ?*anyopaque, event: ServerEvent) void,
+
+    /// Delivers `event` to this handler.
+    pub fn emit(self: ServerEventHandler, event: ServerEvent) void {
+        self.onEvent(self.ctx, event);
+    }
+};
 
 // Client-Side Structured Events
 
@@ -214,6 +240,10 @@ pub const ClientEvent = struct {
     bytesReceived: usize = 0,
     /// Optional human-readable message for diagnostic context.
     message: []const u8 = "",
+    /// Monotonic request identifier (0 when not applicable).
+    requestId: u64 = 0,
+    /// Monotonic connection identifier (0 when not applicable).
+    connectionId: u64 = 0,
 
     /// Convenience accessor — same as `event.method`.
     pub fn methodName(self: ClientEvent) []const u8 {
@@ -240,6 +270,109 @@ pub const ClientEvent = struct {
 /// }
 /// ```
 pub const ClientEventCallback = *const fn (event: ClientEvent) void;
+
+/// Context-carrying client event handler (avoids global/threadlocal state).
+pub const ClientEventHandler = struct {
+    /// Caller-owned opaque context borrowed for the lifetime of the client.
+    ctx: ?*anyopaque = null,
+    /// Callback invoked synchronously for each emitted `ClientEvent`.
+    onEvent: *const fn (ctx: ?*anyopaque, event: ClientEvent) void,
+
+    /// Delivers `event` to this handler.
+    pub fn emit(self: ClientEventHandler, event: ClientEvent) void {
+        self.onEvent(self.ctx, event);
+    }
+};
+
+/// Formats a `ServerEvent` safely (control-char escaped, optional ANSI via `tint`).
+pub fn writeServerEvent(w: *std.Io.Writer, event: ServerEvent, color: bool) std.Io.Writer.Error!void {
+    if (color) try w.writeAll(event.level.colorCode().slice());
+    try w.writeAll(event.level.label());
+    if (color) try w.writeAll(tint.ansi.reset.all);
+    try w.writeAll(" [server:");
+    try writeSanitized(w, @tagName(event.kind));
+    try w.writeAll("]");
+    if (event.connectionId != 0) try w.print(" conn={d}", .{event.connectionId});
+    if (event.requestId != 0) try w.print(" req={d}", .{event.requestId});
+    if (event.method.len > 0) {
+        try w.writeAll(" ");
+        try writeSanitized(w, event.method);
+    }
+    if (event.path.len > 0) {
+        try w.writeAll(" ");
+        try writeSanitized(w, event.path);
+    }
+    if (event.status != 0) try w.print(" status={d}", .{event.status});
+    if (event.durationMs != 0) try w.print(" ms={d}", .{event.durationMs});
+    if (event.bytesIn != 0) try w.print(" in={d}", .{event.bytesIn});
+    if (event.bytesOut != 0) try w.print(" out={d}", .{event.bytesOut});
+    if (event.message.len > 0) {
+        try w.writeAll(" msg=");
+        try writeSanitized(w, event.message);
+    }
+    try w.writeAll("\n");
+}
+
+/// Formats a `ClientEvent` safely (URL redacted, control-char escaped, optional ANSI via `tint`).
+pub fn writeClientEvent(w: *std.Io.Writer, event: ClientEvent, color: bool) std.Io.Writer.Error!void {
+    if (color) try w.writeAll(event.level.colorCode().slice());
+    try w.writeAll(event.level.label());
+    if (color) try w.writeAll(tint.ansi.reset.all);
+    try w.writeAll(" [client:");
+    try writeSanitized(w, @tagName(event.kind));
+    try w.writeAll("]");
+    if (event.connectionId != 0) try w.print(" conn={d}", .{event.connectionId});
+    if (event.requestId != 0) try w.print(" req={d}", .{event.requestId});
+    if (event.method.len > 0) {
+        try w.writeAll(" ");
+        try writeSanitized(w, event.method);
+    }
+    if (event.url.len > 0) {
+        var urlBuf: [512]u8 = undefined;
+        try w.writeAll(" ");
+        try writeSanitized(w, redactUrl(event.url, &urlBuf));
+    }
+    if (event.status != 0) try w.print(" status={d}", .{event.status});
+    if (event.durationMs != 0) try w.print(" ms={d}", .{event.durationMs});
+    if (event.bytesSent != 0) try w.print(" sent={d}", .{event.bytesSent});
+    if (event.bytesReceived != 0) try w.print(" recv={d}", .{event.bytesReceived});
+    if (event.message.len > 0) {
+        try w.writeAll(" msg=");
+        try writeSanitized(w, event.message);
+    }
+    try w.writeAll("\n");
+}
+
+/// Returns `true` when `NO_COLOR` is set to a non-empty value in the process environment.
+pub fn noColorSet() bool {
+    if (comptime builtin.os.tag == .wasi or builtin.cpu.arch == .wasm32) return true;
+    const raw = std.c.getenv("NO_COLOR") orelse return false;
+    return raw[0] != 0;
+}
+
+/// Built-in default stderr logger for `ServerEvent` (honors TTY and `NO_COLOR`).
+pub fn defaultServerLog(io: std.Io, mode: ColorMode, event: ServerEvent) void {
+    if (comptime builtin.cpu.arch == .wasm32) return;
+    const stderr = std.Io.File.stderr();
+    const isTty = stderr.isTty(io) catch false;
+    const color = resolveColor(mode, isTty, noColorSet());
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    writeServerEvent(&w, event, color) catch {};
+    stderr.writeStreamingAll(io, w.buffered()) catch {};
+}
+
+/// Built-in default stderr logger for `ClientEvent` (honors TTY and `NO_COLOR`).
+pub fn defaultClientLog(io: std.Io, mode: ColorMode, event: ClientEvent) void {
+    if (comptime builtin.cpu.arch == .wasm32) return;
+    const stderr = std.Io.File.stderr();
+    const isTty = stderr.isTty(io) catch false;
+    const color = resolveColor(mode, isTty, noColorSet());
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    writeClientEvent(&w, event, color) catch {};
+    stderr.writeStreamingAll(io, w.buffered()) catch {};
+}
 
 // Low-level Logger / Sink (application adapter helpers)
 //
@@ -373,14 +506,20 @@ pub const Logger = struct {
     }
 
     /// Formats and emits a log record at `level` when enabled.
-    pub fn log(self: *const Logger, level: Level, comptime component: []const u8, comptime fmt: []const u8, args: anytype) void {
+    /// Zero formatting or allocation runs when disabled at comptime or runtime.
+    pub fn log(self: *const Logger, comptime level: Level, comptime component: []const u8, comptime fmt: []const u8, args: anytype) void {
+        if (comptime !isComptimeEnabled(level)) return;
         if (!self.enabled) return;
         if (@backingInt(level) < @backingInt(self.minLevel)) return;
 
         var buf: [1024]u8 = undefined;
         var fbs = std.Io.Writer.fixed(&buf);
-        fbs.print(fmt, args) catch {};
-        const message = trimIncompleteUtf8(fbs.buffered());
+        const truncMarker = "...[truncated]";
+        var truncated = false;
+        fbs.print(fmt, args) catch {
+            truncated = true;
+        };
+        const message = finalizeMessage(&buf, fbs.end, truncated, truncMarker);
         self.sink.deliver(.{
             .level = level,
             .component = component,
@@ -389,25 +528,40 @@ pub const Logger = struct {
     }
 
     /// Log with structured fields appended after the message.
-    pub fn logFields(self: *const Logger, level: Level, comptime component: []const u8, fields: []const Field, comptime fmt: []const u8, args: anytype) void {
+    pub fn logFields(self: *const Logger, comptime level: Level, comptime component: []const u8, fields: []const Field, comptime fmt: []const u8, args: anytype) void {
+        if (comptime !isComptimeEnabled(level)) return;
         if (!self.enabled) return;
         if (@backingInt(level) < @backingInt(self.minLevel)) return;
 
         var buf: [1024]u8 = undefined;
         var fbs = std.Io.Writer.fixed(&buf);
-        fbs.print(fmt, args) catch {};
-        for (fields) |f| {
-            fbs.print(" {s}={s}", .{ f.name, f.value }) catch break;
+        const truncMarker = "...[truncated]";
+        var truncated = false;
+        fbs.print(fmt, args) catch {
+            truncated = true;
+        };
+        if (!truncated) {
+            for (fields) |f| {
+                fbs.print(" {s}={s}", .{ f.name, f.value }) catch {
+                    truncated = true;
+                    break;
+                };
+            }
         }
         self.sink.deliver(.{
             .level = level,
             .component = component,
-            .message = trimIncompleteUtf8(ffs(&fbs)),
+            .message = finalizeMessage(&buf, fbs.end, truncated, truncMarker),
         });
     }
 
-    fn ffs(w: *std.Io.Writer) []const u8 {
-        return w.buffered();
+    fn finalizeMessage(buf: *[1024]u8, used: usize, truncated: bool, marker: []const u8) []const u8 {
+        if (!truncated) return trimIncompleteUtf8(buf[0..used]);
+        const maxKeep = if (used > buf.len - marker.len) buf.len - marker.len else used;
+        const clean = trimIncompleteUtf8(buf[0..maxKeep]);
+        const start = clean.len;
+        @memcpy(buf[start .. start + marker.len], marker);
+        return buf[0 .. start + marker.len];
     }
 };
 
@@ -417,15 +571,28 @@ fn noopLog(_: *anyopaque, _: Record) void {}
 // Application-use helper: writes "[LABEL] [component] message" to any writer.
 
 /// Log sink that writes formatted records to a writer.
+///
+/// Reentrancy-safe: a thread already inside `logImpl` drops nested calls
+/// instead of deadlocking. Uses `std.Io.Mutex` when initialized via `initWithIo`
+/// so slow writers never busy-wait a CPU core.
 pub const WriterSink = struct {
     w: *std.Io.Writer,
-    /// Lock protecting shared mutable state.
-    mu: sync.Spinlock = .{},
+    io: ?std.Io = null,
+    ioMu: std.Io.Mutex = .init,
     color: bool = false,
+    /// Fallback atomic guard when no `std.Io` was supplied to `init`.
+    busy: std.atomic.Value(bool) = .init(false),
+
+    threadlocal var inWrite: bool = false;
 
     /// Creates a new `WriterSink` from `w` and `color`.
     pub fn init(w: *std.Io.Writer, color: bool) WriterSink {
         return .{ .w = w, .color = color };
+    }
+
+    /// Creates a blocking-mutex-backed `WriterSink` suitable for slow writers.
+    pub fn initWithIo(io: std.Io, w: *std.Io.Writer, color: bool) WriterSink {
+        return .{ .w = w, .io = io, .color = color };
     }
 
     /// Returns a `Sink` that writes into this writer sink.
@@ -435,8 +602,23 @@ pub const WriterSink = struct {
 
     fn logImpl(ptr: *anyopaque, record: Record) void {
         const self: *WriterSink = @ptrCast(@alignCast(ptr));
-        self.mu.lock();
-        defer self.mu.unlock();
+        // Prevent same-thread reentrant logging from deadlocking.
+        if (inWrite) return;
+        inWrite = true;
+        defer inWrite = false;
+
+        if (self.io) |io| {
+            self.ioMu.lockUncancelable(io);
+            defer self.ioMu.unlock(io);
+            self.writeRecord(record);
+            return;
+        }
+        if (self.busy.cmpxchgStrong(false, true, .acq_rel, .monotonic) != null) return;
+        defer self.busy.store(false, .release);
+        self.writeRecord(record);
+    }
+
+    fn writeRecord(self: *WriterSink, record: Record) void {
         const w = self.w;
         if (self.color) w.writeAll(record.level.colorCode().slice()) catch return;
         w.writeAll(record.level.label()) catch return;
@@ -461,20 +643,99 @@ pub const WriterSink = struct {
 /// Use this in callbacks to filter sensitive data before printing.
 pub fn isSensitiveHeader(name: []const u8) bool {
     const sensitive = [_][]const u8{
-        "authorization",      "proxy-authorization",  "x-forwarded-authorization",
-        "authentication",     "cookie",               "set-cookie",
-        "x-api-key",          "api-key",              "private-key",
-        "session-token",      "access-token",         "refresh-token",
-        "id-token",           "x-auth-token",         "x-access-token",
-        "x-refresh-token",    "x-session-id",         "x-csrf-token",
-        "x-xsrf-token",       "csrf-token",           "x-secret",
-        "x-internal-token",   "x-amz-security-token", "www-authenticate",
-        "proxy-authenticate",
+        "authorization",     "proxy-authorization",  "x-forwarded-authorization",
+        "proxy-auth",        "authentication",       "cookie",
+        "cookie2",           "set-cookie",           "set-cookie2",
+        "sec-websocket-key", "sec-websocket-accept", "x-api-key",
+        "api-key",           "private-key",          "session-token",
+        "access-token",      "refresh-token",        "id-token",
+        "x-auth-token",      "x-access-token",       "x-refresh-token",
+        "x-session-id",      "x-csrf-token",         "x-csrf",
+        "x-xsrf-token",      "x-xsrf",               "csrf-token",
+        "x-secret",          "x-internal-token",     "x-amz-security-token",
+        "www-authenticate",  "proxy-authenticate",
     };
     for (sensitive) |s| {
         if (std.ascii.eqlIgnoreCase(name, s)) return true;
     }
     return false;
+}
+
+/// Returns true for query parameter names that commonly carry credentials or tokens.
+pub fn isSensitiveQueryParam(name: []const u8) bool {
+    const sensitive = [_][]const u8{
+        "token",                "access_token",    "refresh_token",
+        "id_token",             "api_key",         "apikey",
+        "key",                  "secret",          "password",
+        "passwd",               "code",            "sig",
+        "signature",            "x-amz-signature", "x-amz-credential",
+        "x-amz-security-token",
+    };
+    for (sensitive) |s| {
+        if (std.ascii.eqlIgnoreCase(name, s)) return true;
+    }
+    return false;
+}
+
+/// Redacts `userinfo@` and sensitive query parameter values from `url` into `buf`.
+/// Returns the redacted slice (or `url` unchanged if it has nothing to redact
+/// and fits safely). Truncates cleanly with `"...[truncated]"` if `buf` is short.
+pub fn redactUrl(url: []const u8, buf: []u8) []const u8 {
+    if (buf.len == 0) return "";
+    var w = std.Io.Writer.fixed(buf);
+    var rest = url;
+    if (std.mem.indexOf(u8, rest, "://")) |schemeEnd| {
+        w.writeAll(rest[0 .. schemeEnd + 3]) catch return truncSlice(buf, w.end);
+        rest = rest[schemeEnd + 3 ..];
+    }
+    const authEnd = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
+    const auth = rest[0..authEnd];
+    if (std.mem.lastIndexOfScalar(u8, auth, '@')) |at| {
+        w.writeAll("[REDACTED]@") catch return truncSlice(buf, w.end);
+        w.writeAll(auth[at + 1 ..]) catch return truncSlice(buf, w.end);
+    } else {
+        w.writeAll(auth) catch return truncSlice(buf, w.end);
+    }
+    rest = rest[authEnd..];
+
+    const qIdx = std.mem.indexOfScalar(u8, rest, '?') orelse {
+        w.writeAll(rest) catch return truncSlice(buf, w.end);
+        return w.buffered();
+    };
+    w.writeAll(rest[0 .. qIdx + 1]) catch return truncSlice(buf, w.end);
+    const afterQ = rest[qIdx + 1 ..];
+    const fragIdx = std.mem.indexOfScalar(u8, afterQ, '#');
+    const query = if (fragIdx) |fi| afterQ[0..fi] else afterQ;
+    const frag = if (fragIdx) |fi| afterQ[fi..] else "";
+
+    var it = std.mem.splitScalar(u8, query, '&');
+    var first = true;
+    while (it.next()) |pair| {
+        if (!first) w.writeByte('&') catch return truncSlice(buf, w.end);
+        first = false;
+        if (std.mem.indexOfScalar(u8, pair, '=')) |eq| {
+            const k = pair[0..eq];
+            w.writeAll(k) catch return truncSlice(buf, w.end);
+            w.writeByte('=') catch return truncSlice(buf, w.end);
+            if (isSensitiveQueryParam(k)) {
+                w.writeAll("[REDACTED]") catch return truncSlice(buf, w.end);
+            } else {
+                w.writeAll(pair[eq + 1 ..]) catch return truncSlice(buf, w.end);
+            }
+        } else {
+            w.writeAll(pair) catch return truncSlice(buf, w.end);
+        }
+    }
+    w.writeAll(frag) catch return truncSlice(buf, w.end);
+    return w.buffered();
+}
+
+fn truncSlice(buf: []u8, used: usize) []const u8 {
+    const marker = "...[truncated]";
+    if (buf.len <= marker.len) return buf[0..@min(used, buf.len)];
+    const keep = @min(used, buf.len - marker.len);
+    @memcpy(buf[keep .. keep + marker.len], marker);
+    return buf[0 .. keep + marker.len];
 }
 
 // Tests
@@ -651,4 +912,48 @@ test "null callback produces no overhead path" {
         cb(.{ .kind = .requestCompleted, .level = .info });
     }
     try std.testing.expect(!called);
+}
+
+test "redactUrl strips userinfo and sensitive query params" {
+    var buf: [256]u8 = undefined;
+    const out = redactUrl("https://alice:hunter2@api.example.com/v1?page=2&token=secret123&api_key=abc#frag", &buf);
+    try std.testing.expectEqualStrings("https://[REDACTED]@api.example.com/v1?page=2&token=[REDACTED]&api_key=[REDACTED]#frag", out);
+    try std.testing.expect(isSensitiveHeader("cookie2"));
+    try std.testing.expect(isSensitiveHeader("Sec-WebSocket-Key"));
+    try std.testing.expect(isSensitiveHeader("Proxy-Auth"));
+    try std.testing.expect(isSensitiveHeader("X-XSRF"));
+}
+
+test "Logger truncates long messages with explicit marker and avoids reentrant deadlock" {
+    var buf: [1200]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var ws = WriterSink.init(&w, false);
+    const l = Logger.writer(&ws, .info, true);
+    const big: [1100]u8 = @splat('x');
+    l.log(.info, "test", "{s}", .{&big});
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "...[truncated]") != null);
+
+    // Reentrant invocation on the same thread must drop cleanly instead of deadlocking.
+    WriterSink.inWrite = true;
+    defer WriterSink.inWrite = false;
+    const before = w.end;
+    ws.sink().deliver(.{ .level = .warn, .component = "re", .message = "nested" });
+    try std.testing.expectEqual(before, w.end);
+}
+
+test "ServerEventHandler passes caller context without globals" {
+    const State = struct {
+        count: usize = 0,
+        lastConn: u64 = 0,
+        fn onEv(ctx: ?*anyopaque, ev: ServerEvent) void {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            s.count += 1;
+            s.lastConn = ev.connectionId;
+        }
+    };
+    var st = State{};
+    const handler = ServerEventHandler{ .ctx = &st, .onEvent = State.onEv };
+    handler.emit(.{ .kind = .requestCompleted, .level = .info, .connectionId = 42, .requestId = 7 });
+    try std.testing.expectEqual(@as(usize, 1), st.count);
+    try std.testing.expectEqual(@as(u64, 42), st.lastConn);
 }

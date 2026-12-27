@@ -19,5 +19,6 @@ pub const Metrics = metrics.Registry;
 
 test {
     _ = metrics;
+    _ = logging;
     _ = trace;
 }

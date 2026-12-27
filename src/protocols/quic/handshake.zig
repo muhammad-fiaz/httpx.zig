@@ -10,9 +10,9 @@
 //! Deliberate scope (documented, not hidden):
 //!   * PSK resumption and 0-RTT are supported through the TLS engine's
 //!     session tickets; early data is gated by the configured policy.
-//!   * No HelloRetryRequest handling: our client always offers an x25519
-//!     share, so a conforming server never needs to retry. A foreign HRR
-//!     surfaces as a handshake timeout, never silent corruption.
+//!   * HelloRetryRequest handling: when a server requests a retry group,
+//!     the client replays a second ClientHello with the requested share
+//!     and spliced message_hash transcript (RFC 8446 Section 4.1.4).
 //!   * Transport parameters (`quicTransportParameters`, ext 57) are
 //!     exchanged in ClientHello/EncryptedExtensions and applied to
 //!     flow-control windows, stream limits, and connection IDs; absent
@@ -22,8 +22,8 @@
 //!     version-independent.
 //!   * ACK tracking, PTO/loss recovery, and NewReno congestion control
 //!     live in `connection.zig`, `loss.zig`, and
-//!     `congestion.zig`; key updates are handled there, connection
-//!     migration is not wired yet.
+//!     `congestion.zig`; key updates and path-validation promotion
+//!     (`Endpoint.promoteCandidatePeer`) are wired there.
 //!
 //! Thread-safety: thread-confined per connection (one Handshake per side).
 
@@ -371,6 +371,21 @@ pub const Handshake = struct {
             switch (rec.kind) {
                 @backingInt(ths.HandshakeType.server_hello) => {
                     d.engine.processServerHello(rec.msg) catch return connMod.Error.TlsDriverFailed;
+                    if (d.engine.hrrPendingGroup != null) {
+                        // RFC 8446 §4.1.4 / RFC 9001: send second ClientHello with
+                        // the server-requested key share and remain in Initial.
+                        const tp = buildLocalTransportParams(a, conn) catch return connMod.Error.OutOfMemory;
+                        defer a.free(tp);
+                        const ch2 = if (d.session) |sess|
+                            d.engine.produceClientHelloResumption(&.{"h3"}, &.{}, sniFor(d.host), sess, nowMs, tp) catch return connMod.Error.TlsDriverFailed
+                        else
+                            d.engine.produceClientHello(&.{"h3"}, &.{}, sniFor(d.host), tp) catch return connMod.Error.TlsDriverFailed;
+                        defer a.free(ch2);
+                        d.engine.hrrPendingGroup = null;
+                        _ = conn.queueCrypto(.initial, ch2) catch return connMod.Error.TlsDriverFailed;
+                        try sendQueued(conn, .initial, nowMs);
+                        continue;
+                    }
                     const shared = d.engine.sharedSecret32() orelse return connMod.Error.TlsDriverFailed;
                     const chSh = d.engine.transcript.finish();
                     const hs = if (d.engine.resumptionPsk) |psk|

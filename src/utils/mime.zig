@@ -116,8 +116,9 @@ pub fn extensionFor(mediaType: []const u8) ?[]const u8 {
 /// Returns the MIME type of a path. Both `/` and `\\` are path separators.
 /// Unknown, extensionless, and trailing-dot paths map to `octetStream`.
 pub fn fromPath(path: []const u8) []const u8 {
+    if (path.len == 0) return octetStream;
     const slash = std.mem.lastIndexOfAny(u8, path, "/\\") orelse 0;
-    const name = if (slash == 0 and path.len > 0 and path[0] != '/' and path[0] != '\\') path else path[slash + 1 ..];
+    const name = if (slash == 0 and path[0] != '/' and path[0] != '\\') path else path[slash + 1 ..];
     const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return octetStream;
     return lookupExtension(name[dot + 1 ..]) orelse octetStream;
 }
@@ -149,5 +150,8 @@ test "MIME registry supports path, extension, reverse, and unknown lookup" {
     try std.testing.expect(lookupExtension("unknown") == null);
     try std.testing.expect(extensionFor("application/x-unknown") == null);
     try std.testing.expectEqualStrings(octetStream, fromPath("unknown.extension"));
+    try std.testing.expectEqualStrings(octetStream, fromPath(""));
+    try std.testing.expectEqualStrings(octetStream, fromPath("/"));
+    try std.testing.expect(!isJsonPath(""));
     try std.testing.expect(isJsonPath("C:\\site\\data.json"));
 }

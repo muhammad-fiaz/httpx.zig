@@ -74,13 +74,13 @@ pub const EventWriter = struct {
             if (std.mem.indexOfAny(u8, line, "\r\n") != null) return error.InvalidField;
         }
         if (cfg.retryMs) |r| {
-            var buf: [16]u8 = undefined;
-            const s = std.fmt.bufPrint(&buf, "retry:{d}\n", .{r}) catch return;
+            var buf: [32]u8 = undefined;
+            const s = std.fmt.bufPrint(&buf, "retry:{d}\n", .{r}) catch return error.InvalidField;
             try self.out.appendSlice(self.allocator, s);
         }
         if (cfg.id) |id| {
-            var buf: [24]u8 = undefined;
-            const s = std.fmt.bufPrint(&buf, "id:{d}\n", .{id}) catch return;
+            var buf: [32]u8 = undefined;
+            const s = std.fmt.bufPrint(&buf, "id:{d}\n", .{id}) catch return error.InvalidField;
             try self.out.appendSlice(self.allocator, s);
         }
         if (cfg.event) |t| {

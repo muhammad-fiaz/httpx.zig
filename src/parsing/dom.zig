@@ -311,10 +311,22 @@ pub const Tree = struct {
         /// Pending node indices for iterative traversal.
         stack: std.ArrayList(u32),
         allocator: Allocator,
+        lastPushed: usize = 0,
+        /// Set when an internal stack push failed with `OutOfMemory`.
+        truncated: bool = false,
 
         /// Releases resources owned by this instance.
         pub fn deinit(self: *WalkState) void {
             self.stack.deinit(self.allocator);
+        }
+
+        /// Discards the children pushed by the most recent `next()` call so
+        /// the walker skips the entire subtree rooted at that node.
+        pub fn skipChildren(self: *WalkState) void {
+            if (self.lastPushed <= self.stack.items.len) {
+                self.stack.items.len -= self.lastPushed;
+            }
+            self.lastPushed = 0;
         }
 
         /// Returns the next item, or null when exhausted.
@@ -323,11 +335,17 @@ pub const Tree = struct {
             const idx = self.stack.pop().?;
             const node = self.tree.get(idx);
             // Push children right-to-left so first child comes out first.
+            var pushed: usize = 0;
             var sib = node.lastChild;
             while (sib != NO_NODE) {
-                self.stack.append(self.allocator, sib) catch {};
+                if (self.stack.append(self.allocator, sib)) |_| {
+                    pushed += 1;
+                } else |_| {
+                    self.truncated = true;
+                }
                 sib = self.tree.get(sib).prevSibling;
             }
+            self.lastPushed = pushed;
             return idx;
         }
     };

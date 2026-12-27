@@ -391,8 +391,10 @@ fn verifyChainLinks(
         if (issuerCert.keyUsageBits()) |ku| {
             if ((ku & 0x04) == 0) return TlsError.InvalidCertificateChain;
         }
-        // RFC 5280 §4.2.1.10: enforce NameConstraints against leaf SANs.
+        // RFC 5280 §4.2.1.10: enforce NameConstraints against both the leaf
+        // and any subordinate intermediate certificate.
         try issuerCert.checkNameConstraints(leaf);
+        if (i > 1) try issuerCert.checkNameConstraints(current);
 
         // Verify validity of intermediate
         if (issuerCert.isNotYetValid(nowSec)) return TlsError.CertificateNotYetValid;

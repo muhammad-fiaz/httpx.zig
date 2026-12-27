@@ -532,6 +532,7 @@ pub const Connection = struct {
             .maxStreamsBidiLocal = cfg.initialMaxStreamsBidi,
             .maxStreamsUniLocal = cfg.initialMaxStreamsUni,
         };
+        errdefer allocator.destroy(self);
         for (0..3) |i| {
             self.spaces[i] = PnSpace.init(allocator, @fromBackingInt(@intCast(i)));
         }
@@ -551,6 +552,12 @@ pub const Connection = struct {
         self.recvStreamEnd = std.AutoHashMap(u64, u64).init(allocator);
         self.sendStreamEnd = std.AutoHashMap(u64, u64).init(allocator);
         self.streams = std.AutoHashMap(u64, *qstream.Stream).init(allocator);
+        errdefer {
+            self.maxStreamData.deinit();
+            self.recvStreamEnd.deinit();
+            self.sendStreamEnd.deinit();
+            self.streams.deinit();
+        }
 
         // Local CIDs from OS entropy (8-byte default for the initial
         // handshake). Unpredictable, so an off-path observer cannot use
@@ -1149,18 +1156,18 @@ pub const Connection = struct {
                 self.lastActivityMs = nowMs;
                 self.ackElicitingSinceReceive = true;
             }
-            sp.sent.append(self.allocator, .{
+            // Reserve both parallel lists and allocate the payload copy before
+            // mutating either list, preventing index desync or double-free on OOM.
+            sp.sent.ensureUnusedCapacity(self.allocator, 1) catch return Error.OutOfMemory;
+            sp.sentData.ensureUnusedCapacity(self.allocator, 1) catch return Error.OutOfMemory;
+            const copy = self.allocator.dupe(u8, payload.items) catch return Error.OutOfMemory;
+            sp.sent.appendAssumeCapacity(.{
                 .pn = sp.nextPn,
                 .tsMs = nowMs,
                 .inFlightBytes = wireLen,
                 .ackEliciting = true,
-            }) catch return Error.OutOfMemory;
-            const copy = self.allocator.dupe(u8, payload.items) catch return Error.OutOfMemory;
-            errdefer self.allocator.free(copy);
-            sp.sentData.append(self.allocator, copy) catch {
-                self.allocator.free(copy);
-                return Error.OutOfMemory;
-            };
+            });
+            sp.sentData.appendAssumeCapacity(copy);
             sp.inFlightBytes +|= wireLen;
             self.bytesInFlight +|= wireLen;
             sp.inFlightAckEliciting +|= 1;
@@ -2088,7 +2095,6 @@ pub const Connection = struct {
                             self.cfg.initialMaxStreamDataBidiLocal
                         else
                             self.cfg.initialMaxStreamDataBidiRemote;
-                        if (self.maxStreamData.get(s.id)) |lim| ns.recvMaxOffset = lim;
                         try self.streams.put(s.id, ns);
                         stPtr = ns;
                         if (self.cbs.onNewStream) |cb| cb(self.cbs.ctx, s.id);
@@ -2115,7 +2121,7 @@ pub const Connection = struct {
                     _ = st.receive(off, s.data, s.fin, &sink) catch |e| switch (e) {
                         error.FlowControlViolation => return Error.FlowControlViolation,
                         error.FinalSizeViolation => return Error.ProtocolViolation,
-                        error.StreamReset => return,
+                        error.StreamReset => continue,
                         else => return Error.OutOfMemory,
                     };
                     if (end > oldEnd) {
@@ -2236,9 +2242,14 @@ pub const Connection = struct {
                     // protocol violation, but peers retransmit the frame
                     // in a fresh packet, so the repeat is ignored here
                     // instead of tearing the connection down.
+                    var dupCid = false;
                     for (self.peerCids.items) |c| {
-                        if (c.sequence == n.sequence) return;
+                        if (c.sequence == n.sequence) {
+                            dupCid = true;
+                            break;
+                        }
                     }
+                    if (dupCid) continue;
                     var entry = CidEntry{
                         .sequence = n.sequence,
                         .cidLen = @intCast(@min(n.cid.len, 20)),

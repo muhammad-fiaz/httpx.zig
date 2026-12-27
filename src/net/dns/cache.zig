@@ -270,7 +270,13 @@ pub const Cache = struct {
             node.err = failedErr.?;
             joiners = node.refs - 1;
             _ = self.inflight.remove(nameCopy);
-            self.putNegativeLocked(nameCopy);
+            // Never negatively cache transient local resource exhaustion;
+            // doing so turns an OOM into a 5s DnsFailed outage for everyone.
+            if (failedErr.? != LookupError.OutOfMemory) {
+                self.putNegativeLocked(nameCopy);
+            } else {
+                self.allocator.free(nameCopy);
+            }
             self.mu.unlock();
         }
 

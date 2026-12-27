@@ -134,6 +134,7 @@ pub const Jar = struct {
         const tmp = arena.allocator();
 
         self.mu.lock();
+        errdefer self.mu.unlock();
         const list = try tmp.alloc(SerializedCookie, self.cookies.items.len);
         for (self.cookies.items, 0..) |c, i| {
             list[i] = .{

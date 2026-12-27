@@ -331,18 +331,6 @@ pub fn verifyAuthorization(
     method: []const u8,
     expectedUri: []const u8,
     headerValue: []const u8,
-) bool {
-    return verifyAuthorizationWithOptions(creds, realm, nonce, method, expectedUri, headerValue, .{});
-}
-
-/// Verifies a Digest authorization header with explicit algorithm policy.
-pub fn verifyAuthorizationWithOptions(
-    creds: Credentials,
-    realm: []const u8,
-    nonce: []const u8,
-    method: []const u8,
-    expectedUri: []const u8,
-    headerValue: []const u8,
     options: VerifyOptions,
 ) bool {
     const prefix = "Digest ";
@@ -479,16 +467,16 @@ test "digest verification binds the response to the request target" {
     const hdr = try buildAuthorizationHeader(a, creds, ch, "GET", "/dir/index.html", 1, "cnonce");
     defer a.free(hdr);
 
-    try std.testing.expect(verifyAuthorization(creds, ch.realm, ch.nonce, "GET", "/dir/index.html", hdr));
-    try std.testing.expect(!verifyAuthorization(creds, ch.realm, ch.nonce, "GET", "/admin", hdr));
+    try std.testing.expect(verifyAuthorization(creds, ch.realm, ch.nonce, "GET", "/dir/index.html", hdr, .{}));
+    try std.testing.expect(!verifyAuthorization(creds, ch.realm, ch.nonce, "GET", "/admin", hdr, .{}));
 
     const badQop = try std.mem.replaceOwned(u8, a, hdr, "qop=auth", "qop=auth-int");
     defer a.free(badQop);
-    try std.testing.expect(!verifyAuthorization(creds, ch.realm, ch.nonce, "GET", "/dir/index.html", badQop));
+    try std.testing.expect(!verifyAuthorization(creds, ch.realm, ch.nonce, "GET", "/dir/index.html", badQop, .{}));
 
     const noNc = try std.mem.replaceOwned(u8, a, hdr, ", nc=00000001", "");
     defer a.free(noNc);
-    try std.testing.expect(!verifyAuthorization(creds, ch.realm, ch.nonce, "GET", "/dir/index.html", noNc));
+    try std.testing.expect(!verifyAuthorization(creds, ch.realm, ch.nonce, "GET", "/dir/index.html", noNc, .{}));
 }
 
 test "rfc 7616 sha-256 test vector calculation" {
@@ -526,10 +514,10 @@ test "rfc 7616 sha-256 test vector calculation" {
     const authHdr = try buildAuthorizationHeader(a, creds, ch, "GET", "/dir/index.html", 1, "f2/wEdfr72guXAm-AipYWhGrNGqKhGvgaP9BiKGUpao=");
     defer a.free(authHdr);
 
-    try std.testing.expect(verifyAuthorization(creds, ch.realm, ch.nonce, "GET", "/dir/index.html", authHdr));
+    try std.testing.expect(verifyAuthorization(creds, ch.realm, ch.nonce, "GET", "/dir/index.html", authHdr, .{}));
     // Tampered password fails
     const badCreds = Credentials{ .username = "Mufasa", .password = "Wrong" };
-    try std.testing.expect(!verifyAuthorization(badCreds, ch.realm, ch.nonce, "GET", "/dir/index.html", authHdr));
+    try std.testing.expect(!verifyAuthorization(badCreds, ch.realm, ch.nonce, "GET", "/dir/index.html", authHdr, .{}));
 }
 
 test "digest verification rejects duplicate parameters, unknown algorithms, and MD5 by default" {
@@ -539,16 +527,16 @@ test "digest verification rejects duplicate parameters, unknown algorithms, and 
     const hdr = try buildAuthorizationHeader(a, creds, ch, "GET", "/x", 1, "c");
     defer a.free(hdr);
 
-    try std.testing.expect(!verifyAuthorization(creds, ch.realm, ch.nonce, "GET", "/x", hdr));
-    try std.testing.expect(verifyAuthorizationWithOptions(creds, ch.realm, ch.nonce, "GET", "/x", hdr, .{ .allowMd5 = true }));
+    try std.testing.expect(!verifyAuthorization(creds, ch.realm, ch.nonce, "GET", "/x", hdr, .{}));
+    try std.testing.expect(verifyAuthorization(creds, ch.realm, ch.nonce, "GET", "/x", hdr, .{ .allowMd5 = true }));
 
     const dup = try std.mem.concat(a, u8, &.{ hdr, ", username=\"Mufasa\"" });
     defer a.free(dup);
-    try std.testing.expect(!verifyAuthorizationWithOptions(creds, ch.realm, ch.nonce, "GET", "/x", dup, .{ .allowMd5 = true }));
+    try std.testing.expect(!verifyAuthorization(creds, ch.realm, ch.nonce, "GET", "/x", dup, .{ .allowMd5 = true }));
 
     const unknownAlg = try std.mem.replaceOwned(u8, a, hdr, "algorithm=MD5", "algorithm=SHA-512-256");
     defer a.free(unknownAlg);
-    try std.testing.expect(!verifyAuthorizationWithOptions(creds, ch.realm, ch.nonce, "GET", "/x", unknownAlg, .{ .allowMd5 = true }));
+    try std.testing.expect(!verifyAuthorization(creds, ch.realm, ch.nonce, "GET", "/x", unknownAlg, .{ .allowMd5 = true }));
 
     try std.testing.expectError(ParseError.UnsupportedAlgorithm, parseChallenge("Digest realm=\"r\", nonce=\"n\", algorithm=SHA-512-256"));
     try std.testing.expectError(ParseError.DuplicateParameter, parseChallenge("Digest realm=\"r\", nonce=\"n\", nonce=\"m\""));
@@ -586,8 +574,8 @@ test "rfc 2617 md5 test vector calculation" {
     defer a.free(authHdr);
 
     // MD5 is opt-in for verification because it is cryptographically weak.
-    try std.testing.expect(!verifyAuthorization(creds, ch.realm, ch.nonce, "GET", "/dir/index.html", authHdr));
-    try std.testing.expect(verifyAuthorizationWithOptions(creds, ch.realm, ch.nonce, "GET", "/dir/index.html", authHdr, .{ .allowMd5 = true }));
+    try std.testing.expect(!verifyAuthorization(creds, ch.realm, ch.nonce, "GET", "/dir/index.html", authHdr, .{}));
+    try std.testing.expect(verifyAuthorization(creds, ch.realm, ch.nonce, "GET", "/dir/index.html", authHdr, .{ .allowMd5 = true }));
 }
 
 test "buildAuthorizationHeader rejects quote and CRLF injection" {

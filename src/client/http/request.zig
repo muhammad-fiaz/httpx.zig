@@ -278,6 +278,10 @@ pub const Response = struct {
     headerStorage: ?[]u8 = null,
     /// Owned response body bytes.
     body: []u8,
+    /// Optional refcounted buffer pool backing `bodyBacking`.
+    bodyPool: ?*poolNs.BodyPool = null,
+    /// Full pooled allocation slice when `bodyPool` is non-null.
+    bodyBacking: ?[]u8 = null,
     /// Owned trailer fields received after the response body.
     trailers: []Header = &.{},
     /// Lazily created arena for values returned by `json`. Released by
@@ -302,8 +306,17 @@ pub const Response = struct {
             }
         }
         self.allocator.free(self.headers);
+        self.headers = &.{};
         freeHeaders(self.allocator, self.trailers);
-        self.allocator.free(self.body);
+        self.trailers = &.{};
+        if (self.bodyPool) |bp| {
+            if (self.bodyBacking) |backing| bp.releaseAndUnref(backing);
+            self.bodyPool = null;
+            self.bodyBacking = null;
+        } else {
+            self.allocator.free(self.body);
+        }
+        self.body = &.{};
     }
 
     /// Case-insensitive header lookup; returns the first match.
@@ -603,6 +616,14 @@ pub const maxResponseBodySize: usize = 64 * 1024 * 1024;
 /// Uniform plain/TLS connection for the request engine. The TLS arm
 /// is a heap-boxed `tls.Client.Connection` (either transport); the box
 /// is freed alongside the deferred cleanup below.
+fn mapTransportReadErr(err: anyerror) Error {
+    return switch (err) {
+        error.Timeout => Error.Timeout,
+        error.Cancelled, error.Canceled => Error.Cancelled,
+        else => Error.ReadFailed,
+    };
+}
+
 const Transport = union(enum) {
     plain: tcp.Socket,
     tls: *tlsClientMod.Client.Connection,
@@ -616,11 +637,8 @@ const Transport = union(enum) {
 
     fn read(self: Transport, buf: []u8) !usize {
         return switch (self) {
-            .plain => |s| s.read(buf) catch |err| switch (err) {
-                error.Timeout => return Error.Timeout,
-                else => return Error.ReadFailed,
-            },
-            .tls => |t| t.read(buf) catch return Error.ReadFailed,
+            .plain => |s| s.read(buf) catch |err| return mapTransportReadErr(err),
+            .tls => |t| t.read(buf) catch |err| return mapTransportReadErr(err),
         };
     }
 };
@@ -1304,7 +1322,10 @@ const Http1StreamState = struct {
                         if (self.chunkDecoder.isDone()) try self.captureTrailers();
 
                         if (self.chunkDecoder.decodedLen > 0) {
-                            try self.decodedBuf.appendSlice(self.allocator, self.wire.items[0..self.chunkDecoder.decodedLen]);
+                            const chunkLen = self.chunkDecoder.decodedLen;
+                            if (chunkLen > self.maxBodySize -| self.totalBodyRead) return Error.ResponseTooLarge;
+                            self.totalBodyRead += chunkLen;
+                            try self.decodedBuf.appendSlice(self.allocator, self.wire.items[0..chunkLen]);
                         }
 
                         const consumed = self.chunkDecoder.rawConsumed;
@@ -1332,7 +1353,9 @@ const Http1StreamState = struct {
                         }
                     }
 
-                    const n = try self.rawRead(&tempReadBuf);
+                    const wireCap = @min(self.maxBodySize +| 64 * 1024, 4 * 1024 * 1024);
+                    if (self.wire.items.len >= wireCap) return Error.ResponseTooLarge;
+                    const n = try self.rawRead(tempReadBuf[0..@min(tempReadBuf.len, wireCap - self.wire.items.len)]);
                     if (n == 0) {
                         if (self.chunkDecoder.isDone()) {
                             self.done = true;
@@ -1436,6 +1459,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
     var method = req.method;
     var credentialsStripped = false;
     var bodyStripped = false;
+    var queryStripped = false;
     var redirectedHeaders: ?[]Header = null;
     defer if (redirectedHeaders) |headers| a.free(headers);
     var redirectState = RedirectState{
@@ -1445,6 +1469,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
         .method = &method,
         .credentialsStripped = &credentialsStripped,
         .bodyStripped = &bodyStripped,
+        .queryStripped = &queryStripped,
         .redirectedHeaders = &redirectedHeaders,
     };
 
@@ -1557,7 +1582,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                                     };
                                     if (fHandled) {
                                         const responseLimit = @min(req.maxResponseSize orelse maxResponseBodySize, maxResponseBodySize);
-                                        if (readFullResponseWithOptions(a, fTransport, req.method == .HEAD, .{ .allowLfLineEndings = req.allowLfLineEndings }, responseLimit, req.cancel)) |full| {
+                                        if (readFullResponseWithOptions(a, fTransport, req.method == .HEAD, .{ .allowLfLineEndings = req.allowLfLineEndings }, responseLimit, req.cancel, p)) |full| {
                                             ingestSetCookies(req.cookieJar, fu.host, full.resp.headers);
                                             var tmpResp = full.resp;
                                             var noTls: ?*tlsClientMod.Client.PooledTlsConn = null;
@@ -1751,7 +1776,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
             }
         }
 
-        const target: []const u8 = if (fastReqSlice != null) "" else try buildTarget(a, u.path, u.query, req.query);
+        const target: []const u8 = if (fastReqSlice != null) "" else try buildTarget(a, u.path, u.query, if (queryStripped) &.{} else req.query);
         defer if (fastReqSlice == null) a.free(target);
 
         var extra: [][]const u8 = &.{};
@@ -2087,7 +2112,10 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                         // becomes Proxy-Authorization on the CONNECT request only
                         // (never forwarded to the origin server).
                         var authHeader: ?[]u8 = null;
-                        defer if (authHeader) |h| a.free(h);
+                        defer if (authHeader) |h| {
+                            std.crypto.secureZero(u8, h);
+                            a.free(h);
+                        };
                         if (pInfo.username) |user| {
                             const pass = pInfo.password orelse "";
                             const creds = try std.fmt.allocPrint(a, "{s}:{s}", .{ user, pass });
@@ -2108,7 +2136,10 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                             try std.fmt.allocPrint(a, "CONNECT {s}:{d} HTTP/1.1\r\nHost: {s}:{d}\r\n{s}\r\n", .{ connectHost, port, connectHost, port, ah })
                         else
                             try std.fmt.allocPrint(a, "CONNECT {s}:{d} HTTP/1.1\r\nHost: {s}:{d}\r\n\r\n", .{ connectHost, port, connectHost, port });
-                        defer a.free(connectReq);
+                        defer {
+                            std.crypto.secureZero(u8, connectReq);
+                            a.free(connectReq);
+                        }
                         s.writeAll(connectReq) catch return Error.WriteFailed;
                         var connectResp: [4096]u8 = undefined;
                         var readLen: usize = 0;
@@ -2254,9 +2285,11 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
             box.conn = tlsOwner.connect(&box.sock, hostCopy[0..hl], .{
                 .verify = tlsOptsH2.verify,
                 .caPem = tlsOptsH2.caPem,
+                .caBundle = tlsOptsH2.caBundle,
                 .clientCertPem = tlsOptsH2.clientCertPem,
                 .clientKeyPem = tlsOptsH2.clientKeyPem,
                 .alpn = &.{.h2},
+                .allowTruncation = tlsOptsH2.allowTruncation,
                 .session = if (offered) |*s| s else null,
                 .tls12Session = if (offered12) |*s| s else null,
                 .captureSession = true,
@@ -2496,7 +2529,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
 
         if (!streaming) {
             const responseLimit = @min(req.maxResponseSize orelse maxResponseBodySize, maxResponseBodySize);
-            const full = try readFullResponseWithOptions(a, transport, method == .HEAD, .{ .allowLfLineEndings = req.allowLfLineEndings }, responseLimit, req.cancel);
+            const full = try readFullResponseWithOptions(a, transport, method == .HEAD, .{ .allowLfLineEndings = req.allowLfLineEndings }, responseLimit, req.cancel, req.pool);
             var resp = full.resp;
             ingestSetCookies(req.cookieJar, u.host, resp.headers);
             if (try applyRedirect(a, req, &u, &resp, &redirectState)) continue;
@@ -2528,7 +2561,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                         if (req.cancel) |cf| {
                             if (cf.load(.acquire)) return Error.Cancelled;
                         }
-                        const n = transport.read(readBuf[0..]) catch return Error.ReadFailed;
+                        const n = transport.read(readBuf[0..]) catch |e| return mapTransportReadErr(e);
                         if (n == 0) return Error.MalformedResponse;
                         acc.appendSlice(a, readBuf[0..n]) catch return Error.OutOfMemory;
                         if (acc.items.len > 128 * 1024) return Error.MalformedResponse;
@@ -2614,7 +2647,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
             {
                 if (req.pool) |p| {
                     const version: semanticsMod.Version = if (respHead.minorVersion == 0) .http10 else .http11;
-                    if (!hasProxy and acc.items.len == headEnd and semanticsMod.shouldKeepAlive(version, headers)) {
+                    if (!hasProxy and respHead.statusCode != 101 and acc.items.len == headEnd and semanticsMod.shouldKeepAlive(version, headers)) {
                         if (!isTls) {
                             p.release(hostCopy[0..hl], port, transport.plain);
                             pooledOut = true;
@@ -2705,6 +2738,7 @@ const RedirectState = struct {
     method: *Method,
     credentialsStripped: *bool,
     bodyStripped: *bool,
+    queryStripped: *bool,
     redirectedHeaders: *?[]Header,
 };
 
@@ -2783,6 +2817,9 @@ fn applyRedirect(
     }
     state.credentialsStripped.* = nextCredentialsStripped;
     state.bodyStripped.* = nextBodyStripped;
+    // Do not re-append caller `.query` params (which may hold tokens/API keys)
+    // onto redirect targets; Location carries the destination's query string.
+    state.queryStripped.* = true;
     state.method.* = nextMethod;
 
     if (state.ownedUrl.*) |previous| a.free(previous);
@@ -2936,7 +2973,7 @@ fn freeTestHeaders(a: Allocator, headers: []Header) void {
 test "client decodes bounded compressed response bodies" {
     const a = std.testing.allocator;
     const plain = "compressed response";
-    const wire = try compression.compress(a, .gzip, plain);
+    const wire = (try compression.compress(a, .gzip, plain, .{ .preferSmaller = false })).bytes;
     defer a.free(wire);
 
     const headers = try ownedTestHeaders(a, &.{.{ "content-encoding", "gzip" }});
@@ -2950,7 +2987,7 @@ test "client decodes bounded compressed response bodies" {
 test "client applies configured limit to decompressed response bodies" {
     const a = std.testing.allocator;
     const plain = "decoded output exceeds the request limit";
-    const wire = try compression.compress(a, .gzip, plain);
+    const wire = (try compression.compress(a, .gzip, plain, .{ .preferSmaller = false })).bytes;
     defer a.free(wire);
     const headers = try ownedTestHeaders(a, &.{.{ "content-encoding", "gzip" }});
     defer freeTestHeaders(a, headers);
@@ -2965,7 +3002,7 @@ test "client applies configured limit to decompressed response bodies" {
 test "client restates framing headers after decoding" {
     const a = std.testing.allocator;
     const plain = "a body whose compressed length differs from its decoded length";
-    const wire = try compression.compress(a, .zstd, plain);
+    const wire = (try compression.compress(a, .zstd, plain, .{ .preferSmaller = false })).bytes;
     defer a.free(wire);
 
     const headers = try ownedTestHeaders(a, &.{
@@ -3002,9 +3039,9 @@ test "client rejects an unsupported response coding" {
 test "client decodes stacked response codings in reverse order" {
     const a = std.testing.allocator;
     const plain = "stacked content codings are decoded in reverse order";
-    const gzip = try compression.compress(a, .gzip, plain);
+    const gzip = (try compression.compress(a, .gzip, plain, .{ .preferSmaller = false })).bytes;
     defer a.free(gzip);
-    const wire = try compression.compress(a, .brotli, gzip);
+    const wire = (try compression.compress(a, .brotli, gzip, .{ .preferSmaller = false })).bytes;
     defer a.free(wire);
 
     const headers = try ownedTestHeaders(a, &.{.{ "content-encoding", "gzip, br" }});
@@ -3018,9 +3055,9 @@ test "client decodes stacked response codings in reverse order" {
 test "client restates every repeated content encoding after decoding" {
     const a = std.testing.allocator;
     const plain = "stacked codings can arrive in repeated header fields";
-    const gzip = try compression.compress(a, .gzip, plain);
+    const gzip = (try compression.compress(a, .gzip, plain, .{ .preferSmaller = false })).bytes;
     defer a.free(gzip);
-    const wire = try compression.compress(a, .brotli, gzip);
+    const wire = (try compression.compress(a, .brotli, gzip, .{ .preferSmaller = false })).bytes;
     defer a.free(wire);
 
     const headers = try ownedTestHeaders(a, &.{
@@ -3092,7 +3129,7 @@ test "streaming requests default to identity and preserve explicit coding" {
 /// `reusable` is true ONLY when the body was framed and fully consumed —
 /// the precondition for parking a connection back into the keep-alive pool.
 fn readFullResponse(a: Allocator, conn: anytype, isHead: bool) Error!FullResponse {
-    return readFullResponseWithOptions(a, conn, isHead, .{}, maxResponseBodySize, null);
+    return readFullResponseWithOptions(a, conn, isHead, .{}, maxResponseBodySize, null, null);
 }
 
 fn readFullResponseWithOptions(
@@ -3102,6 +3139,7 @@ fn readFullResponseWithOptions(
     opts: parserMod.Options,
     maxSize: usize,
     cancel: ?*const std.atomic.Value(bool),
+    pool: ?*Pool,
 ) Error!FullResponse {
     var buf: [8192]u8 = undefined;
     var acc: std.ArrayList(u8) = .empty;
@@ -3115,7 +3153,7 @@ fn readFullResponseWithOptions(
         if (cancel) |cf| {
             if (cf.load(.acquire)) return Error.Cancelled;
         }
-        const firstN = conn.read(buf[0..]) catch return Error.ReadFailed;
+        const firstN = conn.read(buf[0..]) catch |e| return mapTransportReadErr(e);
         if (firstN == 0) return Error.MalformedResponse;
         if (std.mem.indexOf(u8, buf[0..firstN], "\r\n\r\n")) |idx| {
             const he = idx + 4;
@@ -3148,7 +3186,7 @@ fn readFullResponseWithOptions(
                 if (cancel) |cf| {
                     if (cf.load(.acquire)) return Error.Cancelled;
                 }
-                const n = conn.read(buf[0..]) catch return Error.ReadFailed;
+                const n = conn.read(buf[0..]) catch |e| return mapTransportReadErr(e);
                 if (n == 0) return Error.MalformedResponse;
                 acc.appendSlice(a, buf[0..n]) catch return Error.OutOfMemory;
                 if (acc.items.len > 128 * 1024) return Error.MalformedResponse;
@@ -3284,8 +3322,38 @@ fn readFullResponseWithOptions(
             }, .reusable = already.len == clen };
         }
         if (clen <= 1024 * 1024) {
-            // Direct-read fast path: allocate once for bounded Content-Length
-            // and read straight into the final buffer (zero intermediate copy).
+            // Direct-read fast path: reuse a pooled slab for 64 KiB..1 MiB
+            // uncompressed responses, otherwise allocate once and read straight
+            // into the final buffer (zero intermediate copy).
+            if (!hasContentEncoding and clen >= poolNs.BodyPool.minPooledLen) {
+                if (pool) |p| {
+                    if (p.acquireBody(clen)) |leased| {
+                        const bp = leased.pool;
+                        const backing = leased.buf;
+                        errdefer bp.releaseAndUnref(backing);
+                        @memcpy(backing[0..already.len], already);
+                        var pos: usize = already.len;
+                        while (pos < clen) {
+                            if (cancel) |cf| {
+                                if (cf.load(.acquire)) return Error.Cancelled;
+                            }
+                            const n = conn.read(backing[pos..clen]) catch |e| return mapTransportReadErr(e);
+                            if (n == 0) return Error.MalformedResponse;
+                            pos += n;
+                        }
+                        return .{ .resp = .{
+                            .allocator = a,
+                            .status = respHead.statusCode,
+                            .version = if (respHead.minorVersion == 0) .http10 else .http11,
+                            .headers = headers,
+                            .headerStorage = ownedStorage,
+                            .body = backing[0..clen],
+                            .bodyPool = bp,
+                            .bodyBacking = backing,
+                        }, .reusable = true };
+                    }
+                }
+            }
             const ownedBody = try a.alloc(u8, clen);
             errdefer a.free(ownedBody);
             @memcpy(ownedBody[0..already.len], already);
@@ -3294,7 +3362,7 @@ fn readFullResponseWithOptions(
                 if (cancel) |cf| {
                     if (cf.load(.acquire)) return Error.Cancelled;
                 }
-                const n = conn.read(ownedBody[pos..clen]) catch return Error.ReadFailed;
+                const n = conn.read(ownedBody[pos..clen]) catch |e| return mapTransportReadErr(e);
                 if (n == 0) return Error.MalformedResponse;
                 pos += n;
             }
@@ -3459,7 +3527,7 @@ fn readChunkedResponseBody(
         if (cancel) |cf| {
             if (cf.load(.acquire)) return Error.Cancelled;
         }
-        const n = conn.read(readBuf) catch return Error.ReadFailed;
+        const n = conn.read(readBuf) catch |e| return mapTransportReadErr(e);
         if (n == 0) return Error.MalformedResponse;
         const remainingCapacity = maxSize - consumedWire - wire.items.len;
         if (n > remainingCapacity) return Error.ResponseTooLarge;
@@ -3522,11 +3590,11 @@ test "client chunked response honors strict and lenient LF framing options" {
     var strictConn = MockConn{ .wire = response };
     try std.testing.expectError(
         Error.MalformedResponse,
-        readFullResponseWithOptions(a, &strictConn, false, .{}, maxResponseBodySize, null),
+        readFullResponseWithOptions(a, &strictConn, false, .{}, maxResponseBodySize, null, null),
     );
 
     var lenientConn = MockConn{ .wire = response };
-    var full = try readFullResponseWithOptions(a, &lenientConn, false, .{ .allowLfLineEndings = true }, maxResponseBodySize, null);
+    var full = try readFullResponseWithOptions(a, &lenientConn, false, .{ .allowLfLineEndings = true }, maxResponseBodySize, null, null);
     defer full.resp.deinit();
     try std.testing.expectEqualStrings("a", full.resp.body);
 }
@@ -3570,7 +3638,7 @@ test "malformed compressed HTTP/1 bodies release framed allocations" {
         var conn = MockConn{ .wire = wire };
         try std.testing.expectError(
             Error.MalformedResponse,
-            readFullResponseWithOptions(a, &conn, false, .{}, maxResponseBodySize, null),
+            readFullResponseWithOptions(a, &conn, false, .{}, maxResponseBodySize, null, null),
         );
     }
 }
@@ -3601,7 +3669,7 @@ test "client enforces configured response size before buffering the full body" {
     var conn = MockConn{};
     try std.testing.expectError(
         Error.ResponseTooLarge,
-        readFullResponseWithOptions(a, &conn, false, .{}, 3, null),
+        readFullResponseWithOptions(a, &conn, false, .{}, 3, null, null),
     );
 }
 
@@ -5134,7 +5202,7 @@ test "readFullResponseWithOptions allows pipelined bytes past Content-Length wit
     };
     const a = std.testing.allocator;
     var conn = MockConn{ .wire = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabcDEFGH" };
-    var full = try readFullResponseWithOptions(a, &conn, false, .{}, 4, null);
+    var full = try readFullResponseWithOptions(a, &conn, false, .{}, 4, null, null);
     defer full.resp.deinit();
     try std.testing.expectEqualStrings("abc", full.resp.body);
     try std.testing.expect(!full.reusable);
@@ -5149,4 +5217,57 @@ test "headerLinesWithAuth cleans up on allocation failure" {
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Ctx.run, .{});
+}
+
+test "BodyPool reuse overwrites prior data, rejects short reads, and tolerates double deinit" {
+    const MockConn = struct {
+        wire: []const u8,
+        chunk: usize = 4096,
+
+        fn read(self: *@This(), dest: []u8) !usize {
+            const n = @min(@min(dest.len, self.wire.len), self.chunk);
+            @memcpy(dest[0..n], self.wire[0..n]);
+            self.wire = self.wire[n..];
+            return n;
+        }
+    };
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var p = Pool.init(a, io, .{});
+    defer p.deinit();
+
+    const hdr = "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n";
+    const wireA = try a.alloc(u8, hdr.len + 65536);
+    defer a.free(wireA);
+    @memcpy(wireA[0..hdr.len], hdr);
+    @memset(wireA[hdr.len..], 0xAA);
+
+    var connA = MockConn{ .wire = wireA };
+    var respA = try readFullResponseWithOptions(a, &connA, false, .{}, maxResponseBodySize, null, &p);
+    try std.testing.expectEqual(@as(usize, 65536), respA.resp.body.len);
+    try std.testing.expect(respA.resp.bodyPool != null);
+    try std.testing.expectEqual(@as(u8, 0xAA), respA.resp.body[0]);
+    try std.testing.expectEqual(@as(u8, 0xAA), respA.resp.body[65535]);
+    respA.resp.deinit();
+    // Double deinit must be a safe no-op (no double free / double pool release).
+    respA.resp.deinit();
+
+    // Short read must fail and return the buffer cleanly to BodyPool.
+    var shortConn = MockConn{ .wire = wireA[0 .. hdr.len + 1024] };
+    try std.testing.expectError(
+        Error.MalformedResponse,
+        readFullResponseWithOptions(a, &shortConn, false, .{}, maxResponseBodySize, null, &p),
+    );
+
+    // Reused buffer must be completely overwritten by the next response.
+    const wireB = try a.alloc(u8, hdr.len + 65536);
+    defer a.free(wireB);
+    @memcpy(wireB[0..hdr.len], hdr);
+    @memset(wireB[hdr.len..], 0xBB);
+    var connB = MockConn{ .wire = wireB };
+    var respB = try readFullResponseWithOptions(a, &connB, false, .{}, maxResponseBodySize, null, &p);
+    defer respB.resp.deinit();
+    for (respB.resp.body) |byte| {
+        try std.testing.expectEqual(@as(u8, 0xBB), byte);
+    }
 }

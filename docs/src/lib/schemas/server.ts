@@ -210,7 +210,26 @@ export interface ServerTimeouts {
 
 export interface ServerLoggingOptions {
   /**
-   * Structured callback receiving `httpx.ServerEvent` notifications (`null` disables all event creation).
+   * Enables the built-in default stderr logger (honors TTY and `NO_COLOR`) when no custom `handler` or `callback` is configured.
+   * @defaultValue false
+   * @remarks `bool`
+   */
+  enabled?: boolean;
+  /**
+   * ANSI color mode for the built-in default logger (`.auto` checks TTY and `NO_COLOR`).
+   * @defaultValue .auto
+   * @remarks `logging.ColorMode`
+   * @fumadocsType `.auto | .always | .never`
+   */
+  color?: 'auto' | 'always' | 'never';
+  /**
+   * Context-carrying server event handler (replaces the built-in default with no duplicate output).
+   * @defaultValue null
+   * @remarks `?ServerEventHandler`
+   */
+  handler?: unknown | null;
+  /**
+   * Structured callback receiving `httpx.logging.ServerEvent` notifications (replaces the built-in default with no duplicate output).
    * @defaultValue null
    * @remarks `?ServerEventCallback`
    */

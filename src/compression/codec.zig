@@ -13,29 +13,20 @@ const zlib = @import("zlib.zig");
 const zstdCodec = @import("zstd.zig");
 const brotli = @import("brotli.zig");
 
-/// Compresses `data`, always applying `algorithm`.
-///
-/// The returned slice carries exactly `algorithm`; this function never
-/// substitutes another codec. Use `compressWithConfig` when a coding that did
-/// not shrink the payload should fall back to identity.
-pub fn compress(allocator: Allocator, algorithm: Algorithm, data: []const u8) Error![]u8 {
-    const result = try compressWithConfig(allocator, algorithm, data, .{ .preferSmaller = false });
-    return result.bytes;
-}
-
 /// Compresses `data` with `config`, reporting the algorithm actually used.
 ///
-/// With `Config.preferSmaller` the result may be `.identity` even though a real
-/// algorithm was requested and succeeded; `result.encoding` is authoritative.
-pub fn compressWithConfig(allocator: Allocator, algorithm: Algorithm, data: []const u8, config: Config) Error!Compressed {
+/// With `Config.preferSmaller` (default `true`) the result may be `.identity`
+/// even though a real algorithm was requested and succeeded; `result.encoding`
+/// is authoritative. Pass `.{ .preferSmaller = false }` to force encoding.
+pub fn compress(allocator: Allocator, algorithm: Algorithm, data: []const u8, config: Config) Error!Compressed {
     try common.validateConfig(config);
     if (algorithm == .identity) {
         return .{ .encoding = .identity, .bytes = allocator.dupe(u8, data) catch return Error.OutOfMemory };
     }
 
     const coded = switch (algorithm) {
-        .zstd => try zstdCodec.compressWithLevel(allocator, data, config.zstdLevel),
-        .brotli => try brotli.compressWithOptions(allocator, data, .{
+        .zstd => try zstdCodec.compress(allocator, data, .{ .level = config.zstdLevel }),
+        .brotli => try brotli.compress(allocator, data, .{
             .quality = config.brotliQuality,
             .windowBits = config.brotliWindowBits,
         }),
@@ -105,7 +96,7 @@ pub const StreamCompressor = struct {
     pub fn finish(self: *StreamCompressor) Error![]u8 {
         var cfg = self.config;
         cfg.preferSmaller = false;
-        const res = try compressWithConfig(self.allocator, self.algorithm, self.input.items, cfg);
+        const res = try compress(self.allocator, self.algorithm, self.input.items, cfg);
         self.input.clearRetainingCapacity();
         return res.bytes;
     }
@@ -175,9 +166,9 @@ test "codec dispatcher roundtrips every algorithm" {
     const a = std.testing.allocator;
     const original = common.repeated("codec dispatcher payload repeated repeated repeated ", 16);
     inline for (.{ Algorithm.zstd, .brotli, .gzip, .deflate, .zlib, .identity }) |algorithm| {
-        const coded = try compress(a, algorithm, original);
-        defer a.free(coded);
-        const back = try decompressLimited(a, algorithm, coded, original.len);
+        const coded = try compress(a, algorithm, original, .{ .preferSmaller = false });
+        defer a.free(coded.bytes);
+        const back = try decompressLimited(a, algorithm, coded.bytes, original.len);
         defer a.free(back);
         try std.testing.expectEqualStrings(original, back);
     }
@@ -185,16 +176,16 @@ test "codec dispatcher roundtrips every algorithm" {
 
 test "codec configuration fallback and validation" {
     const a = std.testing.allocator;
-    const result = try compressWithConfig(a, .zstd, "12345678", .{});
+    const result = try compress(a, .zstd, "12345678", .{});
     defer a.free(result.bytes);
     try std.testing.expectEqual(Algorithm.identity, result.encoding);
 
-    const forced = try compressWithConfig(a, .zstd, "no", .{ .preferSmaller = false });
+    const forced = try compress(a, .zstd, "no", .{ .preferSmaller = false });
     defer a.free(forced.bytes);
     try std.testing.expectEqual(Algorithm.zstd, forced.encoding);
 
-    try std.testing.expectError(Error.InvalidConfig, compressWithConfig(a, .zstd, "x", .{ .brotliQuality = 99 }));
-    try std.testing.expectError(Error.InvalidConfig, compressWithConfig(a, .zstd, "x", .{ .brotliWindowBits = 99 }));
+    try std.testing.expectError(Error.InvalidConfig, compress(a, .zstd, "x", .{ .brotliQuality = 99 }));
+    try std.testing.expectError(Error.InvalidConfig, compress(a, .zstd, "x", .{ .brotliWindowBits = 99 }));
 }
 
 test "decompressLimited enforces output bounds" {
@@ -202,9 +193,9 @@ test "decompressLimited enforces output bounds" {
     const original = "bounded output data";
     try std.testing.expectError(Error.DecompressedTooLarge, decompressLimited(a, .identity, original, 4));
     inline for (.{ Algorithm.zstd, .brotli, .gzip, .deflate, .zlib }) |algorithm| {
-        const coded = try compress(a, algorithm, original);
-        defer a.free(coded);
-        try std.testing.expectError(Error.DecompressedTooLarge, decompressLimited(a, algorithm, coded, original.len - 1));
+        const coded = try compress(a, algorithm, original, .{ .preferSmaller = false });
+        defer a.free(coded.bytes);
+        try std.testing.expectError(Error.DecompressedTooLarge, decompressLimited(a, algorithm, coded.bytes, original.len - 1));
     }
 }
 
@@ -214,9 +205,9 @@ test "malformed and truncated input fails cleanly" {
     inline for (.{ Algorithm.zstd, .brotli, .gzip, .deflate, .zlib }) |algorithm| {
         try std.testing.expectError(Error.CorruptData, decompressLimited(a, algorithm, &garbage, 4096));
         try std.testing.expectError(Error.CorruptData, decompressLimited(a, algorithm, "", 4096));
-        const good = try compress(a, algorithm, "a payload long enough to truncate meaningfully");
-        defer a.free(good);
-        try std.testing.expectError(Error.CorruptData, decompressLimited(a, algorithm, good[0 .. good.len / 2], 4096));
+        const good = try compress(a, algorithm, "a payload long enough to truncate meaningfully", .{ .preferSmaller = false });
+        defer a.free(good.bytes);
+        try std.testing.expectError(Error.CorruptData, decompressLimited(a, algorithm, good.bytes[0 .. good.bytes.len / 2], 4096));
     }
 }
 
@@ -229,17 +220,17 @@ test "large payloads round trip through every algorithm" {
     for (0..original.len / 64) |i| @memset(original[i * 64 ..][0..32], 'a' + @as(u8, @intCast(i % 26)));
 
     inline for (.{ Algorithm.zstd, .brotli, .gzip, .deflate, .zlib }) |algorithm| {
-        const coded = try compress(a, algorithm, original);
-        defer a.free(coded);
-        const back = try decompressLimited(a, algorithm, coded, original.len);
+        const coded = try compress(a, algorithm, original, .{ .preferSmaller = false });
+        defer a.free(coded.bytes);
+        const back = try decompressLimited(a, algorithm, coded.bytes, original.len);
         defer a.free(back);
         try std.testing.expectEqualSlices(u8, original, back);
     }
 }
 
 fn compressAllocationFailureImpl(allocator: Allocator) !void {
-    const out = try compress(allocator, .gzip, "allocation failure payload");
-    allocator.free(out);
+    const out = try compress(allocator, .gzip, "allocation failure payload", .{ .preferSmaller = false });
+    allocator.free(out.bytes);
 }
 
 test "compression propagates allocation failure without leaking" {

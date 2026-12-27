@@ -160,6 +160,7 @@ pub fn unmount(router: *routerMod.Router, cfg: HandlerConfig) void {
     var state: ?*ServerState = null;
     for (router.entries()) |entry| {
         if (entry.userData) |userData| {
+            if (!std.mem.eql(u8, entry.path, cfg.endpoint)) continue;
             if (entry.handler == &handlePost or entry.handler == &handleGet or entry.handler == &handleOptions) {
                 state = @ptrCast(@alignCast(userData));
                 break;

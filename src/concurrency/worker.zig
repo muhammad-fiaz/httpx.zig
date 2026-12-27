@@ -257,6 +257,7 @@ pub const Pool = struct {
 
         for (self.threads) |*t| t.join();
         for (self.extraThreads.items) |*t| t.join();
+        self.extraThreads.clearRetainingCapacity();
 
         self.lifecycleMutex.lockUncancelable(self.io);
         self.joining = false;
@@ -346,17 +347,15 @@ pub const Pool = struct {
             }
             _ = self.activeCount.fetchAdd(1, .acq_rel);
             defer _ = self.activeCount.fetchSub(1, .acq_rel);
-            job.run(job.ctx, job.cancel orelse noopCancel()) catch {
+            // Per-job local flag when caller passes null so a task that writes
+            // `cancel.store(true)` can never poison future jobs process-wide.
+            var localCancel = std.atomic.Value(bool).init(false);
+            job.run(job.ctx, job.cancel orelse &localCancel) catch {
                 _ = self.stats.failed.fetchAdd(1, .monotonic);
                 continue;
             };
             _ = self.stats.completed.fetchAdd(1, .monotonic);
         }
-    }
-
-    var gNoop align(8) = std.atomic.Value(bool).init(false);
-    fn noopCancel() *std.atomic.Value(bool) {
-        return &gNoop;
     }
 };
 

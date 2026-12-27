@@ -765,7 +765,22 @@ pub const Engine = struct {
                 },
                 .x25519 => {
                     self.hybridOffered = false;
+                    if (self.p256Secret) |*s| std.crypto.secureZero(u8, s);
+                    self.p256Secret = null;
                     self.keyShareBuf[0] = .{ .group = .x25519, .keyExchange = &self.localKeypair.public_key };
+                    return self.keyShareBuf[0..1];
+                },
+                .x25519_ml_kem768 => {
+                    var seed: [MlKem.seed_length]u8 = undefined;
+                    defer std.crypto.secureZero(u8, &seed);
+                    try self.io.randomSecure(&seed);
+                    const mlkp = try MlKem.KeyPair.generateDeterministic(seed);
+                    self.hybridMlKem = mlkp;
+                    const pk = mlkp.public_key.toBytes();
+                    @memcpy(self.hybridPublic[0..MLKEM_PK_LEN], &pk);
+                    @memcpy(self.hybridPublic[MLKEM_PK_LEN..], &self.localKeypair.public_key);
+                    self.hybridOffered = true;
+                    self.keyShareBuf[0] = .{ .group = .x25519_ml_kem768, .keyExchange = &self.hybridPublic };
                     return self.keyShareBuf[0..1];
                 },
                 else => {},
@@ -988,10 +1003,10 @@ pub const Engine = struct {
         const encoded = try ch.encode(self.allocator);
         errdefer self.allocator.free(encoded);
 
-        // Patch the obfuscated age, then hash the truncated message and
-        // patch the binder. Both spans are validated by the codec.
-        var ageSpan = try handshakeMod.pskAgeSpan(encoded, 0);
-        std.mem.writeInt(u32, ageSpan[0..], session.obfuscatedAge(nowMs), .big);
+        // Patch the obfuscated age in place, then hash the truncated message
+        // and patch the binder. Both spans are validated by the codec.
+        const ageSpan = try handshakeMod.pskAgeSpan(encoded, 0);
+        std.mem.writeInt(u32, ageSpan, session.obfuscatedAge(nowMs), .big);
         const truncLen = try handshakeMod.pskTruncatedLen(encoded);
         const binder = computeResumptionBinder(&self.transcript, session.suite, encoded[0..truncLen], session.psk[0..hlen]);
         const binderSpan = try handshakeMod.pskBinderSpan(encoded);
@@ -1249,7 +1264,7 @@ pub const Engine = struct {
         defer std.crypto.secureZero(u8, &opened.psk);
         const hlen = handshakeMod.hashLenForSuite(opened.suite);
         if (!suiteSupportsResumption(opened.suite) or (hlen != 32 and hlen != 48)) return false;
-        if (o.binders.len < hlen) return false;
+        if (o.binders.len != hlen) return false;
 
         // RFC 8446 Section 4.4.1 / 4.2.11.2: Compute binder over truncated ClientHello
         // (including pre-HRR `message_hash || HRR` prefix when an HRR occurred).
@@ -1267,8 +1282,16 @@ pub const Engine = struct {
         // Evaluate 0-RTT early data offer for both SHA-256 and SHA-384 suites.
         const clientWantsEarly = handshakeMod.hasEarlyDataExtension(fullCh);
         if (clientWantsEarly and self.maxEarlyData > 0 and opened.maxEarlyData > 0) {
-            const ticketAgeValid = nowMs >= opened.createdMs and
-                (nowMs - opened.createdMs) <= (@as(u64, opened.lifetimeSecs) *| 1000) +| @as(u64, @intCast(sessionMod.ticketSkewMs));
+            const lifetimeMs = @as(u64, opened.lifetimeSecs) *| 1000;
+            const skewMs: u64 = @intCast(sessionMod.ticketSkewMs);
+            const serverAgeValid = nowMs >= opened.createdMs and
+                (nowMs - opened.createdMs) <= lifetimeMs +| skewMs;
+            // RFC 8446 Section 4.2.10: validate the client-reported obfuscated
+            // ticket age against the server's elapsed time within the skew window.
+            const clientAgeMs: u64 = o.obfuscatedAge -% opened.ageAdd;
+            const serverAgeMs: u64 = if (nowMs >= opened.createdMs) nowMs - opened.createdMs else 0;
+            const ageDelta: u64 = if (clientAgeMs >= serverAgeMs) clientAgeMs - serverAgeMs else serverAgeMs - clientAgeMs;
+            const ticketAgeValid = serverAgeValid and ageDelta <= skewMs;
             // Anti-replay protection check (fail closed if replay cache absent or rejects).
             // Atomically records with the ticket's own retention deadline.
             if (ticketAgeValid) {
@@ -2065,8 +2088,12 @@ pub const Engine = struct {
         // falls back to the full handshake — never a fatal alert.
         const usePsk = if (self.resumptionPsk != null and self.pskSuite != null) blk: {
             if (self.pskSuite.? != self.selectedSuite) {
+                if (self.resumptionPsk) |*p| std.crypto.secureZero(u8, p);
                 self.resumptionPsk = null;
                 self.pskSuite = null;
+                self.earlyDataAccepted = false;
+                if (self.clientEarlyTrafficSecret) |*s| std.crypto.secureZero(u8, s);
+                self.clientEarlyTrafficSecret = null;
                 break :blk false;
             }
             break :blk true;
@@ -2346,10 +2373,10 @@ pub const Engine = struct {
                     try certBody.append(self.allocator, @intCast(total & 0xFF));
                     try certBody.appendSlice(self.allocator, listBuf.items);
                 } else {
-                    try certBody.appendSlice(self.allocator, &.{ 0x00, 0x00 });
+                    try certBody.appendSlice(self.allocator, &.{ 0x00, 0x00, 0x00 });
                 }
             } else {
-                try certBody.appendSlice(self.allocator, &.{ 0x00, 0x00 });
+                try certBody.appendSlice(self.allocator, &.{ 0x00, 0x00, 0x00 });
             }
 
             try certMsg.append(self.allocator, @backingInt(handshakeMod.HandshakeType.certificate));

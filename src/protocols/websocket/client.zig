@@ -291,7 +291,7 @@ fn handshake(
 ) !void {
     var keyBuf: [24]u8 = undefined;
     var rawKey: [16]u8 = undefined;
-    io.random(&rawKey);
+    io.randomSecure(&rawKey) catch return Error.HandshakeFailed;
     const key = std.base64.standard.Encoder.encode(&keyBuf, &rawKey);
 
     var authorityBuf: [512]u8 = undefined;
@@ -314,7 +314,7 @@ fn handshake(
     else
         null;
 
-    const request = handshakeMod.buildUpgradeRequestWithOptions(scratch, authority, target, key, .{
+    const request = handshakeMod.buildUpgradeRequest(scratch, authority, target, key, .{
         .extraHeaders = lines.items,
         .subprotocols = config.subprotocols,
         .extensions = extensionOffer,

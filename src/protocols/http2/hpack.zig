@@ -193,15 +193,23 @@ const DynTable = struct {
 
     /// Inserts newest-first. An entry larger than maxSize is dropped
     /// after emptying (per RFC it empties the table but is not stored).
+    /// Copies `name` and `value` before eviction so slices aliasing an
+    /// existing dynamic entry stay valid even when evicted.
     fn insert(self: *DynTable, name: []const u8, value: []const u8) !void {
         const size = entrySize(name, value);
-        self.evictFor(size);
-        const entry_bytes = size orelse return;
-        if (entry_bytes > self.maxSize) return; // emptied, not stored
+        const entry_bytes = size orelse {
+            self.evictFor(null);
+            return;
+        };
+        if (entry_bytes > self.maxSize) {
+            self.evictFor(entry_bytes);
+            return; // emptied, not stored
+        }
         const buf = try self.allocator.alloc(u8, name.len + value.len);
         errdefer self.allocator.free(buf);
         @memcpy(buf[0..name.len], name);
         @memcpy(buf[name.len..], value);
+        self.evictFor(entry_bytes);
         try self.entries.insert(self.allocator, 0, .{ .buf = buf, .name_len = name.len });
         self.size += entry_bytes;
     }
@@ -383,6 +391,12 @@ pub const Decoder = struct {
                 defer {
                     self.freeString(lit.name);
                     self.freeString(lit.value);
+                }
+                // Copy borrowed dynamic-table name before `dyn.insert` so eviction
+                // (or an oversized entry clearing the table) can never dangle `lit.name.data`.
+                if (!lit.name.owned) {
+                    const ownedName = try self.allocator.dupe(u8, lit.name.data);
+                    lit.name = .{ .data = ownedName, .owned = true };
                 }
                 // The dynamic table keeps its own copy (RFC 7541 Section 2.3.2).
                 self.dyn.insert(lit.name.data, lit.value.data) catch return Error.OutOfMemory;
@@ -619,10 +633,25 @@ pub const Encoder = struct {
         try out.appendSlice(gpa, data);
     }
 
-    /// Encodes one header field into `out`.
+    /// Encodes one header field into `out` using `self.allocator` for `out` growth.
     pub fn encode(
         self: *Encoder,
         out: *std.ArrayList(u8),
+        nameIn: []const u8,
+        value: []const u8,
+        indexing: Indexing,
+        forceLiteral: bool,
+    ) !void {
+        return self.encodeWithAlloc(out, self.allocator, nameIn, value, indexing, forceLiteral);
+    }
+
+    /// Encodes one header field into `out` using `outAlloc` for `out` growth
+    /// (allowing callers to back short blocks with stack memory while dynamic
+    /// table entries remain owned by `self.allocator`).
+    pub fn encodeWithAlloc(
+        self: *Encoder,
+        out: *std.ArrayList(u8),
+        outAlloc: Allocator,
         nameIn: []const u8,
         value: []const u8,
         indexing: Indexing,
@@ -635,10 +664,10 @@ pub const Encoder = struct {
             var tmp: [10]u8 = undefined;
             if (min < sz) {
                 const n = try pint.encode(tmp[0..], 5, 0x20, min);
-                try out.appendSlice(self.allocator, tmp[0..n]);
+                try out.appendSlice(outAlloc, tmp[0..n]);
             }
             const n = try pint.encode(tmp[0..], 5, 0x20, sz);
-            try out.appendSlice(self.allocator, tmp[0..n]);
+            try out.appendSlice(outAlloc, tmp[0..n]);
         }
 
         var name_stack: [name_stack_size]u8 = undefined;
@@ -655,7 +684,7 @@ pub const Encoder = struct {
         if (!forceLiteral and indexing != .never) {
             if (self.findFullIndex(name, value)) |full| {
                 const n = try pint.encode(ib[0..], 7, 0x80, full);
-                try out.appendSlice(self.allocator, ib[0..n]);
+                try out.appendSlice(outAlloc, ib[0..n]);
                 return;
             }
         }
@@ -668,46 +697,46 @@ pub const Encoder = struct {
                     const op: u8 = 0x00;
                     if (nameRef.idx != 0 and !forceLiteral) {
                         const n = try pint.encode(ib[0..], 4, op, nameRef.idx);
-                        try out.appendSlice(self.allocator, ib[0..n]);
+                        try out.appendSlice(outAlloc, ib[0..n]);
                     } else {
-                        try out.append(self.allocator, op);
-                        try emitString(out, self.allocator, name);
+                        try out.append(outAlloc, op);
+                        try emitString(out, outAlloc, name);
                     }
-                    try emitString(out, self.allocator, value);
+                    try emitString(out, outAlloc, value);
                 } else {
                     try self.dyn.insert(name, value);
                     const op: u8 = 0x40;
                     if (nameRef.idx != 0 and !forceLiteral) {
                         const n = try pint.encode(ib[0..], 6, op, nameRef.idx);
-                        try out.appendSlice(self.allocator, ib[0..n]);
+                        try out.appendSlice(outAlloc, ib[0..n]);
                     } else {
-                        try out.append(self.allocator, op);
-                        try emitString(out, self.allocator, name);
+                        try out.append(outAlloc, op);
+                        try emitString(out, outAlloc, name);
                     }
-                    try emitString(out, self.allocator, value);
+                    try emitString(out, outAlloc, value);
                 }
             },
             .without => {
                 const op: u8 = 0x00;
                 if (nameRef.idx != 0 and !forceLiteral) {
                     const n = try pint.encode(ib[0..], 4, op, nameRef.idx);
-                    try out.appendSlice(self.allocator, ib[0..n]);
+                    try out.appendSlice(outAlloc, ib[0..n]);
                 } else {
-                    try out.append(self.allocator, op);
-                    try emitString(out, self.allocator, name);
+                    try out.append(outAlloc, op);
+                    try emitString(out, outAlloc, name);
                 }
-                try emitString(out, self.allocator, value);
+                try emitString(out, outAlloc, value);
             },
             .never => {
                 const op: u8 = 0x10;
                 if (nameRef.idx != 0 and !forceLiteral) {
                     const n = try pint.encode(ib[0..], 4, op, nameRef.idx);
-                    try out.appendSlice(self.allocator, ib[0..n]);
+                    try out.appendSlice(outAlloc, ib[0..n]);
                 } else {
-                    try out.append(self.allocator, op);
-                    try emitString(out, self.allocator, name);
+                    try out.append(outAlloc, op);
+                    try emitString(out, outAlloc, name);
                 }
-                try emitString(out, self.allocator, value);
+                try emitString(out, outAlloc, value);
             },
         }
     }

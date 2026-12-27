@@ -454,26 +454,17 @@ pub fn parseResponse(allocator: Allocator, msg: []const u8) !Response {
                 var txtPos = offset;
                 var txtOut = std.ArrayList(u8).empty;
                 errdefer txtOut.deinit(allocator);
+                errdefer allocator.free(name);
                 while (txtPos < rdataEnd) {
                     const chunkLen = msg[txtPos];
                     txtPos += 1;
                     if (txtPos + chunkLen > rdataEnd) {
-                        txtOut.deinit(allocator);
-                        allocator.free(name);
                         return error.InvalidRecordLength;
                     }
-                    txtOut.appendSlice(allocator, msg[txtPos..][0..chunkLen]) catch |err| {
-                        txtOut.deinit(allocator);
-                        allocator.free(name);
-                        return err;
-                    };
+                    try txtOut.appendSlice(allocator, msg[txtPos..][0..chunkLen]);
                     txtPos += chunkLen;
                 }
-                rr.txt = txtOut.toOwnedSlice(allocator) catch |err| {
-                    txtOut.deinit(allocator);
-                    allocator.free(name);
-                    return err;
-                };
+                rr.txt = try txtOut.toOwnedSlice(allocator);
             },
             .srv => {
                 if (rdlength < 7) {
@@ -499,6 +490,7 @@ pub fn parseResponse(allocator: Allocator, msg: []const u8) !Response {
         }
         offset += rdlength;
 
+        errdefer rr.deinit(allocator);
         try answers.append(allocator, rr);
         // Note: names are freed by Response.deinit via each RR.
     }

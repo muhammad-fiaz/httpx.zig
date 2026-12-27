@@ -45,19 +45,9 @@ fn mapError(err: anyerror) Error {
     return Error.CorruptData;
 }
 
-/// Compresses `data` at the given level into an owned Zstandard frame.
-pub fn compressWithLevel(allocator: Allocator, data: []const u8, level: i32) Error![]u8 {
-    return dep.compressWithLevel(allocator, data, level) catch |err| return mapError(err);
-}
-
-/// Compresses `data` with explicit options into an owned Zstandard frame.
-pub fn compressWithOptions(allocator: Allocator, data: []const u8, options: Options) Error![]u8 {
+/// Compresses `data` into an owned Zstandard frame using `options`.
+pub fn compress(allocator: Allocator, data: []const u8, options: Options) Error![]u8 {
     return dep.compressWithOptions(allocator, data, .{ .level = options.level }) catch |err| return mapError(err);
-}
-
-/// Compresses `data` with default options.
-pub fn compress(allocator: Allocator, data: []const u8) Error![]u8 {
-    return compressWithLevel(allocator, data, defaultLevel);
 }
 
 /// Decompresses all Zstandard frames with the default output ceiling.
@@ -135,14 +125,14 @@ pub fn isFrame(data: []const u8) bool {
 test "zstd independent roundtrip, empty, large, malformed, and bounded" {
     const a = std.testing.allocator;
     const original = common.repeated("zstd independent roundtrip payload ", 64);
-    const coded = try compress(a, original);
+    const coded = try compress(a, original, .{});
     defer a.free(coded);
     try std.testing.expect(isFrame(coded));
     const back = try decompress(a, coded);
     defer a.free(back);
     try std.testing.expectEqualStrings(original, back);
 
-    const empty = try compress(a, "");
+    const empty = try compress(a, "", .{});
     defer a.free(empty);
     const emptyBack = try decompressLimited(a, empty, 0);
     defer a.free(emptyBack);
@@ -158,7 +148,7 @@ test "zstd independent roundtrip, empty, large, malformed, and bounded" {
     var prng = std.Random.DefaultPrng.init(77);
     prng.random().bytes(large);
     for (0..large.len / 64) |i| @memset(large[i * 64 ..][0..32], 'q');
-    const largeCoded = try compress(a, large);
+    const largeCoded = try compress(a, large, .{});
     defer a.free(largeCoded);
     const largeBack = try decompressLimited(a, largeCoded, large.len);
     defer a.free(largeBack);
@@ -189,7 +179,7 @@ test "zstd streaming wrapper encodes chunks into a valid frame" {
 test "zstd streaming decompressor handles chunked output" {
     const a = std.testing.allocator;
     const original = common.repeated("zstd streaming decode ", 64);
-    const coded = try compress(a, original);
+    const coded = try compress(a, original, .{});
     defer a.free(coded);
 
     var decompressor = StreamingDecompressor.init(a);
@@ -212,9 +202,9 @@ test "zstd streaming decompressor handles chunked output" {
 
 test "zstd decodes concatenated and skippable frames and enforces ratio limit" {
     const a = std.testing.allocator;
-    const f1 = try compress(a, "first-frame-");
+    const f1 = try compress(a, "first-frame-", .{});
     defer a.free(f1);
-    const f2 = try compress(a, "second-frame");
+    const f2 = try compress(a, "second-frame", .{});
     defer a.free(f2);
 
     var combined: std.ArrayList(u8) = .empty;
@@ -237,7 +227,7 @@ test "zstd decodes concatenated and skippable frames and enforces ratio limit" {
     const zeros = try a.alloc(u8, 128 * 1024);
     defer a.free(zeros);
     @memset(zeros, 0);
-    const bomb = try compress(a, zeros);
+    const bomb = try compress(a, zeros, .{});
     defer a.free(bomb);
     try std.testing.expectError(Error.DecompressedTooLarge, decompressLimitedWithRatio(a, bomb, 256 * 1024, 10));
 }

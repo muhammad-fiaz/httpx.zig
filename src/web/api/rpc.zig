@@ -305,7 +305,7 @@ pub const grpc = struct {
         defer if (owned) |buf| allocator.free(buf);
 
         if (useGzip) {
-            owned = try compression.compress(allocator, .gzip, payload);
+            owned = (try compression.compress(allocator, .gzip, payload, .{ .preferSmaller = false })).bytes;
             body = owned.?;
         }
         if (body.len > std.math.maxInt(u32)) return FrameError.FrameTooLarge;
@@ -1300,8 +1300,10 @@ pub const webtransport = struct {
     pub fn decodeDatagram(datagram: []const u8) !DecodedDatagram {
         var off: usize = 0;
         const quarterId = try varint.decode(datagram, &off);
+        const sessionStreamId = std.math.mul(u64, quarterId, 4) catch return error.InvalidQuarterStreamId;
+        if (sessionStreamId >= (@as(u64, 1) << 62)) return error.InvalidQuarterStreamId;
         return .{
-            .sessionStreamId = quarterId * 4,
+            .sessionStreamId = sessionStreamId,
             .payload = datagram[off..],
         };
     }

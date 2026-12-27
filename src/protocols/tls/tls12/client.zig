@@ -677,7 +677,7 @@ pub fn continueFromServerHello(
         verifyMod.verifySpkiPin(ders, opts.pinnedSpkiSha256) catch return error.CertificateUntrusted;
     }
 
-    // 2b. Optional CertificateStatus (OCSP stapling, RFC 6066 §8) + SCT validation (RFC 6962)
+    // 2b. Optional CertificateStatus (OCSP stapling, RFC 6066 §8) + SCT list parsing (RFC 6962)
     if (sh.statusRequest) {
         const csMsg = try nextHs(allocator, socket, &hsBuf);
         defer allocator.free(csMsg.raw);
@@ -719,6 +719,7 @@ pub fn continueFromServerHello(
         }
     }
     if (ske.sigAlg == cipher.sigAlgEcdsaP256Sha256 or ske.sigAlg == cipher.sigAlgEcdsaP384Sha384) {
+        if (sh.suite.isRsa()) return error.CertificateSignatureInvalid;
         var leaf = certMod.X509Certificate.parseDer(ders[0]) catch return error.TlsHandshakeFailed;
         const curve = switch (leaf.parsed.pub_key_algo) {
             .X9_62_id_ecPublicKey => |c| c,
@@ -769,6 +770,7 @@ pub fn continueFromServerHello(
             else => return error.CertificateSignatureInvalid,
         }
     } else if (ske.sigAlg == cipher.sigAlgEd25519) {
+        if (sh.suite.isRsa()) return error.CertificateSignatureInvalid;
         var leaf = certMod.X509Certificate.parseDer(ders[0]) catch return error.TlsHandshakeFailed;
         if (leaf.parsed.pub_key_algo != .curveEd25519) return error.CertificateSignatureInvalid;
         if (ske.signature.len != Ed25519.Signature.encoded_length) return error.CertificateSignatureInvalid;
@@ -783,6 +785,7 @@ pub fn continueFromServerHello(
         @memcpy(signed[64..][0..ske.params.len], ske.params);
         sig.verify(signed[0 .. 64 + ske.params.len], leafPub) catch return error.CertificateSignatureInvalid;
     } else if (ske.sigAlg == cipher.sigAlgRsaPssRsaeSha256 or ske.sigAlg == cipher.sigAlgRsaPssRsaeSha384 or ske.sigAlg == cipher.sigAlgRsaPssRsaeSha512 or ske.sigAlg == cipher.sigAlgRsaPkcs1Sha256 or ske.sigAlg == cipher.sigAlgRsaPkcs1Sha384 or ske.sigAlg == cipher.sigAlgRsaPkcs1Sha512) {
+        if (!sh.suite.isRsa()) return error.CertificateSignatureInvalid;
         var signed: [32 + 32 + 4 + 97]u8 = undefined;
         @memcpy(signed[0..32], &clientRandom);
         @memcpy(signed[32..64], &sh.random);

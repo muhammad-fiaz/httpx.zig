@@ -11,7 +11,7 @@
 //! References:
 //!   - RFC 4291 — IP Version 6 Addressing Architecture
 //!   - RFC 5952 — A Recommendation for IPv6 Text Representation
-//!   - RFC 6874 — IPv6 Zone Identifiers in URIs
+//!   - RFC 9844 — Entering IPv6 Zone Identifiers in User Interfaces (obsoletes RFC 6874)
 //!   - RFC 4007 — IPv6 Scoped Address Architecture
 
 const std = @import("std");
@@ -195,20 +195,31 @@ pub fn matchesCidr(peer: []const u8, rule: []const u8) bool {
     const slash = std.mem.indexOfScalar(u8, trimmed, '/');
     const host = if (slash) |i| trimmed[0..i] else trimmed;
 
-    var peerAddr = Address.parseIp(std.mem.trim(u8, peer, " \t")) catch
-        return std.ascii.eqlIgnoreCase(peer, trimmed);
-    var ruleAddr = Address.parseIp(host) catch
-        return std.ascii.eqlIgnoreCase(peer, trimmed);
+    var peerAddr = Address.parseIp(std.mem.trim(u8, peer, " \t")) catch return false;
+    var ruleAddr = Address.parseIp(host) catch return false;
+
+    const rawMaxBits: u8 = if (ruleAddr.family == .ip4) 32 else 128;
+    var bits: u8 = if (slash) |i|
+        std.fmt.parseInt(u8, trimmed[i + 1 ..], 10) catch return false
+    else
+        rawMaxBits;
+    if (bits > rawMaxBits) return false;
 
     if (peerAddr.toV4MappedView()) |v| peerAddr = v;
-    if (ruleAddr.toV4MappedView()) |v| ruleAddr = v;
+    if (ruleAddr.toV4MappedView()) |v| {
+        if (bits >= 96) {
+            ruleAddr = v;
+            bits -= 96;
+        } else if (peerAddr.family == .ip4) {
+            // Preserve the IPv6 prefix length by comparing both as v4-mapped IPv6.
+            var mappedBytes: [16]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0 };
+            @memcpy(mappedBytes[12..16], peerAddr.bytes[0..4]);
+            peerAddr = .{ .family = .ip6, .bytes = mappedBytes, .port = peerAddr.port };
+        }
+    }
     if (peerAddr.family != ruleAddr.family) return false;
 
     const maxBits: u8 = if (peerAddr.family == .ip4) 32 else 128;
-    const bits: u8 = if (slash) |i|
-        std.fmt.parseInt(u8, trimmed[i + 1 ..], 10) catch return false
-    else
-        maxBits;
     if (bits > maxBits) return false;
 
     var i: usize = 0;
@@ -465,19 +476,31 @@ pub const Cidr = struct {
     /// Returns true if `addr` falls within this CIDR prefix.
     /// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are matched against IPv4 prefixes.
     pub fn contains(self: Cidr, addr: Address) bool {
+        var prefixNet = self.network;
+        var netBits = self.prefixLen;
         var target = addr;
-        if (self.network.family == .ip4 and target.family == .ip6) {
-            target = target.toV4MappedView() orelse return false;
+        if (prefixNet.toV4MappedView()) |nv| {
+            if (netBits >= 96) {
+                prefixNet = nv;
+                netBits -= 96;
+            }
         }
-        if (self.network.family != target.family) return false;
-        const fullBytes: usize = @divTrunc(self.prefixLen, 8);
-        const remBits: u3 = @intCast(self.prefixLen % 8);
-        if (fullBytes > 0 and !std.mem.eql(u8, self.network.bytes[0..fullBytes], target.bytes[0..fullBytes])) {
+        if (prefixNet.family == .ip4 and target.family == .ip6) {
+            target = target.toV4MappedView() orelse return false;
+        } else if (prefixNet.family == .ip6 and target.family == .ip4) {
+            var mappedBytes: [16]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0 };
+            @memcpy(mappedBytes[12..16], target.bytes[0..4]);
+            target = .{ .family = .ip6, .bytes = mappedBytes, .port = target.port };
+        }
+        if (prefixNet.family != target.family) return false;
+        const fullBytes: usize = @divTrunc(netBits, 8);
+        const remBits: u3 = @intCast(netBits % 8);
+        if (fullBytes > 0 and !std.mem.eql(u8, prefixNet.bytes[0..fullBytes], target.bytes[0..fullBytes])) {
             return false;
         }
         if (remBits == 0) return true;
         const mask: u8 = @as(u8, 0xFF) << @intCast(@as(u8, 8) - remBits);
-        return (self.network.bytes[fullBytes] & mask) == (target.bytes[fullBytes] & mask);
+        return (prefixNet.bytes[fullBytes] & mask) == (target.bytes[fullBytes] & mask);
     }
 
     /// Parses `ipText` and checks whether it falls within this CIDR prefix.

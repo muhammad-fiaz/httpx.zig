@@ -21,7 +21,7 @@ fn typedSchema(comptime T: type) type {
 }
 
 /// FTP server errors.
-pub const Error = error{ InvalidConfig, AcceptFailed, ReadFailed, WriteFailed, ProtocolError, OutOfMemory, TlsHandshakeFailed };
+pub const Error = error{ InvalidConfig, InvalidHost, AcceptFailed, ReadFailed, WriteFailed, ProtocolError, OutOfMemory, TlsHandshakeFailed };
 
 const CallbacksSchema = z.objectOf(.{
     .context = z.withDefault(typedSchema(?*anyopaque), null),
@@ -676,6 +676,9 @@ const Session = struct {
         fn deinit(self: *DataChannel, allocator: Allocator) void {
             if (self.tls) |b| {
                 self.tls = null;
+                // RFC 4217 §10: send TLS close_notify before tearing down the
+                // FTPS data channel so peers distinguish clean EOF from truncation.
+                b.conn.sendCloseNotify();
                 b.conn.deinit();
                 b.socket.close();
                 allocator.destroy(b);
@@ -795,7 +798,10 @@ const Session = struct {
             defer data.deinit(self.allocator);
             var b: [16384]u8 = undefined;
             while (true) {
-                const n = data.read(&b) catch break;
+                const n = data.read(&b) catch {
+                    try self.reply("426 Connection closed; transfer aborted");
+                    return true;
+                };
                 if (n == 0) break;
                 if (uploadExceedsLimit(self.cfg.maxUploadSize, bytes.items.len, n)) {
                     try self.reply("552 Upload exceeds configured limit");

@@ -87,7 +87,7 @@ pub const RequestStream = struct {
         const ric = self.qpack.sectionRic();
         var prefix = std.ArrayList(u8).empty;
         defer prefix.deinit(self.allocator);
-        try self.qpack.encodePrefix(&prefix, ric, ric);
+        try self.qpack.encodePrefix(&prefix, ric, self.qpack.sectionBaseValue());
 
         // Wrap in HEADERS frame
         var out = std.ArrayList(u8).empty;
@@ -152,7 +152,7 @@ pub const RequestStream = struct {
         const ric = self.qpack.sectionRic();
         var prefix = std.ArrayList(u8).empty;
         defer prefix.deinit(self.allocator);
-        try self.qpack.encodePrefix(&prefix, ric, ric);
+        try self.qpack.encodePrefix(&prefix, ric, self.qpack.sectionBaseValue());
 
         var out = std.ArrayList(u8).empty;
         errdefer out.deinit(self.allocator);
@@ -197,7 +197,7 @@ pub const RequestStream = struct {
         const ric = self.qpack.sectionRic();
         var prefix = std.ArrayList(u8).empty;
         defer prefix.deinit(self.allocator);
-        try self.qpack.encodePrefix(&prefix, ric, ric);
+        try self.qpack.encodePrefix(&prefix, ric, self.qpack.sectionBaseValue());
 
         var out = std.ArrayList(u8).empty;
         errdefer out.deinit(self.allocator);
@@ -1288,7 +1288,7 @@ test "h3conn decoder acks drain concatenated" {
     const ric1 = penc.sectionRic();
     var s1 = std.ArrayList(u8).empty;
     defer s1.deinit(a);
-    try penc.encodePrefix(&s1, ric1, ric1);
+    try penc.encodePrefix(&s1, ric1, penc.sectionBaseValue());
     try s1.appendSlice(a, f1.items);
     penc.beginSection();
     var f2 = std.ArrayList(u8).empty;
@@ -1301,7 +1301,7 @@ test "h3conn decoder acks drain concatenated" {
     const ric2 = penc.sectionRic();
     var s2 = std.ArrayList(u8).empty;
     defer s2.deinit(a);
-    try penc.encodePrefix(&s2, ric2, ric2);
+    try penc.encodePrefix(&s2, ric2, penc.sectionBaseValue());
     try s2.appendSlice(a, f2.items);
     const encBytes = try penc.takeEncoderBytes();
     defer a.free(encBytes);
@@ -1370,7 +1370,7 @@ test "h3conn blocked streams retry together" {
     const ric = penc.sectionRic();
     var s1 = std.ArrayList(u8).empty;
     defer s1.deinit(a);
-    try penc.encodePrefix(&s1, ric, ric);
+    try penc.encodePrefix(&s1, ric, penc.sectionBaseValue());
     try s1.appendSlice(a, f1.items);
     const encBytes = try penc.takeEncoderBytes();
     defer a.free(encBytes);
@@ -1419,7 +1419,7 @@ test "h3conn enforces the advertised qpack blocked stream limit" {
     const ric = penc.sectionRic();
     var section = std.ArrayList(u8).empty;
     defer section.deinit(a);
-    try penc.encodePrefix(&section, ric, ric);
+    try penc.encodePrefix(&section, ric, penc.sectionBaseValue());
     try section.appendSlice(a, fields.items);
 
     var hfb: [16]u8 = undefined;

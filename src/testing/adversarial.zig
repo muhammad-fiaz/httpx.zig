@@ -20,6 +20,8 @@ const gzip = @import("../compression/gzip.zig");
 const zlib = @import("../compression/zlib.zig");
 const brotli = @import("../compression/brotli.zig");
 const zstd = @import("../compression/zstd.zig");
+const flate = @import("../compression/flate.zig");
+const tls13Record = @import("../protocols/tls/tls13/record.zig");
 const h2Frame = @import("../protocols/http2/frame.zig");
 const quicPacket = @import("../protocols/quic/packet.zig");
 const wsFrame = @import("../protocols/websocket/frame.zig");
@@ -456,11 +458,84 @@ test "fuzz: compression decoders" {
     });
 }
 
+fn fuzzBoundedDirectWriter(_: void, smith: *std.testing.Smith) anyerror!void {
+    const a = std.testing.allocator;
+    var buf: [512]u8 = undefined;
+    const len = smith.sliceWithHash(&buf, 0);
+    if (len < 2) return;
+    const container: std.compress.flate.Container = switch (buf[0] % 3) {
+        0 => .raw,
+        1 => .zlib,
+        else => .gzip,
+    };
+    const maxSizes = [_]usize{ 0, 1, 16, 256, 4096, 65536 };
+    const maxSize = maxSizes[buf[1] % maxSizes.len];
+    const input = buf[2..len];
+    if (flate.decompressLimited(a, container, input, maxSize)) |out| {
+        defer a.free(out);
+        try std.testing.expect(out.len <= maxSize);
+    } else |_| {}
+}
+
+fn fuzzTls13EncodeRecordInto(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buf: [1024]u8 = undefined;
+    const len = smith.sliceWithHash(&buf, 0);
+    if (len < 2) return;
+    const cipher: tls13Record.RecordCipher = switch (buf[0] % 3) {
+        0 => .aes128Gcm,
+        1 => .aes256Gcm,
+        else => .chacha20Poly1305,
+    };
+    const seq: u64 = buf[1];
+    const payload = buf[2..len];
+    const key16: [16]u8 = @splat(0x42);
+    const key32: [32]u8 = @splat(0x24);
+    const key: []const u8 = if (cipher == .aes128Gcm) &key16 else &key32;
+    const iv: [12]u8 = @splat(0x99);
+
+    var wire: [tls13Record.maxRecordWire]u8 = undefined;
+    const written = try tls13Record.encodeRecordInto(&wire, .application_data, payload, seq, key, &iv, cipher);
+    const ref = try tls13Record.encodeRecord(.application_data, payload, seq, key, &iv, cipher);
+    try std.testing.expectEqualSlices(u8, ref.bytes[0..ref.len], wire[0..written]);
+
+    var plain: [1024 + 16]u8 = undefined;
+    const dec = try tls13Record.decodeRecord(wire[0..written], &plain, seq, key, &iv, cipher);
+    try std.testing.expectEqual(tls13Record.ContentType.application_data, dec.contentType);
+    try std.testing.expectEqualSlices(u8, payload, dec.plaintext);
+
+    if (written > 0) {
+        try std.testing.expectError(
+            error.BufferTooSmall,
+            tls13Record.encodeRecordInto(wire[0 .. written - 1], .application_data, payload, seq, key, &iv, cipher),
+        );
+    }
+}
+
 test "fuzz: template parser and renderer" {
     try std.testing.fuzz({}, fuzzTemplate, .{
         .corpus = &.{
             "{{ 1 + 2 }}",
             "{% for x in range(3) %}{{ x }}{% endfor %}",
+        },
+    });
+}
+
+test "fuzz: BoundedDirectWriter flate decompression" {
+    try std.testing.fuzz({}, fuzzBoundedDirectWriter, .{
+        .corpus = &.{
+            &.{ 2, 4, 0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff },
+            &.{ 1, 2, 0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01 },
+            &.{ 0, 0, 0x03, 0x00 },
+        },
+    });
+}
+
+test "fuzz: TLS 1.3 encodeRecordInto parity and roundtrip" {
+    try std.testing.fuzz({}, fuzzTls13EncodeRecordInto, .{
+        .corpus = &.{
+            &.{ 0, 0 },
+            &.{ 1, 7, 'h', 'e', 'l', 'l', 'o' },
+            &.{ 2, 42, 0x00, 0xff, 0xaa, 0x55 },
         },
     });
 }

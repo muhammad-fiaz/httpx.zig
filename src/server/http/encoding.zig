@@ -67,7 +67,7 @@ pub fn encodeResponseBody(
 
     var cfg = config;
     cfg.preferSmaller = false;
-    const result = try compression.compressWithConfig(allocator, algorithmFor(selected), body, cfg);
+    const result = try compression.compress(allocator, algorithmFor(selected), body, cfg);
     if (config.preferSmaller and result.bytes.len >= body.len) {
         if (contentNegotiation.quality(header, .identity) > 0) {
             allocator.free(result.bytes);

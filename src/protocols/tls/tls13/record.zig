@@ -57,28 +57,27 @@ pub const EncodedRecord = struct {
     len: usize,
 };
 
-/// Encode one TLS 1.3 record into a byte buffer.
-/// Content type is appended inside the encrypted payload per TLS 1.3.
-pub fn encodeRecord(
+/// Encode one TLS 1.3 record directly into `out`, encrypting in place.
+/// Returns the number of wire bytes written to `out`.
+pub fn encodeRecordInto(
+    out: []u8,
     contentType: ContentType,
     plaintext: []const u8,
     sequenceNumber: u64,
     key: []const u8,
     ivBase: []const u8,
     cipher: RecordCipher,
-) !EncodedRecord {
+) !usize {
     if (sequenceNumber == std.math.maxInt(u64)) return error.SequenceOverflow;
     if (plaintext.len > maxRecordPlaintext) return error.RecordTooLarge;
     if (key.len != cipher.keyLen()) return error.InvalidKeyLength;
     if (ivBase.len != cipher.ivLen()) return error.InvalidIvLength;
 
-    // Build inner plaintext: content || ContentType(1 byte)
-    var inner: [maxRecordPlaintext + 1]u8 = undefined;
-    @memcpy(inner[0..plaintext.len], plaintext);
-    inner[plaintext.len] = @backingInt(contentType);
     const total = plaintext.len + 1;
+    const wireLen = 5 + total + cipher.tagLen();
+    if (out.len < wireLen) return error.BufferTooSmall;
 
-    // Construct nonce: ivBase XOR sequenceNumber (96-bit big-endian)
+    // Construct nonce: ivBase XOR sequenceNumber (96-bit big-endian).
     var nonce: [12]u8 = undefined;
     @memcpy(&nonce, ivBase[0..12]);
     const sn = std.mem.nativeToBig(u64, sequenceNumber);
@@ -92,31 +91,39 @@ pub fn encodeRecord(
     nonce[10] ^= snBytes[6];
     nonce[11] ^= snBytes[7];
 
-    // Associated data = record header (5 bytes)
-    var header: [5]u8 = undefined;
-    header[0] = @backingInt(ContentType.application_data); // Always opaque in TLS 1.3
-    header[1] = 3; // legacyMajor
-    header[2] = 3; // legacyMinor
+    // Associated data = record header (5 bytes).
+    out[0] = @backingInt(ContentType.application_data);
+    out[1] = 3;
+    out[2] = 3;
     const ctLen: u16 = @intCast(total + cipher.tagLen());
-    header[3] = @intCast(ctLen >> 8);
-    header[4] = @intCast(ctLen & 0xFF);
+    out[3] = @intCast(ctLen >> 8);
+    out[4] = @intCast(ctLen & 0xFF);
 
-    // Encrypt with selected cipher
-    var ciphertext: [maxRecordPlaintext + 1]u8 = undefined;
-    var tag: [16]u8 = undefined;
+    const payload = out[5..][0..total];
+    @memcpy(payload[0..plaintext.len], plaintext);
+    payload[plaintext.len] = @backingInt(contentType);
+    const tag: *[16]u8 = out[5 + total ..][0..16];
 
     switch (cipher) {
-        .aes128Gcm => Aes128Gcm.encrypt(ciphertext[0..total], &tag, inner[0..total], &header, nonce, key[0..16].*),
-        .aes256Gcm => Aes256Gcm.encrypt(ciphertext[0..total], &tag, inner[0..total], &header, nonce, key[0..32].*),
-        .chacha20Poly1305 => ChaCha20Poly1305.encrypt(ciphertext[0..total], &tag, inner[0..total], &header, nonce, key[0..32].*),
+        .aes128Gcm => Aes128Gcm.encrypt(payload, tag, payload, out[0..5], nonce, key[0..16].*),
+        .aes256Gcm => Aes256Gcm.encrypt(payload, tag, payload, out[0..5], nonce, key[0..32].*),
+        .chacha20Poly1305 => ChaCha20Poly1305.encrypt(payload, tag, payload, out[0..5], nonce, key[0..32].*),
     }
+    return wireLen;
+}
 
-    // Assemble: header + ciphertext + tag
+/// Encode one TLS 1.3 record into a byte buffer.
+/// Content type is appended inside the encrypted payload per TLS 1.3.
+pub fn encodeRecord(
+    contentType: ContentType,
+    plaintext: []const u8,
+    sequenceNumber: u64,
+    key: []const u8,
+    ivBase: []const u8,
+    cipher: RecordCipher,
+) !EncodedRecord {
     var result: EncodedRecord = .{ .bytes = undefined, .len = 0 };
-    @memcpy(result.bytes[0..5], &header);
-    @memcpy(result.bytes[5..][0..total], ciphertext[0..total]);
-    @memcpy(result.bytes[5 + total ..][0..16], &tag);
-    result.len = 5 + total + cipher.tagLen();
+    result.len = try encodeRecordInto(&result.bytes, contentType, plaintext, sequenceNumber, key, ivBase, cipher);
     return result;
 }
 
@@ -434,4 +441,20 @@ test "decodeRecord accepts RFC 8446 padded record up to maxRecordPlaintext + 256
     try std.testing.expectEqual(ContentType.application_data, dec.contentType);
     try std.testing.expectEqual(@as(usize, maxRecordPlaintext), dec.plaintext.len);
     try std.testing.expectEqual(@as(u8, 'x'), dec.plaintext[0]);
+}
+
+test "encodeRecordInto encrypts in place across all TLS 1.3 ciphers" {
+    const key16: [16]u8 = @splat(0x11);
+    const key32: [32]u8 = @splat(0x22);
+    const iv: [12]u8 = @splat(0x55);
+    const msg = "in-place tls 1.3 record payload test";
+    inline for (.{ RecordCipher.aes128Gcm, RecordCipher.aes256Gcm, RecordCipher.chacha20Poly1305 }) |cipher| {
+        const key: []const u8 = if (cipher == .aes128Gcm) &key16 else &key32;
+        var buf: [maxRecordWire]u8 = undefined;
+        const written = try encodeRecordInto(&buf, .application_data, msg, 7, key, &iv, cipher);
+        var plain: [msg.len + 16]u8 = undefined;
+        const dec = try decodeRecord(buf[0..written], &plain, 7, key, &iv, cipher);
+        try std.testing.expectEqual(ContentType.application_data, dec.contentType);
+        try std.testing.expectEqualStrings(msg, dec.plaintext);
+    }
 }

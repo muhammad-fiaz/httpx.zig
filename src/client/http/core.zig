@@ -153,6 +153,22 @@ pub const ResolvedAddresses = struct {
 ///
 /// Every field has a safe production default, so `.{}` is a complete
 /// configuration. Per-request options always override these values.
+/// Client structured logging options (built-in default or custom replacement).
+const ClientLoggingOptionsSchema = z.objectOf(.{
+    // Enables the built-in default stderr logger when no custom handler or callback is set. Defaults to `false`.
+    .enabled = z.withDefault(z.boolean(.{}), false),
+    // ANSI color policy for the built-in default logger (honors TTY and `NO_COLOR`). Defaults to `.auto`.
+    .color = z.withDefault(z.enumType(logging.ColorMode, .{}), .auto),
+    // Optional context-carrying client event handler (replaces the built-in default).
+    .handler = z.withDefault(typedSchema(?logging.ClientEventHandler), null),
+    // Optional client event callback (replaces the built-in default).
+    .callback = z.withDefault(typedSchema(?logging.ClientEventCallback), null),
+    // Minimum severity delivered to the handler/callback/default logger. Defaults to `.info`.
+    .level = z.withDefault(z.enumType(logging.Level, .{}), .info),
+}, .{});
+/// Client logging options.
+pub const LoggingOptions = ClientLoggingOptionsSchema.Value;
+
 const ConfigSchema = z.objectOf(.{
     // Maximum redirects followed for one request. Defaults to `10`.
     .maxRedirects = z.withDefault(z.integer(u8, .{}), 10),
@@ -160,7 +176,9 @@ const ConfigSchema = z.objectOf(.{
     .followRedirects = z.withDefault(z.boolean(.{}), true),
     // Keep-alive connection pool configuration. Defaults to `PoolConfig{}`.
     .pool = z.withDefault(poolNs.PoolConfigSchema, .{}),
-    // Optional observer callback for client lifecycle events. Defaults to `null`.
+    // Structured logging configuration (built-in default or custom replacement).
+    .logging = z.withDefault(ClientLoggingOptionsSchema, .{}),
+    // Optional observer callback for client lifecycle events (shorthand; replaces built-in default). Defaults to `null`.
     .eventCallback = z.withDefault(z.custom(?logging.ClientEventCallback, .{
         .check = struct {
             fn accept(_: ?logging.ClientEventCallback) bool {
@@ -1314,9 +1332,16 @@ pub const Client = struct {
 
         const sids = self.allocator.alloc(?u64, requests.len) catch return Error.OutOfMemory;
         defer self.allocator.free(sids);
+        // Keep SliceReader backing structs alive until waitResponse finishes
+        // pumping request bodies on every multiplexed stream.
+        const readers = self.allocator.alloc(req.SliceReader, requests.len) catch return Error.OutOfMemory;
+        defer self.allocator.free(readers);
 
         var authBuf: [300]u8 = undefined;
-        const authority = std.fmt.bufPrint(&authBuf, "{s}:{d}", .{ firstUri.host, port }) catch return false;
+        const authority = if (std.mem.indexOfScalar(u8, firstUri.host, ':') != null)
+            std.fmt.bufPrint(&authBuf, "[{s}]:{d}", .{ firstUri.host, port }) catch return false
+        else
+            std.fmt.bufPrint(&authBuf, "{s}:{d}", .{ firstUri.host, port }) catch return false;
 
         for (requests, 0..) |r, i| {
             const u = uriMod.parse(r.url) catch {
@@ -1330,16 +1355,18 @@ pub const Client = struct {
                 u.path;
             defer if (u.query.len > 0) self.allocator.free(path);
 
+            const bodySource: ?req.BodySource = if (r.body) |body| blk: {
+                readers[i] = req.SliceReader.init(body);
+                break :blk readers[i].source();
+            } else null;
+
             const sid = pc.client.startRequestStreaming(
                 r.method.toString(),
                 "https",
                 authority,
                 path,
                 r.headers,
-                if (r.body) |body| blk: {
-                    var reader = req.SliceReader.init(body);
-                    break :blk reader.source();
-                } else null,
+                bodySource,
                 &pc.pump,
                 pc.dest,
                 timeoutMs,
@@ -1370,12 +1397,23 @@ pub const Client = struct {
             };
             const headers = self.allocator.alloc(req.Header, h3Resp.headers.len) catch {
                 h3Resp.deinit();
+                for (results[0..i]) |*prev| {
+                    switch (prev.*) {
+                        .ok => |*ok| ok.deinit(),
+                        .err => {},
+                    }
+                }
                 return Error.OutOfMemory;
             };
             for (h3Resp.headers, 0..) |h, hi| {
                 headers[hi] = .{ .name = h.name, .value = h.value };
             }
             self.allocator.free(h3Resp.headers);
+            for (h3Resp.trailers) |t| {
+                self.allocator.free(t.name);
+                self.allocator.free(t.value);
+            }
+            self.allocator.free(h3Resp.trailers);
             results[i] = .{ .ok = .{
                 .allocator = self.allocator,
                 .status = h3Resp.status,
@@ -1420,24 +1458,32 @@ pub const Client = struct {
             var tlsOwner = tlsClientMod.Client.init(self.allocator, self.io, .{}) catch return false;
             defer tlsOwner.deinit();
             const box = self.allocator.create(h2t.TlsBox) catch return Error.OutOfMemory;
-            errdefer self.allocator.destroy(box);
+            var boxOwned = true;
+            defer if (boxOwned) self.allocator.destroy(box);
             box.sock = tcp.connectAddressStream(self.io, &dst) catch return false;
-            errdefer box.sock.close();
+            var sockOwned = true;
+            defer if (sockOwned) box.sock.close();
             box.conn = tlsOwner.connect(&box.sock, firstUri.host, .{
                 .verify = tlsOpts.verify,
                 .caPem = tlsOpts.caPem,
                 .caBundle = tlsOpts.caBundle,
                 .clientCertPem = tlsOpts.clientCertPem,
                 .clientKeyPem = tlsOpts.clientKeyPem,
+                .minVersion = tlsOpts.minVersion,
+                .maxVersion = tlsOpts.maxVersion,
                 .alpn = &.{.h2},
                 .allowTruncation = tlsOpts.allowTruncation,
             }) catch return false;
+            var connOwned = true;
+            defer if (connOwned) box.conn.deinit();
             if (box.conn.alpn() != .h2) {
-                box.conn.deinit();
-                self.allocator.destroy(box);
                 return Error.AlpnNegotiationFailed;
             }
-            break :blk h2t.PooledConn.wrapTls(self.allocator, box) catch return false;
+            const wrapped = h2t.PooledConn.wrapTls(self.allocator, box) catch return false;
+            connOwned = false;
+            sockOwned = false;
+            boxOwned = false;
+            break :blk wrapped;
         };
         defer {
             if (pc.isReusable()) {
@@ -1451,7 +1497,10 @@ pub const Client = struct {
         defer self.allocator.free(sids);
 
         var authBuf: [300]u8 = undefined;
-        const authority = std.fmt.bufPrint(&authBuf, "{s}:{d}", .{ firstUri.host, port }) catch return false;
+        const authority = if (std.mem.indexOfScalar(u8, firstUri.host, ':') != null)
+            std.fmt.bufPrint(&authBuf, "[{s}]:{d}", .{ firstUri.host, port }) catch return false
+        else
+            std.fmt.bufPrint(&authBuf, "{s}:{d}", .{ firstUri.host, port }) catch return false;
 
         for (requests, 0..) |r, i| {
             const u = uriMod.parse(r.url) catch {
@@ -1504,6 +1553,11 @@ pub const Client = struct {
                 } };
                 continue;
             };
+            for (h2Resp.trailers) |t| {
+                self.allocator.free(t.name);
+                self.allocator.free(t.value);
+            }
+            self.allocator.free(h2Resp.trailers);
             results[i] = .{ .ok = .{
                 .allocator = self.allocator,
                 .status = h2Resp.status,
@@ -1548,15 +1602,21 @@ pub const Client = struct {
         return self.requestStream(url, .{
             .method = .GET,
             .headers = mergedHeaders.items,
-            .timeoutMs = if (@hasField(T, "timeoutMs")) opts.timeoutMs else null,
-            .connectTimeoutMs = if (@hasField(T, "connectTimeoutMs")) opts.connectTimeoutMs else null,
-            .readTimeoutMs = if (@hasField(T, "readTimeoutMs")) opts.readTimeoutMs else null,
-            .tls = if (@hasField(T, "tls")) opts.tls else null,
-            .auth = if (@hasField(T, "auth")) opts.auth else null,
-            .proxy = if (@hasField(T, "proxy")) opts.proxy else null,
-            .cancel = if (@hasField(T, "cancel")) opts.cancel else null,
-            .http2 = if (@hasField(T, "http2")) opts.http2 else null,
-            .http3 = if (@hasField(T, "http3")) opts.http3 else null,
+            .timeoutMs = if (@hasField(T, "timeoutMs")) opts.timeoutMs else @as(?u64, null),
+            .tls = if (@hasField(T, "tls")) opts.tls else @as(?req.TlsOptions, null),
+            .basicAuth = if (@hasField(T, "basicAuth")) opts.basicAuth else @as(?[]const u8, null),
+            .bearerAuth = if (@hasField(T, "bearerAuth")) opts.bearerAuth else @as(?[]const u8, null),
+            .proxy = if (@hasField(T, "proxy")) opts.proxy else @as(?[]const u8, null),
+            .proxyChain = if (@hasField(T, "proxyChain")) opts.proxyChain else @as([]const []const u8, &.{}),
+            .cancel = if (@hasField(T, "cancel")) opts.cancel else @as(?*const std.atomic.Value(bool), null),
+            .http10 = if (@hasField(T, "http10")) opts.http10 else @as(?bool, null),
+            .http11 = if (@hasField(T, "http11")) opts.http11 else @as(?bool, null),
+            .http2 = if (@hasField(T, "http2")) opts.http2 else @as(?bool, null),
+            .http3 = if (@hasField(T, "http3")) opts.http3 else @as(?bool, null),
+            .followRedirects = if (@hasField(T, "followRedirects")) opts.followRedirects else @as(?bool, null),
+            .maxRedirects = if (@hasField(T, "maxRedirects")) opts.maxRedirects else @as(?u8, null),
+            .allowLfLineEndings = if (@hasField(T, "allowLfLineEndings")) opts.allowLfLineEndings else @as(?bool, null),
+            .maxResponseSize = if (@hasField(T, "maxResponseSize")) opts.maxResponseSize else @as(?usize, null),
         });
     }
 
@@ -2622,7 +2682,7 @@ pub const Client = struct {
             } else if (method == .GET or method == .HEAD) {
                 switch (hc.lookup(self.allocator, method, cacheUrl, hdrs.items[0..origHdrLen])) {
                     .hit => |cachedResp| {
-                        if (self.config.eventCallback) |cb| cb(.{
+                        self.emitClientEvent(.{
                             .kind = .requestCompleted,
                             .level = .info,
                             .method = @tagName(method),
@@ -2649,7 +2709,7 @@ pub const Client = struct {
                         if (hc.lookupStaleWhileRevalidate(self.allocator, method, cacheUrl, hdrs.items[0..origHdrLen])) |swr| {
                             if (swr.ifNoneMatch) |v| self.allocator.free(v);
                             if (swr.ifModifiedSince) |v| self.allocator.free(v);
-                            if (self.config.eventCallback) |cb| cb(.{
+                            self.emitClientEvent(.{
                                 .kind = .requestCompleted,
                                 .level = .info,
                                 .method = @tagName(method),
@@ -2698,7 +2758,7 @@ pub const Client = struct {
                         if (hc.lookupStaleWhileRevalidate(self.allocator, method, cacheUrl, hdrs.items[0..origHdrLen])) |swr| {
                             if (swr.ifNoneMatch) |v| self.allocator.free(v);
                             if (swr.ifModifiedSince) |v| self.allocator.free(v);
-                            if (self.config.eventCallback) |cb| cb(.{
+                            self.emitClientEvent(.{
                                 .kind = .requestCompleted,
                                 .level = .info,
                                 .method = @tagName(method),
@@ -2817,7 +2877,7 @@ pub const Client = struct {
                     hc.store(method, cacheUrl, hdrs.items[0..origHdrLen], &finalResp, reqTimeSec, respTimeSec);
                 }
             }
-            if (self.config.eventCallback) |cb| cb(.{
+            self.emitClientEvent(.{
                 .kind = .requestCompleted,
                 .level = .info,
                 .method = @tagName(method),
@@ -2826,10 +2886,21 @@ pub const Client = struct {
             });
             return finalResp;
         } else |e| {
-            if (!streaming and useHttpCache) {
+            const allowStaleOnErr = switch (e) {
+                Error.Cancelled,
+                Error.OutOfMemory,
+                Error.InvalidUrl,
+                Error.InvalidConfig,
+                Error.TlsCertificateNotVerified,
+                Error.TlsHandshakeFailed,
+                Error.ResponseTooLarge,
+                => false,
+                else => true,
+            };
+            if (allowStaleOnErr and !streaming and useHttpCache) {
                 const hc = &self.httpCache.?;
                 if (hc.lookupStaleIfError(self.allocator, method, cacheUrl, hdrs.items[0..origHdrLen])) |staleResp| {
-                    if (self.config.eventCallback) |cb| cb(.{
+                    self.emitClientEvent(.{
                         .kind = .requestCompleted,
                         .level = .info,
                         .method = @tagName(method),
@@ -2839,7 +2910,7 @@ pub const Client = struct {
                     return staleResp;
                 }
             }
-            if (self.config.eventCallback) |cb| cb(.{
+            self.emitClientEvent(.{
                 .kind = .requestFailed,
                 .level = .err,
                 .method = @tagName(method),
@@ -2849,12 +2920,38 @@ pub const Client = struct {
             return e;
         }
     }
+
+    fn emitClientEvent(self: *const Client, event: logging.ClientEvent) void {
+        const logCfg = self.config.logging;
+        const customCb = logCfg.callback orelse self.config.eventCallback;
+        if (logCfg.handler == null and customCb == null and !logCfg.enabled) return;
+        if (@backingInt(event.level) < @backingInt(logCfg.level)) return;
+        // Always redact userinfo and sensitive query params before invoking any sink.
+        var redactedBuf: [512]u8 = undefined;
+        var ev = event;
+        if (ev.url.len > 0) ev.url = logging.redactUrl(ev.url, &redactedBuf);
+        if (logCfg.handler) |h| {
+            h.emit(ev);
+        } else if (customCb) |cb| {
+            cb(ev);
+        } else if (logCfg.enabled) {
+            logging.defaultClientLog(self.io, logCfg.color, ev);
+        }
+    }
 };
 
 test "explicit client init/deinit" {
     const io = std.Io.Threaded.global_single_threaded.io();
     var c = Client.init(std.testing.allocator, io, .{});
     defer c.deinit();
+    // Force type-checking of Client.sse against RequestOptions validation.
+    _ = &Client.sse;
+    const SseCheck = struct {
+        fn check(cli: *Client) Error!ResponseStream {
+            return cli.sse("http://127.0.0.1:1/events", .{ .timeoutMs = @as(?u64, 50) });
+        }
+    };
+    _ = &SseCheck.check;
 }
 
 test "client exposes shared request and fetch entry points" {

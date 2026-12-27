@@ -1174,8 +1174,14 @@ fn filterFormat(allocator: Allocator, value: Value, args: []const Value, kwargs:
                     }
                 } else {
                     const scaled = @round(af * pow10);
-                    const whole: u64 = @intFromFloat(@trunc(scaled / pow10));
-                    const frac: u64 = @intFromFloat(scaled - @as(f64, @floatFromInt(whole)) * pow10);
+                    var whole: u64 = @intFromFloat(@trunc(scaled / pow10));
+                    const fracRaw = scaled - @as(f64, @floatFromInt(whole)) * pow10;
+                    var frac: u64 = if (fracRaw <= 0)
+                        0
+                    else if (fracRaw >= pow10) blk: {
+                        whole +%= 1;
+                        break :blk 0;
+                    } else @intFromFloat(fracRaw);
                     var fracBuf: [32]u8 = undefined;
                     const fs = std.fmt.bufPrint(&fracBuf, "{d}", .{frac}) catch return error.RenderError;
                     var padBuf: [64]u8 = undefined;
@@ -1188,12 +1194,12 @@ fn filterFormat(allocator: Allocator, value: Value, args: []const Value, kwargs:
                         const sign: []const u8 = if (plus) "+" else if (space) " " else "";
                         body = std.fmt.bufPrint(&num, "{s}{d}.{s}", .{ sign, whole, padBuf[0 .. pi + fs.len] }) catch return error.RenderError;
                     }
+                    _ = &frac;
                 }
                 if (spec == 'F') {
-                    var up: [64]u8 = undefined;
-                    @memcpy(up[0..body.len], body);
-                    for (up[0..body.len]) |*ch| ch.* = std.ascii.toUpper(ch.*);
-                    body = up[0..body.len];
+                    // `body` always slices into `num` (mutable outer stack buffer).
+                    for (num[0..body.len]) |*ch| ch.* = std.ascii.toUpper(ch.*);
+                    body = num[0..body.len];
                 }
                 try padFormatted(&out, allocator, body, width, left, zero);
             },
@@ -1302,12 +1308,14 @@ fn filterGroupby(allocator: Allocator, value: Value, args: []const Value, kwargs
             try members.items[fi].append(allocator, item);
         } else {
             var mem = std.ArrayList(Value).empty;
-            errdefer mem.deinit(allocator);
+            var memMoved = false;
+            errdefer if (!memMoved) mem.deinit(allocator);
             try mem.append(allocator, item);
-            errdefer members.deinit(allocator);
-            try members.append(allocator, mem);
-            errdefer _ = members.pop();
-            try groupKeys.append(allocator, key);
+            try members.ensureUnusedCapacity(allocator, 1);
+            try groupKeys.ensureUnusedCapacity(allocator, 1);
+            members.appendAssumeCapacity(mem);
+            memMoved = true;
+            groupKeys.appendAssumeCapacity(key);
         }
     }
     var groups = std.ArrayList(Value).empty;
@@ -1592,10 +1600,23 @@ fn filterToJson(allocator: Allocator, value: Value, args: []const Value, kwargs:
         if (raw < 0 or raw > 16) return error.RenderError;
         indent = @intCast(raw);
     }
-    var out = std.ArrayList(u8).empty;
-    errdefer out.deinit(allocator);
-    try writeJsonValue(&out, allocator, value, indent, 0);
-    return .{ .rawHtml = try out.toOwnedSlice(allocator) };
+    var raw = std.ArrayList(u8).empty;
+    defer raw.deinit(allocator);
+    try writeJsonValue(&raw, allocator, value, indent, 0);
+    // Escape HTML-significant characters as valid JSON \uXXXX escapes so
+    // `tojson` returned as `.rawHtml` cannot break out of `<script>` or attributes.
+    var safe = std.ArrayList(u8).empty;
+    errdefer safe.deinit(allocator);
+    for (raw.items) |ch| {
+        switch (ch) {
+            '<' => try safe.appendSlice(allocator, "\\u003c"),
+            '>' => try safe.appendSlice(allocator, "\\u003e"),
+            '&' => try safe.appendSlice(allocator, "\\u0026"),
+            '\'' => try safe.appendSlice(allocator, "\\u0027"),
+            else => try safe.append(allocator, ch),
+        }
+    }
+    return .{ .rawHtml = try safe.toOwnedSlice(allocator) };
 }
 
 fn filterUnique(allocator: Allocator, value: Value, args: []const Value, kwargs: []const FilterKwarg) !Value {
@@ -4370,7 +4391,7 @@ test "Renderer supports extended Jinja filters" {
         .{ .src = "{{ users|sum(\"age\") }}", .want = "72" },
         .{ .src = "{{ [1]|sum(start=10) }}", .want = "11" },
         .{ .src = "{{ m|tojson }}", .want = "{\"a\": 1}" },
-        .{ .src = "{{ \"<b>\"|tojson }}", .want = "\"<b>\"" },
+        .{ .src = "{{ \"<b>\"|tojson }}", .want = "\"\\u003cb\\u003e\"" },
         .{ .src = "{{ \"a\x01b\"|tojson }}", .want = "\"a\\u0001b\"" },
         .{ .src = "{{ [1,2,1,3]|unique|join(\",\") }}", .want = "1,2,3" },
         .{ .src = "{{ [\"a\",\"A\",\"b\"]|unique|join(\",\") }}", .want = "a,b" },

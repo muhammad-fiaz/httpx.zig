@@ -308,17 +308,185 @@ pub const X509Certificate = struct {
         return false;
     }
 
+    fn matchRfc822Constraint(constraint: []const u8, name: []const u8) bool {
+        if (constraint.len == 0) return true;
+        const nameAt = std.mem.lastIndexOfScalar(u8, name, '@') orelse return false;
+        const nameLocal = name[0..nameAt];
+        const nameHost = name[nameAt + 1 ..];
+        if (std.mem.lastIndexOfScalar(u8, constraint, '@')) |cAt| {
+            return std.mem.eql(u8, constraint[0..cAt], nameLocal) and
+                std.ascii.eqlIgnoreCase(constraint[cAt + 1 ..], nameHost);
+        }
+        if (constraint[0] == '.') {
+            return nameHost.len > constraint.len and std.ascii.endsWithIgnoreCase(nameHost, constraint);
+        }
+        return std.ascii.eqlIgnoreCase(nameHost, constraint);
+    }
+
+    fn extractUriHost(raw: []const u8) ?[]const u8 {
+        const schemeEnd = std.mem.indexOf(u8, raw, "://") orelse return null;
+        var rest = raw[schemeEnd + 3 ..];
+        if (std.mem.indexOfAny(u8, rest, "/?#")) |end| rest = rest[0..end];
+        if (std.mem.lastIndexOfScalar(u8, rest, '@')) |at| rest = rest[at + 1 ..];
+        if (rest.len == 0) return null;
+        if (rest[0] == '[') {
+            const close = std.mem.indexOfScalar(u8, rest, ']') orelse return null;
+            return rest[1..close];
+        }
+        if (std.mem.indexOfScalar(u8, rest, ':')) |colon| return rest[0..colon];
+        return rest;
+    }
+
+    fn matchUriConstraint(constraint: []const u8, rawUri: []const u8) bool {
+        if (constraint.len == 0) return true;
+        const host = extractUriHost(rawUri) orelse return false;
+        if (constraint[0] == '.') {
+            return host.len > constraint.len and std.ascii.endsWithIgnoreCase(host, constraint);
+        }
+        return std.ascii.eqlIgnoreCase(host, constraint);
+    }
+
+    fn isDnStringTag(tag: u8) bool {
+        return switch (tag) {
+            0x0C, // UTF8String
+            0x13, // PrintableString
+            0x14, // TeletexString
+            0x16, // IA5String
+            0x1C, // UniversalString
+            0x1E, // BMPString
+            => true,
+            else => false,
+        };
+    }
+
+    fn isAsciiWs(c: u8) bool {
+        return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+    }
+
+    /// RFC 5280 §7.1 DN string comparison: trims leading/trailing whitespace,
+    /// collapses internal whitespace runs to a single space, and ignores ASCII case.
+    fn dnStringsEqual(a: []const u8, b: []const u8) bool {
+        var i: usize = 0;
+        var j: usize = 0;
+        while (i < a.len and isAsciiWs(a[i])) i += 1;
+        while (j < b.len and isAsciiWs(b[j])) j += 1;
+        var aEnd = a.len;
+        var bEnd = b.len;
+        while (aEnd > i and isAsciiWs(a[aEnd - 1])) aEnd -= 1;
+        while (bEnd > j and isAsciiWs(b[bEnd - 1])) bEnd -= 1;
+
+        while (i < aEnd and j < bEnd) {
+            const ca = a[i];
+            const cb = b[j];
+            if (isAsciiWs(ca) and isAsciiWs(cb)) {
+                while (i < aEnd and isAsciiWs(a[i])) i += 1;
+                while (j < bEnd and isAsciiWs(b[j])) j += 1;
+                continue;
+            }
+            if (isAsciiWs(ca) != isAsciiWs(cb)) return false;
+            if (std.ascii.toLower(ca) != std.ascii.toLower(cb)) return false;
+            i += 1;
+            j += 1;
+        }
+        return i == aEnd and j == bEnd;
+    }
+
+    fn dnAttrValuesEqual(cTag: u8, cVal: []const u8, tTag: u8, tVal: []const u8) bool {
+        if (isDnStringTag(cTag) and isDnStringTag(tTag)) {
+            return dnStringsEqual(cVal, tVal);
+        }
+        return cTag == tTag and std.mem.eql(u8, cVal, tVal);
+    }
+
+    /// True when every AttributeTypeAndValue in `cRdn` matches an entry in `tRdn`.
+    fn rdnMatches(cRdn: []const u8, tRdn: []const u8) TlsError!bool {
+        var cp: usize = 0;
+        while (cp < cRdn.len) {
+            const cAtv = readDerTlv(cRdn, cp, cRdn.len) orelse return TlsError.InvalidCertificate;
+            if (cAtv.tag != 0x30) return TlsError.InvalidCertificate;
+            cp = cAtv.contentEnd;
+            const cOid = readDerTlv(cRdn, cAtv.contentStart, cAtv.contentEnd) orelse return TlsError.InvalidCertificate;
+            if (cOid.tag != 0x06) return TlsError.InvalidCertificate;
+            const cVal = readDerTlv(cRdn, cOid.contentEnd, cAtv.contentEnd) orelse return TlsError.InvalidCertificate;
+            if (cVal.contentEnd != cAtv.contentEnd) return TlsError.InvalidCertificate;
+            const cOidBytes = cRdn[cOid.contentStart..cOid.contentEnd];
+            const cValBytes = cRdn[cVal.contentStart..cVal.contentEnd];
+
+            var matched = false;
+            var tp: usize = 0;
+            while (tp < tRdn.len) {
+                const tAtv = readDerTlv(tRdn, tp, tRdn.len) orelse return TlsError.InvalidCertificate;
+                if (tAtv.tag != 0x30) return TlsError.InvalidCertificate;
+                tp = tAtv.contentEnd;
+                const tOid = readDerTlv(tRdn, tAtv.contentStart, tAtv.contentEnd) orelse return TlsError.InvalidCertificate;
+                if (tOid.tag != 0x06) return TlsError.InvalidCertificate;
+                const tVal = readDerTlv(tRdn, tOid.contentEnd, tAtv.contentEnd) orelse return TlsError.InvalidCertificate;
+                if (tVal.contentEnd != tAtv.contentEnd) return TlsError.InvalidCertificate;
+                if (std.mem.eql(u8, cOidBytes, tRdn[tOid.contentStart..tOid.contentEnd]) and
+                    dnAttrValuesEqual(cVal.tag, cValBytes, tVal.tag, tRdn[tVal.contentStart..tVal.contentEnd]))
+                {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) return false;
+        }
+        return true;
+    }
+
+    /// RFC 5280 §4.2.1.10 directoryName prefix match: `constraintDer` and
+    /// `targetDer` are raw DER `Name` SEQUENCEs (including outer 0x30 TLV).
+    fn matchDirectoryNameConstraint(constraintDer: []const u8, targetDer: []const u8) TlsError!bool {
+        const cSeq = readDerTlv(constraintDer, 0, constraintDer.len) orelse return TlsError.InvalidCertificate;
+        if (cSeq.tag != 0x30 or cSeq.contentEnd != constraintDer.len) return TlsError.InvalidCertificate;
+        const tSeq = readDerTlv(targetDer, 0, targetDer.len) orelse return TlsError.InvalidCertificate;
+        if (tSeq.tag != 0x30 or tSeq.contentEnd != targetDer.len) return TlsError.InvalidCertificate;
+
+        var cp = cSeq.contentStart;
+        var tp = tSeq.contentStart;
+        while (cp < cSeq.contentEnd) {
+            if (tp >= tSeq.contentEnd) return false;
+            const cRdn = readDerTlv(constraintDer, cp, cSeq.contentEnd) orelse return TlsError.InvalidCertificate;
+            if (cRdn.tag != 0x31) return TlsError.InvalidCertificate;
+            const tRdn = readDerTlv(targetDer, tp, tSeq.contentEnd) orelse return TlsError.InvalidCertificate;
+            if (tRdn.tag != 0x31) return TlsError.InvalidCertificate;
+            if (!(try rdnMatches(constraintDer[cRdn.contentStart..cRdn.contentEnd], targetDer[tRdn.contentStart..tRdn.contentEnd]))) {
+                return false;
+            }
+            cp = cRdn.contentEnd;
+            tp = tRdn.contentEnd;
+        }
+        return true;
+    }
+
+    fn validateSubtrees(inner: []const u8, start: usize, end: usize, hasDirName: *bool) TlsError!void {
+        var pos = start;
+        while (pos < end) {
+            const st = readDerTlv(inner, pos, end) orelse return TlsError.InvalidCertificate;
+            if (st.tag != 0x30) return TlsError.InvalidCertificate;
+            pos = st.contentEnd;
+            const base = readDerTlv(inner, st.contentStart, st.contentEnd) orelse return TlsError.InvalidCertificate;
+            // RFC 5280 §4.2.1.10 forbids minimum/maximum usage in TLS certificates; fail closed.
+            if (base.contentEnd < st.contentEnd) return TlsError.InvalidCertificate;
+            if (base.tag == 0xA4) {
+                hasDirName.* = true;
+                // Validate the inner Name SEQUENCE up front so malformed constraints fail closed.
+                const nameSeq = readDerTlv(inner, base.contentStart, base.contentEnd) orelse return TlsError.InvalidCertificate;
+                if (nameSeq.tag != 0x30 or nameSeq.contentEnd != base.contentEnd) return TlsError.InvalidCertificate;
+            }
+        }
+    }
+
     /// Validates RFC 5280 Section 4.2.1.10 NameConstraints on this CA
-    /// certificate against `leaf`'s Subject Alternative Names (`dNSName` and
-    /// `iPAddress`).
+    /// certificate against `leaf`'s Subject DN and Subject Alternative Names.
+    ///
+    /// Enforces `dNSName` (0x82), `iPAddress` (0x87), `rfc822Name` (0x81),
+    /// `uniformResourceIdentifier` (0x86), and `directoryName` (0xA4).
+    /// Fails closed on any other constrained GeneralName type present in `leaf`.
     pub fn checkNameConstraints(self: X509Certificate, leaf: X509Certificate) TlsError!void {
         const inner = self.findExtension(&[_]u8{ 0x55, 0x1D, 0x1E }) orelse return;
         const seq = readDerTlv(inner, 0, inner.len) orelse return TlsError.InvalidCertificate;
         if (seq.tag != 0x30 or seq.contentEnd != inner.len) return TlsError.InvalidCertificate;
-
-        const sanExt = leaf.findExtension(&[_]u8{ 0x55, 0x1D, 0x11 }) orelse return;
-        const sanSeq = readDerTlv(sanExt, 0, sanExt.len) orelse return TlsError.InvalidCertificate;
-        if (sanSeq.tag != 0x30 or sanSeq.contentEnd != sanExt.len) return TlsError.InvalidCertificate;
 
         var permStart: ?usize = null;
         var permEnd: usize = 0;
@@ -328,9 +496,11 @@ pub const X509Certificate = struct {
         while (p < seq.contentEnd) {
             const sub = readDerTlv(inner, p, seq.contentEnd) orelse return TlsError.InvalidCertificate;
             if (sub.tag == 0xA0) {
+                if (permStart != null) return TlsError.InvalidCertificate;
                 permStart = sub.contentStart;
                 permEnd = sub.contentEnd;
             } else if (sub.tag == 0xA1) {
+                if (exclStart != null) return TlsError.InvalidCertificate;
                 exclStart = sub.contentStart;
                 exclEnd = sub.contentEnd;
             } else {
@@ -339,25 +509,78 @@ pub const X509Certificate = struct {
             p = sub.contentEnd;
         }
 
-        // Check every DNS/IP SAN in leaf against excluded and permitted subtrees.
+        var hasDirName = false;
+        if (permStart) |ps| try validateSubtrees(inner, ps, permEnd, &hasDirName);
+        if (exclStart) |es| try validateSubtrees(inner, es, exclEnd, &hasDirName);
+
+        // RFC 5280 §4.2.1.10: directoryName constraints apply to Subject DN
+        // (when non-empty) even if Subject Alternative Name is absent.
+        if (hasDirName) {
+            const subj = leaf.subject();
+            if (subj.len > 0) {
+                const subjSeq = readDerTlv(subj, 0, subj.len) orelse return TlsError.InvalidCertificate;
+                if (subjSeq.tag == 0x30 and subjSeq.contentStart < subjSeq.contentEnd) {
+                    if (exclStart) |es| {
+                        var ep = es;
+                        while (ep < exclEnd) {
+                            const st = readDerTlv(inner, ep, exclEnd) orelse return TlsError.InvalidCertificate;
+                            ep = st.contentEnd;
+                            const base = readDerTlv(inner, st.contentStart, st.contentEnd) orelse return TlsError.InvalidCertificate;
+                            if (base.tag != 0xA4) continue;
+                            if (try matchDirectoryNameConstraint(inner[base.contentStart..base.contentEnd], subj)) {
+                                return TlsError.CertificateHostMismatch;
+                            }
+                        }
+                    }
+                    if (permStart) |ps| {
+                        var sawDir = false;
+                        var allowed = false;
+                        var pp = ps;
+                        while (pp < permEnd) {
+                            const st = readDerTlv(inner, pp, permEnd) orelse return TlsError.InvalidCertificate;
+                            pp = st.contentEnd;
+                            const base = readDerTlv(inner, st.contentStart, st.contentEnd) orelse return TlsError.InvalidCertificate;
+                            if (base.tag != 0xA4) continue;
+                            sawDir = true;
+                            if (try matchDirectoryNameConstraint(inner[base.contentStart..base.contentEnd], subj)) {
+                                allowed = true;
+                            }
+                        }
+                        if (sawDir and !allowed) return TlsError.CertificateHostMismatch;
+                    }
+                }
+            }
+        }
+
+        const sanExt = leaf.findExtension(&[_]u8{ 0x55, 0x1D, 0x11 }) orelse return;
+        const sanSeq = readDerTlv(sanExt, 0, sanExt.len) orelse return TlsError.InvalidCertificate;
+        if (sanSeq.tag != 0x30 or sanSeq.contentEnd != sanExt.len) return TlsError.InvalidCertificate;
+
+        // Check every SAN in leaf against excluded and permitted subtrees.
         var sp = sanSeq.contentStart;
         while (sp < sanSeq.contentEnd) {
             const gn = readDerTlv(sanExt, sp, sanSeq.contentEnd) orelse return TlsError.InvalidCertificate;
             sp = gn.contentEnd;
-            if (gn.tag != 0x82 and gn.tag != 0x87) continue;
             const nameBytes = sanExt[gn.contentStart..gn.contentEnd];
+            const supported = gn.tag == 0x81 or gn.tag == 0x82 or gn.tag == 0x86 or gn.tag == 0x87 or gn.tag == 0xA4;
 
             if (exclStart) |es| {
                 var ep = es;
                 while (ep < exclEnd) {
                     const st = readDerTlv(inner, ep, exclEnd) orelse return TlsError.InvalidCertificate;
-                    if (st.tag != 0x30) return TlsError.InvalidCertificate;
                     ep = st.contentEnd;
                     const base = readDerTlv(inner, st.contentStart, st.contentEnd) orelse return TlsError.InvalidCertificate;
-                    if (base.contentEnd < st.contentEnd) return TlsError.InvalidCertificate;
                     if (base.tag != gn.tag) continue;
+                    if (!supported) return TlsError.CertificateHostMismatch;
                     const cBytes = inner[base.contentStart..base.contentEnd];
-                    const matched = if (gn.tag == 0x82) matchDnsConstraint(cBytes, nameBytes) else matchIpConstraint(cBytes, nameBytes);
+                    const matched = switch (gn.tag) {
+                        0x81 => matchRfc822Constraint(cBytes, nameBytes),
+                        0x82 => matchDnsConstraint(cBytes, nameBytes),
+                        0x86 => matchUriConstraint(cBytes, nameBytes),
+                        0x87 => matchIpConstraint(cBytes, nameBytes),
+                        0xA4 => try matchDirectoryNameConstraint(cBytes, nameBytes),
+                        else => unreachable,
+                    };
                     if (matched) return TlsError.CertificateHostMismatch;
                 }
             }
@@ -368,14 +591,20 @@ pub const X509Certificate = struct {
                 var pp = ps;
                 while (pp < permEnd) {
                     const st = readDerTlv(inner, pp, permEnd) orelse return TlsError.InvalidCertificate;
-                    if (st.tag != 0x30) return TlsError.InvalidCertificate;
                     pp = st.contentEnd;
                     const base = readDerTlv(inner, st.contentStart, st.contentEnd) orelse return TlsError.InvalidCertificate;
-                    if (base.contentEnd < st.contentEnd) return TlsError.InvalidCertificate;
                     if (base.tag != gn.tag) continue;
+                    if (!supported) return TlsError.CertificateHostMismatch;
                     sawSameType = true;
                     const cBytes = inner[base.contentStart..base.contentEnd];
-                    const matched = if (gn.tag == 0x82) matchDnsConstraint(cBytes, nameBytes) else matchIpConstraint(cBytes, nameBytes);
+                    const matched = switch (gn.tag) {
+                        0x81 => matchRfc822Constraint(cBytes, nameBytes),
+                        0x82 => matchDnsConstraint(cBytes, nameBytes),
+                        0x86 => matchUriConstraint(cBytes, nameBytes),
+                        0x87 => matchIpConstraint(cBytes, nameBytes),
+                        0xA4 => try matchDirectoryNameConstraint(cBytes, nameBytes),
+                        else => unreachable,
+                    };
                     if (matched) allowed = true;
                 }
                 if (sawSameType and !allowed) return TlsError.CertificateHostMismatch;
@@ -581,7 +810,7 @@ test "isCa ignores spoofed basicConstraints OID outside TBSCertificate extension
     try std.testing.expect(!forgedView.isCa());
 }
 
-test "NameConstraints matches DNS and IPv4/IPv6 CIDR constraints" {
+test "NameConstraints matches DNS, IPv4/IPv6 CIDR, rfc822Name, and URI constraints" {
     try std.testing.expect(X509Certificate.matchDnsConstraint("example.com", "example.com"));
     try std.testing.expect(X509Certificate.matchDnsConstraint("example.com", "sub.example.com"));
     try std.testing.expect(!X509Certificate.matchDnsConstraint("example.com", "notexample.com"));
@@ -591,6 +820,128 @@ test "NameConstraints matches DNS and IPv4/IPv6 CIDR constraints" {
     // 10.0.0.0/8
     try std.testing.expect(X509Certificate.matchIpConstraint(&.{ 10, 0, 0, 0, 255, 0, 0, 0 }, &.{ 10, 1, 2, 3 }));
     try std.testing.expect(!X509Certificate.matchIpConstraint(&.{ 10, 0, 0, 0, 255, 0, 0, 0 }, &.{ 192, 168, 1, 1 }));
+
+    // rfc822Name
+    try std.testing.expect(X509Certificate.matchRfc822Constraint("example.com", "alice@EXAMPLE.COM"));
+    try std.testing.expect(X509Certificate.matchRfc822Constraint(".example.com", "alice@mail.example.com"));
+    try std.testing.expect(!X509Certificate.matchRfc822Constraint(".example.com", "alice@example.com"));
+    try std.testing.expect(X509Certificate.matchRfc822Constraint("Alice@example.com", "Alice@EXAMPLE.COM"));
+    try std.testing.expect(!X509Certificate.matchRfc822Constraint("Alice@example.com", "alice@example.com"));
+
+    // URI
+    try std.testing.expect(X509Certificate.matchUriConstraint("example.com", "https://user@example.com:8443/path"));
+    try std.testing.expect(X509Certificate.matchUriConstraint(".example.com", "https://api.example.com/v1"));
+    try std.testing.expect(!X509Certificate.matchUriConstraint(".example.com", "https://example.com/v1"));
+    try std.testing.expect(!X509Certificate.matchUriConstraint("example.com", "not-a-uri"));
+}
+
+test "NameConstraints fails closed on directoryName and duplicate subtrees" {
+    const a = std.testing.allocator;
+    const real = @embedFile("../testdata/localhostCert.pem");
+    const baseDer = try decodePemBlock(a, real, "CERTIFICATE");
+    defer a.free(baseDer);
+    const leaf = try X509Certificate.parseDer(baseDer);
+
+    // Helper builds a minimal DER cert whose TBS extensions contain `extVal`.
+    const mkCa = struct {
+        fn build(alloc: Allocator, extVal: []const u8) ![]u8 {
+            // ext = SEQUENCE { OID 2.5.29.30, OCTET STRING extVal }
+            var ext = std.ArrayList(u8).empty;
+            defer ext.deinit(alloc);
+            try ext.appendSlice(alloc, &.{ 0x06, 0x03, 0x55, 0x1D, 0x1E, 0x04, @intCast(extVal.len) });
+            try ext.appendSlice(alloc, extVal);
+            var exts = std.ArrayList(u8).empty;
+            defer exts.deinit(alloc);
+            try exts.appendSlice(alloc, &.{ 0x30, @intCast(ext.items.len) });
+            try exts.appendSlice(alloc, ext.items);
+            var extsSeq = std.ArrayList(u8).empty;
+            defer extsSeq.deinit(alloc);
+            try extsSeq.appendSlice(alloc, &.{ 0x30, @intCast(exts.items.len) });
+            try extsSeq.appendSlice(alloc, exts.items);
+            var extWrap = std.ArrayList(u8).empty;
+            defer extWrap.deinit(alloc);
+            try extWrap.appendSlice(alloc, &.{ 0xA3, @intCast(extsSeq.items.len) });
+            try extWrap.appendSlice(alloc, extsSeq.items);
+            // 6 minimal TBS fields + [3] extensions
+            const fields = [_]u8{ 0x02, 1, 1, 0x30, 0, 0x30, 0, 0x30, 0, 0x30, 0, 0x30, 0 };
+            var tbs = std.ArrayList(u8).empty;
+            defer tbs.deinit(alloc);
+            try tbs.appendSlice(alloc, &.{ 0x30, @intCast(fields.len + extWrap.items.len) });
+            try tbs.appendSlice(alloc, &fields);
+            try tbs.appendSlice(alloc, extWrap.items);
+            var cert = std.ArrayList(u8).empty;
+            defer cert.deinit(alloc);
+            try cert.appendSlice(alloc, &.{ 0x30, @intCast(tbs.items.len) });
+            try cert.appendSlice(alloc, tbs.items);
+            return cert.toOwnedSlice(alloc);
+        }
+    }.build;
+
+    // permittedSubtrees containing malformed empty directoryName [4] (0xA4 0x00) -> fail closed.
+    const dirNameNc = [_]u8{ 0x30, 0x06, 0xA0, 0x04, 0x30, 0x02, 0xA4, 0x00 };
+    const caDirDer = try mkCa(a, &dirNameNc);
+    defer a.free(caDirDer);
+    const caDir = X509Certificate{ .derBytes = caDirDer, .parsed = leaf.parsed };
+    try std.testing.expectError(TlsError.InvalidCertificate, caDir.checkNameConstraints(leaf));
+
+    // Duplicate permittedSubtrees [0] -> InvalidCertificate.
+    const dupPermNc = [_]u8{ 0x30, 0x04, 0xA0, 0x00, 0xA0, 0x00 };
+    const caDupDer = try mkCa(a, &dupPermNc);
+    defer a.free(caDupDer);
+    const caDup = X509Certificate{ .derBytes = caDupDer, .parsed = leaf.parsed };
+    try std.testing.expectError(TlsError.InvalidCertificate, caDup.checkNameConstraints(leaf));
+
+    // Valid directoryName constraint: match + mismatch + case/whitespace canonicalization.
+    // C=US, O=Example Org
+    const cPrefix = [_]u8{
+        0x30, 0x20,
+        0x31, 0x0B,
+        0x30, 0x09,
+        0x06, 0x03,
+        0x55, 0x04,
+        0x06, 0x13,
+        0x02, 'U',
+        'S',  0x31,
+        0x11, 0x30,
+        0x0F, 0x06,
+        0x03, 0x55,
+        0x04, 0x0A,
+        0x0C, 0x08,
+        ' ',  'e',
+        'x',  ' ',
+        ' ',  'o',
+        'r',  'g',
+    };
+    const tMatch = [_]u8{
+        0x30, 0x1E,
+        0x31, 0x0B,
+        0x30, 0x09,
+        0x06, 0x03,
+        0x55, 0x04,
+        0x06, 0x13,
+        0x02, 'u',
+        's',  0x31,
+        0x0F, 0x30,
+        0x0D, 0x06,
+        0x03, 0x55,
+        0x04, 0x0A,
+        0x13, 0x06,
+        'E',  'X',
+        ' ',  'O',
+        'R',  'G',
+    };
+    const tMismatch = [_]u8{
+        0x30, 0x0D,
+        0x31, 0x0B,
+        0x30, 0x09,
+        0x06, 0x03,
+        0x55, 0x04,
+        0x06, 0x13,
+        0x02, 'D',
+        'E',
+    };
+    try std.testing.expect(try X509Certificate.matchDirectoryNameConstraint(&cPrefix, &tMatch));
+    try std.testing.expect(!(try X509Certificate.matchDirectoryNameConstraint(&cPrefix, &tMismatch)));
 }
 
 test "checkCriticalExtensions accepts supported critical extensions on test fixture" {

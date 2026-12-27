@@ -120,6 +120,9 @@ const NativeConnection = struct {
     /// Leftover length. Defaults to `0`.
     leftoverLen: usize = 0,
     leftover: []const u8 = &.{},
+    /// When false (default), a clean TCP EOF without `close_notify` fails
+    /// closed with `error.TlsRecordError` (truncation-attack protection).
+    allowTruncation: bool = false,
 
     /// Releases resources owned by this instance.
     pub fn deinit(self: *NativeConnection) void {
@@ -132,6 +135,7 @@ const NativeConnection = struct {
             self.sessionHost = null;
         }
         if (self.resumptionMaster) |*m| std.crypto.secureZero(u8, m);
+        std.crypto.secureZero(u8, &self.leftoverBuf);
         self.appKeys.zero();
         self.postHandshake.deinit();
         self.allocator.free(self.writeBuf);
@@ -192,10 +196,13 @@ const NativeConnection = struct {
             while (totalRead < 5) {
                 const n = self.socket.read(hdrBuf[totalRead..]) catch return error.IoError;
                 if (n == 0) {
-                    // A clean FIN at a record boundary is EOF. A FIN in the
-                    // middle of a record is a truncation attack.
+                    // A FIN in the middle of a record or incomplete post-handshake
+                    // message is always a truncation attack. A FIN at a record
+                    // boundary without `close_notify` is only accepted when the
+                    // caller explicitly opted in via `allowTruncation`.
                     if (totalRead == 0) {
                         if (self.postHandshake.buffer.items.len != 0) return error.TlsRecordError;
+                        if (!self.allowTruncation) return error.TlsRecordError;
                         return 0;
                     }
                     return error.TlsRecordError;
@@ -207,7 +214,7 @@ const NativeConnection = struct {
             const recordLen: usize = (@as(usize, hdrBuf[3]) << 8) | hdrBuf[4];
             const tagLen = self.appKeys.cipher.tagLen();
             if (recordLen == 0 or
-                recordLen > recordMod.maxRecordPlaintext + 1 + tagLen)
+                recordLen > recordMod.maxRecordPlaintext + recordMod.maxRecordExpansion + tagLen)
             {
                 return error.TlsRecordError;
             }
@@ -254,7 +261,7 @@ const NativeConnection = struct {
                 },
                 .alert => {
                     if (result.plaintext.len != 2) return error.TlsRecordError;
-                    const alert = handshakeMod.Alert.decode(.{ result.plaintext[0], result.plaintext[1] });
+                    const alert = handshakeMod.Alert.decode(.{ result.plaintext[0], result.plaintext[1] }) catch return error.TlsRecordError;
                     if (alert.description == .closeNotify) return 0;
                     return error.TlsRecordError;
                 },
@@ -893,9 +900,12 @@ pub const Client = struct {
             defer a.free(ch2);
             engine.hrrPendingGroup = null;
             try writePlaintextHandshakeRecord(socket, ch2);
-            const sh2Msg = try readPlaintextRecord(a, socket);
-            defer a.free(sh2Msg);
-            try engine.processServerHello(sh2Msg);
+            const sh2Rec = try readPlaintextRecord(a, socket);
+            defer a.free(sh2Rec);
+            if (sh2Rec.len < 4 or sh2Rec[0] != @backingInt(handshakeMod.HandshakeType.server_hello)) return error.TlsHandshakeFailed;
+            const sh2Len: usize = (@as(usize, sh2Rec[1]) << 16) | (@as(usize, sh2Rec[2]) << 8) | sh2Rec[3];
+            if (4 + sh2Len > sh2Rec.len) return error.TlsHandshakeFailed;
+            try engine.processServerHello(sh2Rec[0 .. 4 + sh2Len]);
             if (engine.hrrPendingGroup != null) return error.TlsHandshakeFailed;
         }
 
@@ -1043,6 +1053,7 @@ pub const Client = struct {
             .appKeys = apKeys,
             .suite = engine.selectedSuite,
             .resumed = resumed,
+            .allowTruncation = allowTruncation,
             .resumptionMaster = resumptionMaster,
             .captureSession = captureSession,
             .sessionHost = hostCopy,
@@ -1104,26 +1115,40 @@ pub const Client = struct {
     }
 
     fn readPlaintextRecord(a: Allocator, socket: *tcp.Socket) ![]u8 {
-        var hdr: [5]u8 = undefined;
-        var have: usize = 0;
-        while (have < 5) {
-            const n = socket.read(hdr[have..]) catch return error.IoError;
-            if (n == 0) return error.TlsHandshakeFailed;
-            have += n;
+        var ccsCount: u8 = 0;
+        while (true) {
+            var hdr: [5]u8 = undefined;
+            var have: usize = 0;
+            while (have < 5) {
+                const n = socket.read(hdr[have..]) catch return error.IoError;
+                if (n == 0) return error.TlsHandshakeFailed;
+                have += n;
+            }
+            if (hdr[1] != 0x03 or hdr[2] != 0x03) return error.TlsHandshakeFailed;
+            if (hdr[0] == @backingInt(recordMod.ContentType.change_cipher_spec)) {
+                // Middlebox-compatibility CCS (RFC 8446 Section 5.4).
+                ccsCount += 1;
+                if (ccsCount > 2) return error.TlsHandshakeFailed;
+                const skipLen: usize = (@as(usize, hdr[3]) << 8) | hdr[4];
+                if (skipLen != 1) return error.TlsHandshakeFailed;
+                var b: [1]u8 = undefined;
+                const n = socket.read(&b) catch return error.IoError;
+                if (n != 1 or b[0] != 0x01) return error.TlsHandshakeFailed;
+                continue;
+            }
+            if (hdr[0] != @backingInt(recordMod.ContentType.handshake)) return error.TlsHandshakeFailed;
+            const len: usize = (@as(usize, hdr[3]) << 8) | hdr[4];
+            if (len > recordMod.maxRecordPlaintext + 16) return error.TlsHandshakeFailed;
+            const body = try a.alloc(u8, len);
+            errdefer a.free(body);
+            var got: usize = 0;
+            while (got < len) {
+                const n = socket.read(body[got..]) catch return error.IoError;
+                if (n == 0) return error.TlsHandshakeFailed;
+                got += n;
+            }
+            return body;
         }
-        if (hdr[0] != @backingInt(recordMod.ContentType.handshake)) return error.TlsHandshakeFailed;
-        if (hdr[1] != 0x03 or hdr[2] != 0x03) return error.TlsHandshakeFailed;
-        const len: usize = (@as(usize, hdr[3]) << 8) | hdr[4];
-        if (len > recordMod.maxRecordPlaintext + 16) return error.TlsHandshakeFailed;
-        const body = try a.alloc(u8, len);
-        errdefer a.free(body);
-        var got: usize = 0;
-        while (got < len) {
-            const n = socket.read(body[got..]) catch return error.IoError;
-            if (n == 0) return error.TlsHandshakeFailed;
-            got += n;
-        }
-        return body;
     }
 
     fn writeHandshakeRecord(socket: *tcp.Socket, hsKeys: engineMod.DerivedKeys, seq: *u64, message: []const u8) !void {
@@ -1184,6 +1209,7 @@ pub const Client = struct {
                 got += n;
             }
             var plainBuf: [recordMod.maxRecordPlaintext + recordMod.maxRecordExpansion]u8 = undefined;
+            defer std.crypto.secureZero(u8, &plainBuf);
             const dec = recordMod.decodeRecord(
                 wire[0..][0 .. 5 + recLen],
                 &plainBuf,

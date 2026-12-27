@@ -606,7 +606,7 @@ pub const Client = struct {
                     try self.flush();
                     if (sentNow == 0) {
                         if (self.state(sid)) |st| {
-                            if (st.done) return true;
+                            if (st.done) return false;
                         }
                         try self.pump();
                     }
@@ -828,7 +828,8 @@ pub const PooledConn = struct {
         const self = try allocator.create(PooledConn);
         errdefer allocator.destroy(self);
         const hc = Client.connectTls(allocator, &box.conn) catch |err| {
-            box.conn.deinit();
+            // `Client.connectTls` -> `connectStream` already closed `box.conn`
+            // via its `errdefer ownedStream.close()`; only destroy the box.
             allocator.destroy(box);
             return err;
         };
@@ -999,24 +1000,42 @@ const ServerCtx = struct {
     streams: std.AutoHashMap(u31, *ServerStream),
     /// Streams whose request side completed and need a response.
     ready: std.ArrayList(u31) = .empty,
+    /// FIFO round-robin queue of stream IDs with unsent response body bytes.
+    pendingQueue: std.ArrayList(u31) = .empty,
+    pendingHead: usize = 0,
+    /// Number of streams currently waiting in `drainResponses`.
+    pendingResponses: usize = 0,
 
     fn deinit(self: *ServerCtx) void {
         var it = self.streams.valueIterator();
         while (it.next()) |sp| sp.*.deinit();
         self.streams.deinit();
         self.ready.deinit(self.allocator);
+        self.pendingQueue.deinit(self.allocator);
+    }
+
+    fn enqueuePending(self: *ServerCtx, sid: u31) !void {
+        if (self.pendingHead > 0 and self.pendingHead == self.pendingQueue.items.len) {
+            self.pendingQueue.clearRetainingCapacity();
+            self.pendingHead = 0;
+        }
+        try self.pendingQueue.append(self.allocator, sid);
     }
 
     fn getOrCreate(self: *ServerCtx, sid: u31) !*ServerStream {
         if (self.streams.get(sid)) |st| return st;
         const st = try self.allocator.create(ServerStream);
+        errdefer self.allocator.destroy(st);
         st.* = .{ .sid = sid, .allocator = self.allocator };
         try self.streams.put(sid, st);
         return st;
     }
 
     fn remove(self: *ServerCtx, sid: u31) void {
-        if (self.streams.fetchRemove(sid)) |kv| kv.value.deinit();
+        if (self.streams.fetchRemove(sid)) |kv| {
+            if (kv.value.responsePending and self.pendingResponses > 0) self.pendingResponses -= 1;
+            kv.value.deinit();
+        }
     }
 };
 
@@ -1180,8 +1199,9 @@ pub fn serveStream(allocator: Allocator, io: ByteStream, options: ServerOptions,
 
 /// Builds and sends the response for every completed request.
 fn dispatchReady(ctx: *ServerCtx) !void {
-    while (ctx.ready.items.len > 0) {
-        const sid = ctx.ready.orderedRemove(0);
+    if (ctx.ready.items.len == 0) return;
+    defer ctx.ready.clearRetainingCapacity();
+    for (ctx.ready.items) |sid| {
         const st = ctx.streams.get(sid) orelse continue;
         if (st.responsePending) continue;
 
@@ -1202,8 +1222,11 @@ fn dispatchReady(ctx: *ServerCtx) !void {
         const isHead = std.mem.eql(u8, st.method.items, "HEAD");
         const isConnect = std.mem.eql(u8, st.method.items, "CONNECT");
 
+        var fieldsBuf: [512]u8 = undefined;
+        var fieldsFb = std.heap.BufferFirstAllocator.init(&fieldsBuf, ctx.allocator);
+        const fieldsAlloc = fieldsFb.allocator();
         var fields = std.ArrayList(hpack.HeaderField).empty;
-        defer fields.deinit(ctx.allocator);
+        defer fields.deinit(fieldsAlloc);
         var extra = std.ArrayList(Header).empty;
         defer extra.deinit(ctx.allocator);
 
@@ -1229,15 +1252,15 @@ fn dispatchReady(ctx: *ServerCtx) !void {
 
         var stBuf: [8]u8 = undefined;
         const statusStr = std.fmt.bufPrint(&stBuf, "{d}", .{resp.status}) catch "500";
-        try fields.append(ctx.allocator, .{ .name = ":status", .value = statusStr });
+        try fields.append(fieldsAlloc, .{ .name = ":status", .value = statusStr });
         if (statusAllowsBody and !connectTunnel) {
             const declaredLength: usize = (if (isHead and resp.body.len == 0) declaredContentLength(resp.headers) else null) orelse resp.body.len;
             var clBuf: [20]u8 = undefined;
             const cl = clBuf[0..std.fmt.printInt(&clBuf, declaredLength, 10, .lower, .{})];
-            try fields.append(ctx.allocator, .{ .name = "content-length", .value = cl });
+            try fields.append(fieldsAlloc, .{ .name = "content-length", .value = cl });
         }
-        for (resp.headers) |h| try appendResponseHeader(ctx, &fields, h);
-        for (extra.items) |h| try appendResponseHeader(ctx, &fields, h);
+        for (resp.headers) |h| try appendResponseHeader(fieldsAlloc, &fields, h);
+        for (extra.items) |h| try appendResponseHeader(fieldsAlloc, &fields, h);
 
         const sendBody = statusAllowsBody and !isHead and resp.body.len > 0;
         if (!sendBody) {
@@ -1249,18 +1272,34 @@ fn dispatchReady(ctx: *ServerCtx) !void {
         }
 
         try ctx.session.sendHeaders(sid, fields.items, false);
-        st.responsePending = true;
-        // The handler's buffer may be arena-backed, so the body is copied
-        // before the handler returns to its caller.
-        const owned = try ctx.allocator.dupe(u8, resp.body);
+        // Fair round-robin scheduling when multiple streams are active: emit
+        // at most one frame quantum initially so concurrent streams share the
+        // connection window evenly instead of head-of-line blocking each other.
+        // Keep the full-body fast path when this is the sole active stream.
+        const multiStream = ctx.ready.items.len > 1 or ctx.pendingResponses > 0;
+        const maxFrame: usize = @max(@as(usize, 1), @as(usize, ctx.session.peerSettings.maxFrameSize));
+        const firstSlice = if (multiStream and resp.body.len > maxFrame) resp.body[0..maxFrame] else resp.body;
+        const firstFin = firstSlice.len == resp.body.len;
+        const sent = try ctx.session.sendData(sid, firstSlice, firstFin);
+        if (sent >= resp.body.len) {
+            ctx.remove(sid);
+            continue;
+        }
+        // The handler's buffer may be arena-backed, so copy only the unsent
+        // tail before mutating pending bookkeeping or returning to the loop.
+        const owned = try ctx.allocator.dupe(u8, resp.body[sent..]);
+        errdefer ctx.allocator.free(owned);
+        try ctx.enqueuePending(sid);
         st.respBody = owned;
         st.respOffset = 0;
+        st.responsePending = true;
+        ctx.pendingResponses += 1;
     }
 }
 
 /// Appends one response header, dropping the fields the server owns
 /// (pseudo-headers and content-length are generated above).
-fn appendResponseHeader(ctx: *ServerCtx, fields: *std.ArrayList(hpack.HeaderField), h: Header) !void {
+fn appendResponseHeader(alloc: Allocator, fields: *std.ArrayList(hpack.HeaderField), h: Header) !void {
     if (h.name.len == 0) return;
     if (h.name[0] == ':') return;
     if (std.ascii.eqlIgnoreCase(h.name, "content-length")) return;
@@ -1270,40 +1309,56 @@ fn appendResponseHeader(ctx: *ServerCtx, fields: *std.ArrayList(hpack.HeaderFiel
     if (std.ascii.eqlIgnoreCase(h.name, "keep-alive")) return;
     if (std.ascii.eqlIgnoreCase(h.name, "upgrade")) return;
     if (std.ascii.eqlIgnoreCase(h.name, "proxy-connection")) return;
-    try fields.append(ctx.allocator, .{ .name = h.name, .value = h.value });
+    try fields.append(alloc, .{ .name = h.name, .value = h.value });
 }
 
-/// Writes queued response bodies, respecting the flow-control windows.
+/// Writes queued response bodies in FIFO round-robin frame quanta,
+/// respecting connection and stream flow-control windows without heap
+/// allocations per loop iteration.
 fn drainResponses(ctx: *ServerCtx) !void {
-    // Removing entries while iterating an AutoHashMap invalidates the
-    // iterator, so collect the identifiers first.
-    var ids = std.ArrayList(u31).empty;
-    defer ids.deinit(ctx.allocator);
-    var it = ctx.streams.valueIterator();
-    while (it.next()) |sp| {
-        if (sp.*.responsePending) {
-            try ids.append(ctx.allocator, sp.*.sid);
+    if (ctx.pendingResponses == 0) return;
+    const maxFrame: usize = @max(@as(usize, 1), @as(usize, ctx.session.peerSettings.maxFrameSize));
+    while (ctx.pendingResponses > 0 and ctx.session.connSendWindow > 0 and ctx.pendingHead < ctx.pendingQueue.items.len) {
+        const roundCount = ctx.pendingQueue.items.len - ctx.pendingHead;
+        var madeProgress = false;
+        var processed: usize = 0;
+        while (processed < roundCount and ctx.session.connSendWindow > 0 and ctx.pendingHead < ctx.pendingQueue.items.len) : (processed += 1) {
+            const sid = ctx.pendingQueue.items[ctx.pendingHead];
+            ctx.pendingHead += 1;
+            const st = ctx.streams.get(sid) orelse continue;
+            if (!st.responsePending) continue;
+            const body = st.respBody orelse continue;
+            if (st.respOffset >= body.len) {
+                ctx.allocator.free(body);
+                st.respBody = null;
+                ctx.remove(sid);
+                madeProgress = true;
+                continue;
+            }
+            const rem = body.len - st.respOffset;
+            const take = @min(rem, maxFrame);
+            const isFin = take == rem;
+            const n = try ctx.session.sendData(sid, body[st.respOffset .. st.respOffset + take], isFin);
+            st.respOffset += n;
+            if (n > 0) madeProgress = true;
+            if (st.respOffset >= body.len) {
+                ctx.allocator.free(body);
+                st.respBody = null;
+                ctx.remove(sid);
+            } else {
+                try ctx.enqueuePending(sid);
+            }
         }
+        if (!madeProgress) break;
     }
-    for (ids.items) |sid| {
-        const st = ctx.streams.get(sid) orelse continue;
-        const body = st.respBody orelse continue;
-        if (st.respOffset >= body.len) {
-            // Everything was written: the last DATA frame carried
-            // END_STREAM, so the stream is done.
-            ctx.allocator.free(body);
-            st.respBody = null;
-            ctx.remove(sid);
-            continue;
-        }
-        const n = try ctx.session.sendData(sid, body[st.respOffset..], true);
-        st.respOffset += n;
-        if (n == 0) continue; // window exhausted; wait for WINDOW_UPDATE
-        if (st.respOffset >= body.len) {
-            ctx.allocator.free(body);
-            st.respBody = null;
-            ctx.remove(sid);
-        }
+    if (ctx.pendingHead == ctx.pendingQueue.items.len) {
+        ctx.pendingQueue.clearRetainingCapacity();
+        ctx.pendingHead = 0;
+    } else if (ctx.pendingHead >= 64 and ctx.pendingHead * 2 >= ctx.pendingQueue.items.len) {
+        const live = ctx.pendingQueue.items.len - ctx.pendingHead;
+        std.mem.copyForwards(u31, ctx.pendingQueue.items[0..live], ctx.pendingQueue.items[ctx.pendingHead..]);
+        ctx.pendingQueue.items.len = live;
+        ctx.pendingHead = 0;
     }
 }
 

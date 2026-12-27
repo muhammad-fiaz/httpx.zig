@@ -127,8 +127,9 @@ pub const Backend = struct {
         defer self.allocator.free(cpath);
         const wd: i32 = syscallFd(linux.inotify_add_watch(self.fd, cpath, WATCH_MASK | IN_ONLYDIR)) catch return;
         if (self.watches.getPtr(wd)) |old| {
+            const owned = self.allocator.dupe(u8, path) catch return;
             self.allocator.free(old.*);
-            old.* = self.allocator.dupe(u8, path) catch return;
+            old.* = owned;
             return;
         }
         const owned = self.allocator.dupe(u8, path) catch return;
@@ -170,7 +171,7 @@ pub const Backend = struct {
         }};
         const ready = std.posix.poll(&pfd, timeoutMs) catch return out.toOwnedSlice(allocator);
         if (ready == 0) return out.toOwnedSlice(allocator);
-        var buf: [65536]u8 = undefined;
+        var buf: [65536]u8 align(@alignOf(linux.inotify_event)) = undefined;
         while (true) {
             const n = std.posix.read(self.fd, &buf) catch |err| switch (err) {
                 error.WouldBlock => break,

@@ -326,7 +326,10 @@ fn formatConnectRequest(
         if (c <= 0x20 or c >= 0x7F) return TunnelError.ConnectFailed;
     }
     var authHeader: ?[]u8 = null;
-    defer if (authHeader) |h| allocator.free(h);
+    defer if (authHeader) |h| {
+        std.crypto.secureZero(u8, h);
+        allocator.free(h);
+    };
     if (username) |user| {
         if (std.mem.indexOfScalar(u8, user, ':') != null) return TunnelError.ProtocolViolation;
         const pass = password orelse "";
