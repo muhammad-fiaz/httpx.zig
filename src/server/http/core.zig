@@ -2803,6 +2803,7 @@ pub const Server = struct {
         var headBuf: [maxHeadBytes]u8 = undefined;
         var batch: metricsMod.Registry.Batch = .{};
         defer batch.flush(&self.metricsRegistry);
+        batch.bytesIn += initial.len;
         if (!self.cfg.keepAlive) {
             var arenaOne = std.heap.ArenaAllocator.init(self.allocator);
             defer arenaOne.deinit();
@@ -2900,6 +2901,7 @@ pub const Server = struct {
             if (n == 0) return false; // peer closed
             scanFrom = if (filled > 3) filled - 3 else 0;
             filled += n;
+            batch.bytesIn += n;
             if (!headerDeadlineStarted) {
                 headerDeadlineStarted = true;
                 if (self.cfg.timeouts.headerRead != initialTimeoutMs) {
@@ -2907,7 +2909,6 @@ pub const Server = struct {
                 }
             }
         }
-        batch.bytesIn += filled;
 
         const parserOpts: parserMod.Options = .{ .allowLfLineEndings = allowLf };
         const reqHead = parserMod.parseRequestHead(headBuf[0..filled], parserOpts) catch {
@@ -3022,6 +3023,7 @@ pub const Server = struct {
                             const want = @min(4096, fr.length - have);
                             const n = conn.read(body[have..][0..want]) catch return false;
                             if (n == 0) return false;
+                            batch.bytesIn += n;
                             have += n;
                         }
                     }
@@ -3090,6 +3092,7 @@ pub const Server = struct {
                         }
                         const n = conn.read(chunkReadBuf[0..]) catch return false;
                         if (n == 0) return false;
+                        batch.bytesIn += n;
                         raw.appendSlice(arena, chunkReadBuf[0..n]) catch return false;
                     }
                     body = acc.items;
@@ -5664,6 +5667,55 @@ test "HTTP/1.1 body limits return 413 for oversized and 400 for malformed chunke
     // Malformed chunked framing -> 400.
     const rMalformed = try Runner.sendAndRead(ctx.io, srv.localPort(), "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nZZ\r\n\r\n", &buf);
     try std.testing.expect(std.mem.startsWith(u8, rMalformed, "HTTP/1.1 400"));
+}
+
+test "HTTP/1.1 bytesIn counts request body bytes read after the head" {
+    if (builtin.single_threaded) return;
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    var srv = try Server.init(a, ctx.io, .{ .host = "127.0.0.1", .port = 0 });
+    defer srv.deinit();
+    try srv.router.post("/upload", echoRawHandler, .{});
+
+    const Runner = struct {
+        fn run(s: *Server) void {
+            s.run();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Runner.run, .{&srv});
+    defer {
+        srv.stop();
+        t.join();
+    }
+
+    // Waiting for 100 Continue forces the body into a separate read.
+    const cases = [_]struct { head: []const u8, body: []const u8 }{
+        .{
+            .head = "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+            .body = "hello",
+        },
+        .{
+            .head = "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+            .body = "5\r\nhello\r\n0\r\n\r\n",
+        },
+    };
+    for (cases) |c| {
+        const before = srv.metricsSnapshot().bytesIn;
+        var client = try tcp.connect(ctx.io, "127.0.0.1", srv.localPort());
+        defer client.close();
+        client.setReadTimeoutMs(2000);
+
+        var buf: [512]u8 = undefined;
+        try client.writeAll(c.head);
+        const n = try client.read(&buf);
+        try std.testing.expectEqualStrings("HTTP/1.1 100 Continue\r\n\r\n", buf[0..n]);
+        try client.writeAll(c.body);
+        while (try client.read(&buf) != 0) {}
+
+        try std.testing.expectEqual(@as(u64, c.head.len + c.body.len), srv.metricsSnapshot().bytesIn - before);
+    }
 }
 
 test "idle keep-alive connections beyond default workers do not starve new requests" {
