@@ -288,12 +288,16 @@ pub fn streamSaveFiles(
         while (try sp.next()) |ev| {
             switch (ev) {
                 .partBegin => |pb| {
-                    const suggested: ?[]const u8 = if (pb.filename) |f|
-                        f
-                    else if (pb.filenameStar) |fs|
-                        fs.value
-                    else
-                        null;
+                    const suggested: ?[]const u8 = blk: {
+                        if (pb.filenameStar) |fs| {
+                            if ((fs.charset.len == 0 or std.ascii.eqlIgnoreCase(fs.charset, "UTF-8")) and
+                                fs.decoded.len > 0)
+                                break :blk fs.decoded;
+                        }
+                        if (pb.filename) |f| break :blk f;
+                        if (pb.filenameStar) |fs| break :blk fs.value;
+                        break :blk null;
+                    };
                     if (suggested) |origName| {
                         fileCount += 1;
                         if (options.max_files > 0 and fileCount > options.max_files)
@@ -332,13 +336,17 @@ pub fn streamSaveFiles(
                         currentFile = null;
 
                         const base = currentBase.?;
-                        const fullPath = try std.fs.path.join(allocator, &.{ options.directory, base });
+                        const fullPath = std.fs.path.join(allocator, &.{ options.directory, base }) catch |err| {
+                            dir.deleteFile(io, base) catch {};
+                            return err;
+                        };
                         saved.append(allocator, .{
                             .path = fullPath,
                             .filename = base,
                             .size = currentSize,
                         }) catch |err| {
                             allocator.free(fullPath);
+                            dir.deleteFile(io, base) catch {};
                             return err;
                         };
                         currentBase = null;
