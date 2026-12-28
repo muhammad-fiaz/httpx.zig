@@ -2803,10 +2803,14 @@ pub const Server = struct {
         var headBuf: [maxHeadBytes]u8 = undefined;
         var batch: metricsMod.Registry.Batch = .{};
         defer batch.flush(&self.metricsRegistry);
+        batch.bytesIn += initial.len;
+        // Bytes of the next request already at the front of `headBuf`.
+        var carried: usize = initial.len;
+        @memcpy(headBuf[0..carried], initial);
         if (!self.cfg.keepAlive) {
             var arenaOne = std.heap.ArenaAllocator.init(self.allocator);
             defer arenaOne.deinit();
-            _ = try self.serveOneRequestBuffered(conn, arenaOne.allocator(), &headBuf, 0, true, initial, isTlsConn, &batch);
+            _ = try self.serveOneRequestBuffered(conn, arenaOne.allocator(), &headBuf, 0, true, &carried, isTlsConn, &batch);
             return;
         }
         // Persistent connection: bounded request loop with per-request arena
@@ -2825,8 +2829,7 @@ pub const Server = struct {
         while (servedN < self.cfg.maxRequestsPerConn) : (servedN += 1) {
             if (self.stopFlag.load(.acquire)) break;
             _ = arena.reset(.retain_capacity);
-            const initBytes = if (servedN == 0) initial else "";
-            const wantMore = self.serveOneRequestBuffered(conn, arena.allocator(), &headBuf, servedN, false, initBytes, isTlsConn, &batch) catch return;
+            const wantMore = self.serveOneRequestBuffered(conn, arena.allocator(), &headBuf, servedN, false, &carried, isTlsConn, &batch) catch return;
             if (batch.requests >= 64) batch.flush(&self.metricsRegistry);
             if (!wantMore) break;
             // Stage B: park genuinely idle keep-alive connections in the
@@ -2838,7 +2841,7 @@ pub const Server = struct {
                 if (pollerOpt) |poller| {
                     if (servedN + 1 < self.cfg.maxRequestsPerConn and !self.stopFlag.load(.acquire)) {
                         const hasTlsLeftover = if (t.tlsConn) |tc| tc.leftoverLen > 0 else false;
-                        if (!hasTlsLeftover) {
+                        if (!hasTlsLeftover and carried == 0) {
                             const waitMs: i32 = if (poller.parkedCount() < 16) 1 else 0;
                             if (!t.socket.pollReadable(waitMs)) {
                                 const deadline = clock.monotonicMillis(self.io) + @as(i64, @intCast(self.cfg.timeouts.keepAliveIdle));
@@ -2859,18 +2862,15 @@ pub const Server = struct {
         var headBuf: [maxHeadBytes]u8 = undefined;
         var batch: metricsMod.Registry.Batch = .{};
         defer batch.flush(&self.metricsRegistry);
-        return self.serveOneRequestBuffered(conn, arena, &headBuf, idx, forceClose, "", isTlsConn, &batch);
+        var carried: usize = 0;
+        return self.serveOneRequestBuffered(conn, arena, &headBuf, idx, forceClose, &carried, isTlsConn, &batch);
     }
 
-    fn serveOneRequestBuffered(self: *Server, conn: StreamConn, arena: Allocator, headBuf: *[maxHeadBytes]u8, requestIndex: usize, forceClose: bool, initial: []const u8, isTlsConn: bool, batch: *metricsMod.Registry.Batch) !bool {
+    fn serveOneRequestBuffered(self: *Server, conn: StreamConn, arena: Allocator, headBuf: *[maxHeadBytes]u8, requestIndex: usize, forceClose: bool, carried: *usize, isTlsConn: bool, batch: *metricsMod.Registry.Batch) !bool {
         const startTs = std.Io.Clock.Timestamp.now(self.io, .awake);
         const startNs: i64 = @intCast(startTs.raw.nanoseconds);
-        var filled: usize = 0;
-        if (initial.len > 0) {
-            const take = @min(initial.len, headBuf.len);
-            @memcpy(headBuf[0..take], initial[0..take]);
-            filled = take;
-        }
+        var filled: usize = carried.*;
+        carried.* = 0;
         var headerDeadlineStarted = filled != 0;
         const initialTimeoutMs = if (headerDeadlineStarted)
             self.cfg.timeouts.headerRead
@@ -2900,6 +2900,7 @@ pub const Server = struct {
             if (n == 0) return false; // peer closed
             scanFrom = if (filled > 3) filled - 3 else 0;
             filled += n;
+            batch.bytesIn += n;
             if (!headerDeadlineStarted) {
                 headerDeadlineStarted = true;
                 if (self.cfg.timeouts.headerRead != initialTimeoutMs) {
@@ -2907,7 +2908,6 @@ pub const Server = struct {
                 }
             }
         }
-        batch.bytesIn += filled;
 
         const parserOpts: parserMod.Options = .{ .allowLfLineEndings = allowLf };
         const reqHead = parserMod.parseRequestHead(headBuf[0..filled], parserOpts) catch {
@@ -2964,17 +2964,19 @@ pub const Server = struct {
             }
         }
 
-        // Connection reuse decision (RFC 9112 Section 7): explicit "close" wins;
+        // Connection reuse decision (RFC 9112 Section 9.3): explicit "close" wins;
         // HTTP/1.0 defaults to close unless it requested keep-alive.
         const clientVersion: semanticsMod.Version = if (reqHead.minorVersion == 0) .http10 else .http11;
-        var clientClose = forceClose or !semanticsMod.shouldKeepAlive(clientVersion, hdrs);
+        const clientClose = forceClose or std.mem.eql(u8, reqHead.method, "CONNECT") or
+            !semanticsMod.shouldKeepAlive(clientVersion, hdrs);
 
         // Body: Content-Length or chunked (both bounded by cfg.maxBody).
         var body: []u8 = "";
         var parsedTrailers: std.ArrayList(parserMod.Field) = .empty;
         var requestTrailers: std.ArrayList(routerMod.Header) = .empty;
-        // Bytes read past the request body. Preserved for connection takeover.
-        var upgradeInitial: []const u8 = "";
+        // Bytes read past the request body: the next pipelined request, or
+        // the first bytes of a connection takeover.
+        var leftover: []const u8 = "";
         const framing = parserMod.framingFull(fields[0..blk.count], .{
             .isHttp10 = reqHead.minorVersion == 0,
             // Defer Content-Length enforcement to cfg.maxBody below so values
@@ -3005,7 +3007,6 @@ pub const Server = struct {
                     }
                     // How many body bytes were already pulled in by the header reads.
                     const buffered = if (filled > blk.end) filled - blk.end else 0;
-                    if (buffered > fr.length) clientClose = true;
                     if (fr.length == 0) {
                         body = "";
                     } else if (buffered >= fr.length) {
@@ -3022,11 +3023,12 @@ pub const Server = struct {
                             const want = @min(4096, fr.length - have);
                             const n = conn.read(body[have..][0..want]) catch return false;
                             if (n == 0) return false;
+                            batch.bytesIn += n;
                             have += n;
                         }
                     }
                     if (buffered > fr.length) {
-                        upgradeInitial = headBuf[blk.end + fr.length ..][0 .. buffered - fr.length];
+                        leftover = headBuf[blk.end + fr.length ..][0 .. buffered - fr.length];
                     }
                 },
                 .chunked => {
@@ -3078,9 +3080,8 @@ pub const Server = struct {
                         if (dec.isDone()) {
                             // The request body is complete; any bytes already
                             // read beyond it are preserved for takeover and
-                            // otherwise force connection close.
-                            if (pending != 0) clientClose = true;
-                            upgradeInitial = raw.items[0..pending];
+                            // otherwise start the next request.
+                            leftover = raw.items[0..pending];
                             break;
                         }
                         const maxRaw = std.math.add(usize, self.cfg.maxBody, 64 * 1024) catch std.math.maxInt(usize);
@@ -3090,6 +3091,7 @@ pub const Server = struct {
                         }
                         const n = conn.read(chunkReadBuf[0..]) catch return false;
                         if (n == 0) return false;
+                        batch.bytesIn += n;
                         raw.appendSlice(arena, chunkReadBuf[0..n]) catch return false;
                     }
                     body = acc.items;
@@ -3153,7 +3155,7 @@ pub const Server = struct {
         if (ctx.upgrade) |upgradeRequest| {
             var transportConn = conn;
             const upgradeStream = transportConn.asStream();
-            upgradeRequest.handler(&ctx, upgradeStream, upgradeInitial) catch {
+            upgradeRequest.handler(&ctx, upgradeStream, leftover) catch {
                 // Return with `metricsPending` still set so the deferred
                 // abort counts one error and releases one active request.
                 return false;
@@ -3195,7 +3197,12 @@ pub const Server = struct {
                 .bytesOut = bytesOut,
             });
         }
-        return !closeAfterResponse;
+        if (closeAfterResponse) return false;
+        // Keep pipelined input for the next request (RFC 9112 Section 9.3.2).
+        // Must come last: reqHead and headers are slices into headBuf.
+        std.mem.copyForwards(u8, headBuf[0..leftover.len], leftover);
+        carried.* = leftover.len;
+        return true;
     }
 
     /// Elapsed monotonic nanoseconds since `startNs`, clamped at zero.
@@ -5664,6 +5671,147 @@ test "HTTP/1.1 body limits return 413 for oversized and 400 for malformed chunke
     // Malformed chunked framing -> 400.
     const rMalformed = try Runner.sendAndRead(ctx.io, srv.localPort(), "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nZZ\r\n\r\n", &buf);
     try std.testing.expect(std.mem.startsWith(u8, rMalformed, "HTTP/1.1 400"));
+}
+
+test "HTTP/1.1 bytesIn counts request body bytes read after the head" {
+    if (builtin.single_threaded) return;
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    var srv = try Server.init(a, ctx.io, .{ .host = "127.0.0.1", .port = 0 });
+    defer srv.deinit();
+    try srv.router.post("/upload", echoRawHandler, .{});
+
+    const Runner = struct {
+        fn run(s: *Server) void {
+            s.run();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Runner.run, .{&srv});
+    defer {
+        srv.stop();
+        t.join();
+    }
+
+    // Waiting for 100 Continue forces the body into a separate read.
+    const cases = [_]struct { head: []const u8, body: []const u8 }{
+        .{
+            .head = "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+            .body = "hello",
+        },
+        .{
+            .head = "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+            .body = "5\r\nhello\r\n0\r\n\r\n",
+        },
+    };
+    for (cases) |c| {
+        const before = srv.metricsSnapshot().bytesIn;
+        var client = try tcp.connect(ctx.io, "127.0.0.1", srv.localPort());
+        defer client.close();
+        client.setReadTimeoutMs(2000);
+
+        var buf: [512]u8 = undefined;
+        try client.writeAll(c.head);
+        const n = try client.read(&buf);
+        try std.testing.expectEqualStrings("HTTP/1.1 100 Continue\r\n\r\n", buf[0..n]);
+        try client.writeAll(c.body);
+        while (try client.read(&buf) != 0) {}
+
+        try std.testing.expectEqual(@as(u64, c.head.len + c.body.len), srv.metricsSnapshot().bytesIn - before);
+    }
+}
+
+test "HTTP/1.1 pipelined requests are answered in order until close" {
+    if (builtin.single_threaded) return;
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    const H = struct {
+        fn run(s: *Server) void {
+            s.run();
+        }
+        fn path(c: *Context) anyerror!Response {
+            return .{ .status = 200, .body = c.path };
+        }
+        fn closing(c: *Context) anyerror!Response {
+            return .{ .status = 200, .headers = &.{.{ .name = "Connection", .value = "close" }}, .body = c.path };
+        }
+        fn expectResponses(raw: []const u8, status: []const u8, bodies: []const []const u8) !void {
+            var rest = raw;
+            for (bodies) |body| {
+                try std.testing.expect(std.mem.startsWith(u8, rest, "HTTP/1.1 "));
+                try std.testing.expect(std.mem.startsWith(u8, rest["HTTP/1.1 ".len..], status));
+                const headEnd = std.mem.indexOf(u8, rest, "\r\n\r\n") orelse return error.TestUnexpectedResult;
+                rest = rest[headEnd + 4 ..];
+                try std.testing.expect(std.mem.startsWith(u8, rest, body));
+                rest = rest[body.len..];
+            }
+            try std.testing.expectEqualStrings("", rest);
+        }
+    };
+
+    var srv = try Server.init(a, ctx.io, .{ .host = "127.0.0.1", .port = 0, .keepAlive = true });
+    defer srv.deinit();
+    try srv.router.get("/a", H.path, .{});
+    try srv.router.get("/b", H.path, .{});
+    try srv.router.get("/closing", H.closing, .{});
+    try srv.router.post("/echo", echoRawHandler, .{});
+
+    const t = try std.Thread.spawn(.{}, H.run, .{&srv});
+    defer {
+        srv.stop();
+        t.join();
+    }
+
+    const getA = "GET /a HTTP/1.1\r\nHost: x\r\n\r\n";
+    const lastB = "GET /b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    const chunkedHead = "POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n";
+    const chunkedBody = "5\r\nworld\r\n0\r\n\r\n";
+
+    // `second` is sent only after the server has answered `first`.
+    const cases = [_]struct { first: []const u8, second: []const u8 = "", status: []const u8 = "200", bodies: []const []const u8 }{
+        // RFC 9112 Section 9.3.2: responses in request order, for each body framing.
+        .{
+            .first = getA ++ "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello" ++
+                chunkedHead ++ "\r\n" ++ chunkedBody ++ lastB,
+            .bodies = &.{ "/a", "hello", "world", "/b" },
+        },
+        // The next request arrives in the same read as the end of a chunked body.
+        .{
+            .first = chunkedHead ++ "Expect: 100-continue\r\n\r\n",
+            .second = chunkedBody ++ lastB,
+            .bodies = &.{ "world", "/b" },
+        },
+        // The next request head is split across the response.
+        .{ .first = getA ++ lastB[0..6], .second = lastB[6..], .bodies = &.{ "/a", "/b" } },
+        // RFC 9112 Section 9.6: nothing is processed after "close" from either side.
+        .{ .first = lastB ++ getA, .bodies = &.{"/b"} },
+        .{ .first = "GET /closing HTTP/1.1\r\nHost: x\r\n\r\n" ++ getA, .bodies = &.{"/closing"} },
+        // RFC 9931 Section 8: nothing is processed after a CONNECT that opens no tunnel.
+        .{ .first = "CONNECT x:443 HTTP/1.1\r\nHost: x:443\r\n\r\n" ++ getA, .status = "404", .bodies = &.{"Not Found"} },
+    };
+    for (cases) |c| {
+        var client = try tcp.connect(ctx.io, "127.0.0.1", srv.localPort());
+        defer client.close();
+        client.setReadTimeoutMs(2000);
+
+        var buf: [2048]u8 = undefined;
+        var len: usize = 0;
+        try client.writeAll(c.first);
+        if (c.second.len > 0) {
+            len = try client.read(&buf);
+            if (std.mem.eql(u8, buf[0..len], "HTTP/1.1 100 Continue\r\n\r\n")) len = 0;
+            try client.writeAll(c.second);
+        }
+        while (true) {
+            const n = try client.read(buf[len..]);
+            if (n == 0) break;
+            len += n;
+        }
+        try H.expectResponses(buf[0..len], c.status, c.bodies);
+    }
 }
 
 test "idle keep-alive connections beyond default workers do not starve new requests" {
