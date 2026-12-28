@@ -3058,8 +3058,7 @@ pub const Server = struct {
                         while (have < fr.length) {
                             // Bounded window keeps behavior uniform across platforms.
                             const want = @min(4096, fr.length - have);
-                            const n = conn.read(body[have..][0..want]) catch return false;
-                            if (n == 0) return false;
+                            const n = readBody(conn, body[have..][0..want]) orelse return false;
                             batch.bytesIn += n;
                             have += n;
                         }
@@ -3126,8 +3125,7 @@ pub const Server = struct {
                             _ = sendSimpleError(conn, 413, "payload too large") catch 0;
                             return false;
                         }
-                        const n = conn.read(chunkReadBuf[0..]) catch return false;
-                        if (n == 0) return false;
+                        const n = readBody(conn, chunkReadBuf[0..]) orelse return false;
                         batch.bytesIn += n;
                         raw.appendSlice(arena, chunkReadBuf[0..n]) catch return false;
                     }
@@ -3474,6 +3472,20 @@ pub const Server = struct {
         try conn.writeAll(hbytes);
         try conn.writeAll(bodyOut);
         return hbytes.len + bodyOut.len;
+    }
+
+    /// Reads more of a request body. Returns null if the connection must close,
+    /// after answering 400 if the client ended the body early (RFC 9112 Section 8).
+    fn readBody(conn: StreamConn, buf: []u8) ?usize {
+        const n = conn.read(buf) catch |err| switch (err) {
+            error.TlsCloseNotify => 0,
+            else => return null,
+        };
+        if (n > 0) return n;
+        // TLS 1.2 does not allow a reply after close_notify (RFC 5246 Section 7.2.1).
+        if (conn == .tls and conn.tls.version() == .tls12) return null;
+        _ = sendSimpleError(conn, 400, "incomplete request body") catch 0;
+        return null;
     }
 
     fn sendSimpleError(conn: StreamConn, status: u16, text: []const u8) !usize {
@@ -5777,6 +5789,129 @@ test "HTTP/1.1 body limits return 413 for oversized and 400 for malformed chunke
     // Malformed chunked framing -> 400.
     const rMalformed = try Runner.sendAndRead(ctx.io, srv.localPort(), "POST /upload HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nZZ\r\n\r\n", &buf);
     try std.testing.expect(std.mem.startsWith(u8, rMalformed, "HTTP/1.1 400"));
+}
+
+test "HTTP/1.1 incomplete request bodies return 400" {
+    if (builtin.single_threaded) return;
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    var srv = try Server.init(a, ctx.io, .{ .host = "127.0.0.1", .port = 0 });
+    defer srv.deinit();
+    try srv.router.post("/upload", echoRawHandler, .{});
+
+    const Runner = struct {
+        fn run(s: *Server) void {
+            s.run();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Runner.run, .{&srv});
+    defer {
+        srv.stop();
+        t.join();
+    }
+
+    for ([_][]const u8{
+        "Content-Length: 10\r\n\r\nabc",
+        "Transfer-Encoding: chunked\r\n\r\n5\r\nhel",
+        // Complete chunk, but no terminating zero-sized chunk.
+        "Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+    }) |rest| {
+        var client = try tcp.connect(ctx.io, "127.0.0.1", srv.localPort());
+        defer client.close();
+        client.setReadTimeoutMs(2000);
+        try client.writeAll("POST /upload HTTP/1.1\r\nHost: x\r\n");
+        try client.writeAll(rest);
+        client.shutdownWrite();
+
+        var buf: [512]u8 = undefined;
+        var len: usize = 0;
+        while (true) {
+            const n = try client.read(buf[len..]);
+            if (n == 0) break;
+            len += n;
+        }
+        try std.testing.expect(std.mem.startsWith(u8, buf[0..len], "HTTP/1.1 400"));
+        try std.testing.expect(std.mem.endsWith(u8, buf[0..len], "\r\n\r\nincomplete request body"));
+    }
+}
+
+test "TLS request bodies: empty records are skipped, close_notify returns 400 on TLS 1.3 only" {
+    if (builtin.single_threaded) return;
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    const tlsMod = @import("../../protocols/tls/root.zig");
+    const certPem = @embedFile("../../protocols/tls/testdata/localhostCert.pem");
+    const keyPem = @embedFile("../../protocols/tls/testdata/localhostKey.pem");
+
+    var srv = try Server.init(a, ctx.io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .keepAlive = true,
+        .tls = .{ .certificatePem = certPem, .privateKeyPem = keyPem, .minVersion = .tls12 },
+        .protocols = .{ .http2 = false },
+    });
+    defer srv.deinit();
+    try srv.router.post("/upload", echoRawHandler, .{});
+
+    const Runner = struct {
+        fn run(s: *Server) void {
+            s.run();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Runner.run, .{&srv});
+    defer {
+        srv.stop();
+        t.join();
+    }
+
+    var tlsClient = try tlsMod.client.Client.init(a, ctx.io, .{ .minVersion = .tls12 });
+    defer tlsClient.deinit();
+
+    for ([_]tlsMod.Version{ .tls13, .tls12 }) |version| {
+        var sock = try tcp.connect(ctx.io, "127.0.0.1", srv.localPort());
+        sock.setReadTimeoutMs(2000);
+        var conn = tlsClient.connect(&sock, "127.0.0.1", .{
+            .caPem = certPem,
+            .alpn = &.{.@"http/1.1"},
+            .maxVersion = version,
+        }) catch |err| {
+            sock.close();
+            return err;
+        };
+        defer conn.deinit();
+        try std.testing.expectEqual(version, conn.version());
+        try conn.writeAll("POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc");
+
+        var buf: [512]u8 = undefined;
+        switch (conn.backend) {
+            .native => |*c| {
+                // An empty record does not end the body.
+                const empty = try tlsMod.record.encodeRecord(.application_data, "", c.txSeq, c.appKeys.clientKeySlice(), &c.appKeys.clientIv, c.appKeys.cipher);
+                try sock.writeAll(empty.bytes[0..empty.len]);
+                c.txSeq += 1;
+                try conn.writeAll("defghij" ++ "POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc");
+                var n = try conn.read(&buf);
+                try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 200"));
+
+                c.closeNotify();
+                n = try conn.read(&buf);
+                try std.testing.expect(std.mem.startsWith(u8, buf[0..n], "HTTP/1.1 400"));
+            },
+            .tls12 => |*c| {
+                c.closeNotify();
+                // Read the raw socket: no application data record may follow.
+                while (true) {
+                    const n = try sock.read(&buf);
+                    if (n == 0) break;
+                    try std.testing.expect(buf[0] != @backingInt(tlsMod.record.ContentType.application_data));
+                }
+            },
+        }
+    }
 }
 
 test "HTTP/1.1 bytesIn counts request body bytes read after the head" {

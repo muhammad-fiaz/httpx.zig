@@ -47,6 +47,7 @@ By default the parser requires CRLF (`\r\n`) line endings. Set `allowLfLineEndin
 - When `keepAlive = true`, connections are reused up to `maxRequestsPerConn` and bounded by `.timeouts.keepAliveIdle`. Idle keep-alive connections are parked in the readiness poller (`WSAPoll` on Windows, `epoll` on Linux, `kqueue` on macOS/BSD) so they do not occupy worker threads.
 - Pipelined HTTP/1.1 requests are processed sequentially and answered in the order received.
 - Request body limits are governed solely by `cfg.maxBody`: `Content-Length` values over `cfg.maxBody` (including above 64 MiB), chunked bodies over `cfg.maxBody`, and chunk sizes longer than 16 hex digits return `413 Payload Too Large`; malformed chunked framing returns `400 Bad Request`.
+- A request body cut short by the client closing its side of the connection returns `400 Bad Request`, except over TLS 1.2, where the connection closes without a response.
 - `Expect: 100-continue` is handled before reading the request body.
 - Response bodies are framed based on status, content length, and chunked transfer when streaming.
 
