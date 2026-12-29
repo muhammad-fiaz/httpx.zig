@@ -658,7 +658,11 @@ const Session = struct {
         tls: ?*DataTlsBox = null,
 
         fn read(self: *const DataChannel, buf: []u8) Error!usize {
-            if (self.tls) |b| return b.conn.read(buf) catch error.ReadFailed;
+            if (self.tls) |b| return b.conn.read(buf) catch |err| switch (err) {
+                // The client finished sending (RFC 8446 Section 6.1).
+                error.TlsCloseNotify => 0,
+                else => error.ReadFailed,
+            };
             if (self.plain) |*s| return s.read(buf) catch error.ReadFailed;
             return error.ReadFailed;
         }
