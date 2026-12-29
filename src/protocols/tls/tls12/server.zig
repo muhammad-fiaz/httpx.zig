@@ -202,6 +202,8 @@ pub const Connection = struct {
     leftoverStart: usize = 0,
     leftoverLen: usize = 0,
     closed: bool = false,
+    /// No more records may be sent: an alert was sent or a write failed.
+    writeClosed: bool = false,
 
     pub fn alpn(self: *const Connection) ?alpnMod.Protocol {
         return self.negotiatedAlpn;
@@ -212,6 +214,8 @@ pub const Connection = struct {
     }
 
     fn sendEncryptedAlert(self: *Connection, level: u8, desc: u8) void {
+        if (self.writeClosed or !self.socket.isAlive()) return;
+        self.writeClosed = true;
         var wireBuf: [rec.maxWireLen]u8 = undefined;
         const alertPayload = [_]u8{ level, desc };
         const wire = rec.seal(.alert, &alertPayload, self.txSeq, self.keys.serverKeySlice(), self.keys.serverIvSlice(), self.keys.suite, &wireBuf) catch return;
@@ -226,16 +230,13 @@ pub const Connection = struct {
     }
 
     pub fn closeNotify(self: *Connection) void {
-        if (self.closed) return;
-        self.closed = true;
-        var wireBuf: [rec.maxWireLen]u8 = undefined;
-        const alertPayload = [_]u8{ 1, 0 };
-        const wire = rec.seal(.alert, &alertPayload, self.txSeq, self.keys.serverKeySlice(), self.keys.serverIvSlice(), self.keys.suite, &wireBuf) catch return;
-        self.txSeq +|= 1;
-        self.socket.writeAll(wire) catch {};
+        self.sendEncryptedAlert(1, 0);
     }
 
     pub fn writeAll(self: *Connection, plaintext: []const u8) Error!void {
+        if (self.writeClosed) return error.IoError;
+        // A failed record may be partly sent; its nonce must not be reused.
+        errdefer self.writeClosed = true;
         var wireBuf: [rec.maxWireLen]u8 = undefined;
         var off: usize = 0;
         while (off < plaintext.len) {
@@ -289,6 +290,8 @@ pub const Connection = struct {
                 .alert => {
                     if (plain.len >= 2 and plain[0] == 1 and plain[1] == 0) {
                         self.closed = true;
+                        // RFC 5246 Section 7.2.1 requires a close_notify in reply.
+                        self.closeNotify();
                         return 0;
                     }
                     return error.TlsRecordError;
