@@ -123,6 +123,9 @@ const NativeConnection = struct {
     /// When false (default), a clean TCP EOF without `close_notify` fails
     /// closed with `error.TlsRecordError` (truncation-attack protection).
     allowTruncation: bool = false,
+    /// No more records may be sent: `close_notify` was sent, or the
+    /// connection failed.
+    writeClosed: bool = false,
 
     /// Releases resources owned by this instance.
     pub fn deinit(self: *NativeConnection) void {
@@ -151,8 +154,27 @@ const NativeConnection = struct {
         return s;
     }
 
+    /// Sends `close_notify`, ending the write side only (RFC 8446 Section 6.1).
+    pub fn closeNotify(self: *NativeConnection) void {
+        if (self.writeClosed or !self.socket.isAlive()) return;
+        self.writeClosed = true;
+        const alert = (handshakeMod.Alert{ .level = .warning, .description = .closeNotify }).encode();
+        const encoded = recordMod.encodeRecord(
+            .alert,
+            &alert,
+            self.txSeq,
+            self.appKeys.clientKeySlice(),
+            &self.appKeys.clientIv,
+            self.appKeys.cipher,
+        ) catch return;
+        self.socket.writeAll(encoded.bytes[0..encoded.len]) catch {};
+    }
+
     /// Encrypt and send application data.
     pub fn writeAll(self: *NativeConnection, plaintext: []const u8) Error!void {
+        if (self.writeClosed) return error.IoError;
+        // A failed record may be partly sent; its nonce must not be reused.
+        errdefer self.writeClosed = true;
         var offset: usize = 0;
         while (offset < plaintext.len) {
             const chunkLen = @min(plaintext.len - offset, recordMod.maxRecordPlaintext);
@@ -333,6 +355,8 @@ const NativeConnection = struct {
     }
 
     fn sendKeyUpdate(self: *NativeConnection) Error!void {
+        if (self.writeClosed) return;
+        errdefer self.writeClosed = true;
         if (self.appKeys.clientEpoch >= engineMod.DerivedKeys.MAX_SEND_EPOCH) return error.SequenceOverflow;
         var message: [5]u8 = undefined;
         (handshakeMod.KeyUpdate{}).encode(&message);
@@ -548,7 +572,11 @@ pub const Client = struct {
         /// Reads bytes into the destination buffer.
         pub fn read(self: *Connection, buf: []u8) !usize {
             return switch (self.backend) {
-                .native => |*t| try t.read(buf),
+                .native => |*t| t.read(buf) catch |err| {
+                    // Nothing may be sent after a fatal error (RFC 8446 Section 6.2).
+                    if (err == error.TlsRecordError) t.writeClosed = true;
+                    return err;
+                },
                 .tls12 => |*t| try t.read(buf),
             };
         }
@@ -567,6 +595,7 @@ pub const Client = struct {
         pub fn deinit(self: *Connection) void {
             switch (self.backend) {
                 .native => |*t| {
+                    t.closeNotify();
                     t.deinit();
                     self.socket.close();
                 },
@@ -1637,6 +1666,78 @@ test "post-handshake KeyUpdate rotates keys in both directions over loopback" {
 
     th.join();
     try std.testing.expect(result == null);
+}
+
+test "TLS 1.3 client sends close_notify once unless the connection failed" {
+    if (builtin.single_threaded) return;
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+    var listener = try tcp.Listener.bind(ctx.io, 0);
+    defer listener.close(ctx.io);
+
+    var server = try serverMod.Server.init(a, ctx.io, .{
+        .certificatePem = testCertPem,
+        .privateKeyPem = testKeyPem,
+    });
+    defer server.deinit();
+
+    const Case = enum { deinit, halfClose, fatalError, failedWrite };
+    const Acceptor = struct {
+        fn run(lst: *tcp.Listener, io: std.Io, srv: *serverMod.Server, case: Case, out: *anyerror!void) void {
+            out.* = serve(lst, io, srv, case);
+        }
+        fn serve(lst: *tcp.Listener, io: std.Io, srv: *serverMod.Server, case: Case) !void {
+            var sock = try lst.accept(io);
+            defer sock.close();
+            var conn = try srv.accept(&sock);
+            defer conn.deinit();
+            var buf: [16]u8 = undefined;
+            if (case == .fatalError) try sock.writeAll("not a TLS record");
+            if (case == .deinit or case == .halfClose) {
+                try std.testing.expectError(error.TlsCloseNotify, conn.read(&buf));
+            }
+            if (case == .halfClose) try conn.writeAll("pong");
+            // Nothing else arrives before the TCP close.
+            try std.testing.expectEqual(@as(usize, 0), try conn.read(&buf));
+        }
+    };
+
+    var cli = try Client.init(a, ctx.io, .{ .caPem = testCertPem });
+    defer cli.deinit();
+
+    for (std.enums.values(Case)) |case| {
+        var result: anyerror!void = error.NotRun;
+        const th = try std.Thread.spawn(.{}, Acceptor.run, .{ &listener, ctx.io, &server, case, &result });
+        {
+            defer th.join();
+            var sock = try tcp.connect(ctx.io, "127.0.0.1", listener.localPort());
+            errdefer sock.close();
+            var conn = try cli.connect(&sock, "127.0.0.1", .{});
+            defer conn.deinit();
+            var buf: [16]u8 = undefined;
+            switch (case) {
+                .deinit => {},
+                .halfClose => {
+                    conn.backend.native.closeNotify();
+                    try std.testing.expectError(error.IoError, conn.writeAll("late"));
+                    const n = try conn.read(&buf);
+                    try std.testing.expectEqualStrings("pong", buf[0..n]);
+                },
+                .fatalError => {
+                    // Read the whole write so that closing sends FIN, not RST.
+                    try std.testing.expectError(error.TlsRecordError, conn.read(&buf));
+                    _ = try sock.read(&buf);
+                },
+                .failedWrite => {
+                    sock.shutdownWrite();
+                    try std.testing.expectError(error.IoError, conn.writeAll("x"));
+                    try std.testing.expect(conn.backend.native.writeClosed);
+                },
+            }
+        }
+        try result;
+    }
 }
 
 test "processPostHandshakeRecord handles coalesced tickets, last wins" {
