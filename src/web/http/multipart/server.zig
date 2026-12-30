@@ -12,10 +12,10 @@ const z = @import("zigantic");
 
 const OptionsSchema = z.objectOf(.{
     .limits = z.withDefault(parser.LimitsSchema, .{}),
-    .maxFields = z.withDefault(z.positiveInt(usize, .{}), 1024),
+    .maxFields = z.withDefault(z.nonNegativeInt(usize, .{}), 1024),
     .maxFiles = z.withDefault(z.nonNegativeInt(usize, .{}), 64),
 }, .{});
-/// Multipart upload parsing and storage options.
+/// Multipart upload parsing and storage options. A zero `maxFields` or `maxFiles` disables that count limit.
 pub const Options = OptionsSchema.Value;
 
 /// Multipart server parsing and storage errors.
@@ -395,6 +395,25 @@ test "server form enforces field limits" {
         "multipart/form-data; boundary=B",
         .{ .maxFields = 1 },
     ));
+}
+
+test "server form zero count limits are unlimited" {
+    const body =
+        "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n" ++
+        "--B\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n2\r\n" ++
+        "--B\r\nContent-Disposition: form-data; name=\"f1\"; filename=\"a.txt\"\r\n\r\na\r\n" ++
+        "--B\r\nContent-Disposition: form-data; name=\"f2\"; filename=\"b.txt\"\r\n\r\nb\r\n" ++
+        "--B--\r\n";
+    var form = try parse(
+        std.testing.allocator,
+        std.testing.io,
+        body,
+        "multipart/form-data; boundary=B",
+        .{ .maxFields = 0, .maxFiles = 0 },
+    );
+    defer form.deinit();
+    try std.testing.expectEqual(@as(usize, 4), form.fields.len);
+    try std.testing.expectEqual(@as(usize, 2), form.fileCount());
 }
 
 test "server form enforces file limits" {
