@@ -276,7 +276,8 @@ const NativeConnection = struct {
             self.rxSeq += 1;
 
             switch (result.contentType) {
-                .application_data => {},
+                // May be empty (RFC 8446 Section 5.1); returning 0 would mean EOF.
+                .application_data => if (result.plaintext.len == 0) continue,
                 .handshake => {
                     try self.processPostHandshakeRecord(result.plaintext, result.plaintext.len);
                     continue;
@@ -1666,6 +1667,64 @@ test "post-handshake KeyUpdate rotates keys in both directions over loopback" {
 
     th.join();
     try std.testing.expect(result == null);
+}
+
+test "TLS 1.3 empty application data records are not end of stream" {
+    if (builtin.single_threaded) return;
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+    var listener = try tcp.Listener.bind(ctx.io, 0);
+    defer listener.close(ctx.io);
+
+    var server = try serverMod.Server.init(a, ctx.io, .{
+        .certificatePem = testCertPem,
+        .privateKeyPem = testKeyPem,
+    });
+    defer server.deinit();
+
+    const Acceptor = struct {
+        fn run(lst: *tcp.Listener, io: std.Io, srv: *serverMod.Server, out: *anyerror!void) void {
+            out.* = serve(lst, io, srv);
+        }
+        fn serve(lst: *tcp.Listener, io: std.Io, srv: *serverMod.Server) !void {
+            var sock = try lst.accept(io);
+            defer sock.close();
+            var conn = try srv.accept(&sock);
+            defer conn.deinit();
+            var buf: [16]u8 = undefined;
+            const n = try conn.read(&buf);
+            try std.testing.expectEqualStrings("ping", buf[0..n]);
+
+            const empty = try recordMod.encodeRecord(.application_data, "", conn.txSeq, conn.appKeys.serverKeySlice(), &conn.appKeys.serverIv, conn.appKeys.cipher);
+            try sock.writeAll(empty.bytes[0..empty.len]);
+            conn.txSeq += 1;
+            try conn.writeAll("pong");
+        }
+    };
+
+    var cli = try Client.init(a, ctx.io, .{ .caPem = testCertPem });
+    defer cli.deinit();
+    var result: anyerror!void = error.NotRun;
+    const th = try std.Thread.spawn(.{}, Acceptor.run, .{ &listener, ctx.io, &server, &result });
+    {
+        defer th.join();
+        var sock = try tcp.connect(ctx.io, "127.0.0.1", listener.localPort());
+        errdefer sock.close();
+        var conn = try cli.connect(&sock, "127.0.0.1", .{});
+        defer conn.deinit();
+
+        const c = &conn.backend.native;
+        const empty = try recordMod.encodeRecord(.application_data, "", c.txSeq, c.appKeys.clientKeySlice(), &c.appKeys.clientIv, c.appKeys.cipher);
+        try sock.writeAll(empty.bytes[0..empty.len]);
+        c.txSeq += 1;
+        try conn.writeAll("ping");
+
+        var buf: [16]u8 = undefined;
+        const n = try conn.read(&buf);
+        try std.testing.expectEqualStrings("pong", buf[0..n]);
+    }
+    try result;
 }
 
 test "TLS 1.3 client sends close_notify once unless the connection failed" {
