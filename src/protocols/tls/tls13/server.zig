@@ -299,6 +299,9 @@ pub const Server = struct {
         leftoverLen: usize = 0,
         /// Unconsumed handshake bytes.
         leftover: []const u8 = &.{},
+        /// No more records may be sent: `close_notify` was sent, or the
+        /// connection failed.
+        writeClosed: bool = false,
 
         /// Bounded reassembly of post-handshake messages fragmented across records.
         postHandshake: handshakeMod.MessageReassembler,
@@ -318,6 +321,8 @@ pub const Server = struct {
                 c.closeNotify();
                 return;
             }
+            if (self.writeClosed or !self.socket.isAlive()) return;
+            self.writeClosed = true;
             if (self.txSeq == std.math.maxInt(u64)) return;
             const alertBytes = (handshakeMod.Alert{
                 .level = .warning,
@@ -357,6 +362,9 @@ pub const Server = struct {
                 c.writeAll(plaintext) catch |e| return mapTls12Err(e);
                 return;
             }
+            if (self.writeClosed) return error.IoError;
+            // A failed record may be partly sent, so no other can follow it.
+            errdefer self.writeClosed = true;
             var offset: usize = 0;
             var outLen: usize = 0;
             while (offset < plaintext.len) {
@@ -426,12 +434,22 @@ pub const Server = struct {
                 return n;
             }
 
+            // Nothing may be sent after a fatal error (RFC 8446 Section 6.2).
+            // A socket error such as a timeout is not one.
+            var fatal = true;
+            errdefer if (fatal) {
+                self.writeClosed = true;
+            };
+
             while (true) {
                 // Read record header (5 bytes)
                 var hdrBuf: [5]u8 = undefined;
                 var totalRead: usize = 0;
                 while (totalRead < 5) {
-                    const n = self.socket.read(hdrBuf[totalRead..]) catch return error.IoError;
+                    const n = self.socket.read(hdrBuf[totalRead..]) catch {
+                        fatal = false;
+                        return error.IoError;
+                    };
                     if (n == 0) {
                         // A clean FIN at a record boundary is EOF. A FIN in
                         // the middle of a record is a truncation attack.
@@ -460,7 +478,10 @@ pub const Server = struct {
                 @memcpy(wireBuf[0..5], &hdrBuf);
                 totalRead = 0;
                 while (totalRead < recordLen) {
-                    const n = self.socket.read(wireBuf[5 + totalRead ..][0 .. recordLen - totalRead]) catch return error.IoError;
+                    const n = self.socket.read(wireBuf[5 + totalRead ..][0 .. recordLen - totalRead]) catch {
+                        fatal = false;
+                        return error.IoError;
+                    };
                     if (n == 0) return error.TlsRecordError;
                     totalRead += n;
                 }
@@ -500,7 +521,10 @@ pub const Server = struct {
                     .alert => {
                         if (result.plaintext.len != 2) return error.TlsRecordError;
                         const alert = handshakeMod.Alert.decode(.{ result.plaintext[0], result.plaintext[1] }) catch return error.TlsRecordError;
-                        if (alert.description == .closeNotify) return error.TlsCloseNotify;
+                        if (alert.description == .closeNotify) {
+                            fatal = false;
+                            return error.TlsCloseNotify;
+                        }
                         return error.TlsFatalAlert;
                     },
                     .change_cipher_spec => continue,
@@ -541,7 +565,7 @@ pub const Server = struct {
                         if (hasTrailingBytesInRecord) return error.TlsRecordError;
                         self.appKeys.advanceClientReceiveKeys();
                         self.rxSeq = 0;
-                        if (update.requestUpdate) try self.sendKeyUpdate(false);
+                        if (update.requestUpdate and !self.writeClosed) try self.sendKeyUpdate(false);
                     },
                     else => return error.TlsRecordError,
                 }
@@ -552,6 +576,9 @@ pub const Server = struct {
         /// keys. With `request_update`, the peer must answer with its own
         /// KeyUpdate, rotating the keys used for its next records.
         pub fn sendKeyUpdate(self: *Connection, request_update: bool) Error!void {
+            if (self.writeClosed) return error.IoError;
+            // A failed record may be partly sent; its nonce must not be reused.
+            errdefer self.writeClosed = true;
             var message: [5]u8 = undefined;
             (handshakeMod.KeyUpdate{ .requestUpdate = request_update }).encode(&message);
             const encoded = recordMod.encodeRecord(
