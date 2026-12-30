@@ -150,6 +150,7 @@ pub const ProgressInfo = struct {
     speedBps: f64,
     etaSeconds: ?u64,
     elapsedMs: u64,
+    /// HTTP status of the response being transferred, or zero before a response.
     statusCode: u16,
     state: ProgressState,
 };
@@ -1142,7 +1143,7 @@ pub const Downloader = struct {
             }
         }
 
-        tracker.start(totalSize);
+        tracker.startWithStatus(totalSize, resp.status);
 
         // Open destination / temp file
         const fileHandle = blk: {
@@ -1266,6 +1267,7 @@ pub const ProgressTracker = struct {
     lastBytes: u64,
     /// Optional total size in bytes.
     totalBytes: ?u64,
+    statusCode: u16 = 0,
     bar: ?loaders.ProgressBar,
     isTty: bool,
 
@@ -1294,7 +1296,13 @@ pub const ProgressTracker = struct {
 
     /// Starts progress tracking for a download with optional total size.
     pub fn start(self: *ProgressTracker, totalSize: ?u64) void {
+        self.startWithStatus(totalSize, 200);
+    }
+
+    /// Starts progress tracking with the response status that produced the body.
+    pub fn startWithStatus(self: *ProgressTracker, totalSize: ?u64, statusCode: u16) void {
         self.totalBytes = totalSize;
+        self.statusCode = statusCode;
         self.startTime = clock.monotonicMillis(self.io);
         self.lastUpdateTime = self.startTime;
 
@@ -1341,7 +1349,7 @@ pub const ProgressTracker = struct {
                 .speedBps = 0.0,
                 .etaSeconds = null,
                 .elapsedMs = 0,
-                .statusCode = 200,
+                .statusCode = self.statusCode,
                 .state = .starting,
             }, self.options.userData);
         }
@@ -1381,7 +1389,7 @@ pub const ProgressTracker = struct {
                 .speedBps = speedBps,
                 .etaSeconds = etaS,
                 .elapsedMs = @intCast(@max(0, now - self.startTime)),
-                .statusCode = 200,
+                .statusCode = self.statusCode,
                 .state = .downloading,
             }, self.options.userData);
         }
@@ -1404,7 +1412,7 @@ pub const ProgressTracker = struct {
                 .speedBps = 0.0,
                 .etaSeconds = 0,
                 .elapsedMs = @intCast(@max(0, clock.monotonicMillis(self.io) - self.startTime)),
-                .statusCode = 200,
+                .statusCode = self.statusCode,
                 .state = .completed,
             }, self.options.userData);
         }
@@ -1423,7 +1431,7 @@ pub const ProgressTracker = struct {
                 .speedBps = 0.0,
                 .etaSeconds = null,
                 .elapsedMs = @intCast(@max(0, clock.monotonicMillis(self.io) - self.startTime)),
-                .statusCode = 500,
+                .statusCode = self.statusCode,
                 .state = .failed,
             }, self.options.userData);
         }
@@ -1442,7 +1450,7 @@ pub const ProgressTracker = struct {
                 .speedBps = 0.0,
                 .etaSeconds = null,
                 .elapsedMs = @intCast(@max(0, clock.monotonicMillis(self.io) - self.startTime)),
-                .statusCode = 499,
+                .statusCode = if (self.statusCode == 0) 499 else self.statusCode,
                 .state = .cancelled,
             }, self.options.userData);
         }
@@ -1758,6 +1766,7 @@ test "custom progress callback receives events" {
         called: std.atomic.Value(bool) = .init(false),
         total: std.atomic.Value(usize) = .init(0),
         downloaded: std.atomic.Value(usize) = .init(0),
+        status: std.atomic.Value(u16) = .init(0),
         completed: std.atomic.Value(bool) = .init(false),
 
         fn onProgress(info: ProgressInfo, userData: ?*const anyopaque) void {
@@ -1765,6 +1774,7 @@ test "custom progress callback receives events" {
             self.called.store(true, .release);
             self.total.store(@intCast(info.totalBytes orelse 0), .release);
             self.downloaded.store(@intCast(info.downloadedBytes), .release);
+            self.status.store(info.statusCode, .release);
             if (info.state == .completed) {
                 self.completed.store(true, .release);
             }
@@ -1780,15 +1790,17 @@ test "custom progress callback receives events" {
     });
     defer tracker.deinit();
 
-    tracker.start(1024);
+    tracker.startWithStatus(1024, 206);
     try std.testing.expect(state.called.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1024), state.total.load(.acquire));
+    try std.testing.expectEqual(@as(u16, 206), state.status.load(.acquire));
 
     tracker.update(512);
     try std.testing.expectEqual(@as(usize, 512), state.downloaded.load(.acquire));
 
     tracker.finish();
     try std.testing.expect(state.completed.load(.acquire));
+    try std.testing.expectEqual(@as(u16, 206), state.status.load(.acquire));
 }
 
 test "existing file policy resume check" {

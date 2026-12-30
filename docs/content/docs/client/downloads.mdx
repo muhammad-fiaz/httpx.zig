@@ -97,6 +97,8 @@ Checksum manifests can also be parsed with the helper `httpx.client.downloads.pa
 
 <auto-type-table path="../../../src/lib/schemas/downloads.ts" name="ProgressInfoFields" />
 
+`statusCode` is the response status for the body being transferred, including `206` for a successful range response. It is `0` before a response is available; cancellation before a response reports `499`.
+
 ## Result
 
 `DownloadResult` carries:
