@@ -538,7 +538,7 @@ fn isUnreservedStd(c: u8) bool {
 /// Options for strict percent decoding.
 pub const StrictDecodeOptions = struct {
     /// Decode `+` as space, as in application/x-www-form-urlencoded.
-    plus_as_space: bool = false,
+    plusAsSpace: bool = false,
 };
 
 /// Strict percent decoder shared by multipart RFC 8187 parameters and
@@ -554,7 +554,7 @@ pub fn percentDecodeStrict(
     var i: usize = 0;
     while (i < input.len) {
         const c = input[i];
-        if (c == '+' and options.plus_as_space) {
+        if (c == '+' and options.plusAsSpace) {
             try out.append(allocator, ' ');
             i += 1;
         } else if (c == '%') {
@@ -924,7 +924,7 @@ test "strict percent decoder handles plus mode and malformed input" {
     defer a.free(plain);
     try std.testing.expectEqualStrings("a b+c", plain);
 
-    const form = try percentDecodeStrict(a, "a%20b+c", .{ .plus_as_space = true });
+    const form = try percentDecodeStrict(a, "a%20b+c", .{ .plusAsSpace = true });
     defer a.free(form);
     try std.testing.expectEqualStrings("a b c", form);
 
