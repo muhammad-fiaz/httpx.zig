@@ -857,8 +857,7 @@ pub const Server = struct {
     /// Set when the deadline monitor should stop.
     deadlineMonitorStop: std.atomic.Value(bool) = .init(false),
     deadlineMonitorThread: ?std.Thread = null,
-    /// True while the run-thread sits inside accept(); shutdown waits for
-    /// this before closing the listener (removes the close/enter race).
+    /// True while the run-thread sits inside accept().
     inAccept: std.atomic.Value(bool) = .init(false),
     ownsIo: bool = false,
     ioThreaded: if (builtin.cpu.arch == .wasm32) ?*anyopaque else ?*std.Io.Threaded = null,
@@ -1608,13 +1607,9 @@ pub const Server = struct {
         self.h3Stop.store(true, .release);
         if (self.h3Pump) |p| p.stop();
 
-        // Wake any blocked accept call on the listener socket.
-        // Connecting a loopback dummy socket wakes accept() cleanly across all platforms
-        // (Windows IOCP, macOS kqueue, Linux epoll) so the loop unblocks and checks stopFlag.
-        tcp.wakeListener(self.listener.localPort(), self.listener.family);
-        if (@import("builtin").os.tag != .windows) {
-            self.listener.close(self.io);
-        }
+        // Only wake accept() here: run() closes the listener, because closing it
+        // from this thread could release the handle while accept() is using it.
+        self.listener.wake(self.io);
     }
 
     /// Immediate shutdown (no graceful drain). Stops the listener and
@@ -1892,6 +1887,7 @@ pub const Server = struct {
             while (self.paused.load(.acquire) and !self.stopFlag.load(.acquire)) {
                 clock.sleepMillis(self.io, 10);
             }
+            if (self.stopFlag.load(.acquire)) break;
             self.inAccept.store(true, .release);
             var conn = self.listener.accept(self.io) catch |err| {
                 self.inAccept.store(false, .release);
@@ -1976,6 +1972,8 @@ pub const Server = struct {
             // Stop before blocking on the next accept when asked.
             if (self.stopFlag.load(.acquire)) break;
         }
+        // Refuse new clients while active requests drain.
+        self.listener.close(self.io);
         if (pollerActive) {
             self.connsMu.lock();
             self.idlePoller = null;
@@ -3572,6 +3570,37 @@ fn helloHandler(ctx: *Context) anyerror!Response {
         };
     }
     return .{ .status = 404, .body = "" };
+}
+
+test "requestShutdown stops an accepting or paused server" {
+    if (builtin.single_threaded) return;
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    for ([_][]const u8{ "127.0.0.1", "127.0.0.2", "0.0.0.0", "::1" }) |host| {
+        for ([_]bool{ false, true }) |paused| {
+            // Not every host has IPv6 or the whole 127.0.0.0/8 block.
+            var srv = Server.init(a, ctx.io, .{ .host = host, .port = 0 }) catch continue;
+            defer srv.deinit();
+            if (paused) srv.pause();
+            const thread = try srv.start();
+            clock.sleepMillis(ctx.io, 30);
+            srv.requestShutdown();
+
+            var waited: usize = 0;
+            while (!srv.listener.closed.load(.acquire) and waited < 2_000) : (waited += 5) {
+                clock.sleepMillis(ctx.io, 5);
+            }
+            const stopped = srv.listener.closed.load(.acquire);
+            if (!stopped) {
+                // Unblock accept() so a failure is reported instead of hanging.
+                if (tcp.connect(ctx.io, host, srv.localPort())) |c| c.close() else |_| {}
+            }
+            thread.join();
+            try std.testing.expect(stopped);
+        }
+    }
 }
 
 test "HTTP/1.1 server rejects request without Host before dispatch" {
@@ -5278,7 +5307,8 @@ test "server metrics snapshot and live Prometheus endpoint" {
         try std.testing.expect(std.mem.indexOf(u8, resp, "http_request_duration_seconds_bucket") != null);
     }
 
-    srv.requestShutdown();
+    // Wait for run() to finish: a request is counted after its response is sent.
+    srv.shutdown();
 
     const snap1 = srv.metricsSnapshot();
     try std.testing.expect(snap1.requestsTotal >= 2);
@@ -5286,8 +5316,8 @@ test "server metrics snapshot and live Prometheus endpoint" {
 
     const sSnap1 = srv.snapshot();
     try std.testing.expect(sSnap1.requestsTotal >= 2);
-    // The /metrics connection may still be draining when requestShutdown
-    // returns; allow either quiesced state rather than asserting exact zero.
+    // The /metrics connection may still be draining if shutdown() timed out;
+    // allow either quiesced state rather than asserting exact zero.
     try std.testing.expect(sSnap1.activeRequests <= 1);
 }
 
