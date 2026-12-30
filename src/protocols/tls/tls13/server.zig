@@ -34,6 +34,7 @@ const sessionMod = @import("session.zig");
 const certMod = @import("../common/certificate.zig");
 const keyMod = @import("../common/key.zig");
 const keylogMod = @import("../common/keylog.zig");
+const transportMod = @import("../common/transport.zig");
 const verifyMod = @import("../common/verification.zig");
 const trustStoreMod = @import("../common/trust.zig");
 const fsMod = @import("../../../common/root.zig").fs;
@@ -299,6 +300,7 @@ pub const Server = struct {
         leftoverLen: usize = 0,
         /// Unconsumed handshake bytes.
         leftover: []const u8 = &.{},
+        readState: transportMod.ReadState = .open,
         /// No more records may be sent: `close_notify` was sent, or the
         /// connection failed.
         writeClosed: bool = false,
@@ -417,12 +419,7 @@ pub const Server = struct {
         /// `error.TlsCloseNotify`; fatal alerts yield `error.TlsFatalAlert`.
         pub fn read(self: *Connection, buf: []u8) Error!usize {
             if (self.tls12Conn) |*c| {
-                return c.read(buf) catch |e| {
-                    // Nothing may be sent after a fatal error (RFC 5246 Section
-                    // 7.2.2). A socket error such as a timeout is not one.
-                    if (e != error.IoError) c.writeClosed = true;
-                    return mapTls12Err(e);
-                };
+                return c.read(buf) catch |e| return mapTls12Err(e);
             }
             if (self.leftoverLen > 0) {
                 const n = @min(self.leftoverLen, buf.len);
@@ -433,11 +430,17 @@ pub const Server = struct {
                 self.leftover = self.leftoverBuf[0..self.leftoverLen];
                 return n;
             }
+            switch (self.readState) {
+                .open => {},
+                .closed => return error.TlsCloseNotify,
+                .failed => return error.TlsRecordError,
+            }
 
             // Nothing may be sent after a fatal error (RFC 8446 Section 6.2).
             // A socket error such as a timeout is not one.
             var fatal = true;
             errdefer if (fatal) {
+                self.readState = .failed;
                 self.writeClosed = true;
             };
 
@@ -515,7 +518,11 @@ pub const Server = struct {
                     // May be empty (RFC 8446 Section 5.1); returning 0 would mean EOF.
                     .application_data => if (result.plaintext.len == 0) continue,
                     .handshake => {
-                        try self.processPostHandshakeRecord(result.plaintext, result.plaintext.len);
+                        self.processPostHandshakeRecord(result.plaintext, result.plaintext.len) catch |err| {
+                            // Failing to answer a KeyUpdate only ends sending.
+                            fatal = err != error.IoError;
+                            return err;
+                        };
                         continue;
                     },
                     .alert => {
@@ -523,6 +530,7 @@ pub const Server = struct {
                         const alert = handshakeMod.Alert.decode(.{ result.plaintext[0], result.plaintext[1] }) catch return error.TlsRecordError;
                         if (alert.description == .closeNotify) {
                             fatal = false;
+                            self.readState = .closed;
                             return error.TlsCloseNotify;
                         }
                         return error.TlsFatalAlert;
