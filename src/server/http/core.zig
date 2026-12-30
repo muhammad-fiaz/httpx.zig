@@ -1893,14 +1893,16 @@ pub const Server = struct {
                 clock.sleepMillis(self.io, 10);
             }
             self.inAccept.store(true, .release);
-            var conn = self.listener.accept(self.io) catch {
+            var conn = self.listener.accept(self.io) catch |err| {
                 self.inAccept.store(false, .release);
+                if (!self.stopFlag.load(.acquire)) self.emitServerError("listener accept failed", err);
                 break;
             };
             self.inAccept.store(false, .release);
             conn.setReadTimeoutMs(self.cfg.timeouts.initialRequest);
-            const task = self.allocator.create(ConnectionTask) catch {
+            const task = self.allocator.create(ConnectionTask) catch |err| {
                 conn.close();
+                self.emitServerError("connection task allocation failed", err);
                 continue;
             };
             task.* = .{ .server = self, .socket = conn };
@@ -1909,6 +1911,7 @@ pub const Server = struct {
             self.connsMu.lock();
             var admitted = false;
             var admittedCount: usize = 0;
+            var admissionError: ?anyerror = null;
             if (!self.stopFlag.load(.acquire)) {
                 if (self.activeConns.items.len >= self.cfg.limits.maxActive) {
                     // Under pressure, evict one idle keep-alive connection so
@@ -1922,12 +1925,22 @@ pub const Server = struct {
                     }
                 }
                 if (self.activeConns.items.len < self.cfg.limits.maxActive) {
-                    self.activeConns.append(self.allocator, sock) catch {};
-                    admitted = self.activeConns.items.len > 0 and self.activeConns.items[self.activeConns.items.len - 1] == sock;
-                    if (admitted) admittedCount = self.activeConns.items.len;
+                    self.activeConns.append(self.allocator, sock) catch |err| {
+                        admissionError = err;
+                    };
+                    if (admissionError == null) {
+                        admitted = self.activeConns.items.len > 0 and self.activeConns.items[self.activeConns.items.len - 1] == sock;
+                        if (admitted) admittedCount = self.activeConns.items.len;
+                    }
                 }
             }
             self.connsMu.unlock();
+            if (admissionError) |err| {
+                sock.close();
+                self.allocator.destroy(task);
+                self.emitServerError("active connection tracking failed", err);
+                continue;
+            }
             if (!admitted) {
                 sock.close();
                 self.allocator.destroy(task);
@@ -1936,13 +1949,17 @@ pub const Server = struct {
 
             workers.tryGrowFor(admittedCount);
             var submitted = false;
+            var submitError: ?anyerror = null;
             while (!self.stopFlag.load(.acquire)) {
                 workers.trySubmit(runConnectionTask, task, null) catch |err| switch (err) {
                     error.QueueBusy => {
                         std.Thread.yield() catch {};
                         continue;
                     },
-                    else => break,
+                    else => {
+                        submitError = err;
+                        break;
+                    },
                 };
                 submitted = true;
                 break;
@@ -1951,6 +1968,7 @@ pub const Server = struct {
                 self.removeActiveConnection(sock);
                 sock.close();
                 self.allocator.destroy(task);
+                if (submitError) |err| self.emitServerError("connection task submission failed", err);
                 continue;
             }
             accepted += 1;
