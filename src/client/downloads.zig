@@ -464,6 +464,16 @@ fn resumeRangeMatches(header: ?[]const u8, resumeOffset: u64) bool {
     return cr != null and cr.?.start == resumeOffset;
 }
 
+/// Returns an HTTP validator suitable for the `If-Range` field. Weak entity
+/// tags cannot be used with byte ranges, so a last-modified date is preferred
+/// when the configured ETag is weak.
+fn resumeValidator(options: VerifyOptions) ?[]const u8 {
+    if (options.etag) |etag| {
+        if (!std.mem.startsWith(u8, etag, "W/")) return etag;
+    }
+    return options.lastModified;
+}
+
 /// Incremental multi-algorithm checksum state used by streaming downloads.
 pub const Hasher = struct {
     /// Incremental SHA-256 digest state.
@@ -1038,7 +1048,20 @@ pub const Downloader = struct {
         }
 
         // Conditional headers
-        if (options.existing == .replaceIfChanged) {
+        if (resuming) {
+            var hasIfRange = false;
+            for (customHeaders.items) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, "if-range")) {
+                    hasIfRange = true;
+                    break;
+                }
+            }
+            if (!hasIfRange) {
+                if (resumeValidator(options.verify)) |validator| {
+                    customHeaders.append(self.allocator, .{ .name = "If-Range", .value = validator }) catch return DownloadError.OutOfMemory;
+                }
+            }
+        } else if (options.existing == .replaceIfChanged) {
             if (options.verify.etag) |etag| {
                 customHeaders.append(self.allocator, .{ .name = "If-None-Match", .value = etag }) catch return DownloadError.OutOfMemory;
             }
@@ -1142,6 +1165,9 @@ pub const Downloader = struct {
                 if (tot != exp) return DownloadError.ChecksumMismatch;
             }
         }
+        if (options.verify.maxSize) |max| {
+            if (actualOffset > max) return DownloadError.ResponseTooLarge;
+        }
 
         tracker.startWithStatus(totalSize, resp.status);
 
@@ -1172,6 +1198,7 @@ pub const Downloader = struct {
                 hasher.update(rBuf[0..n]);
                 readSoFar += n;
             }
+            if (readSoFar != actualOffset) return DownloadError.FileReadFailed;
         }
 
         // Stream body incrementally straight to disk.
@@ -1836,6 +1863,15 @@ test "resume validates the 206 Content-Range against the partial file" {
     try std.testing.expectEqual(@as(u64, 199), parsed.end);
     try std.testing.expectEqual(@as(?u64, 500), parsed.total);
     try std.testing.expectEqual(@as(?u64, null), parseContentRange("bytes 100-199/*").?.total);
+}
+
+test "resume validator prefers strong ETag and falls back from weak ETag" {
+    try std.testing.expectEqualStrings("\"version-1\"", resumeValidator(.{ .etag = "\"version-1\"" }).?);
+    try std.testing.expectEqualStrings("Wed, 21 Oct 2015 07:28:00 GMT", resumeValidator(.{
+        .etag = "W/\"version-1\"",
+        .lastModified = "Wed, 21 Oct 2015 07:28:00 GMT",
+    }).?);
+    try std.testing.expect(resumeValidator(.{ .etag = "W/\"version-1\"" }) == null);
 }
 
 test "remote file info size formatting" {

@@ -73,6 +73,8 @@ flowchart TD
 
 When resuming, a `206 Partial Content` reply is accepted only when its `Content-Range` starts exactly at the partial file's size (RFC 9110 Section 15.3.7). A missing or mismatched range returns `error.RangeNotSupported` instead of appending bytes at the wrong offset.
 
+To ensure a partial file still belongs to the same remote representation, supply its validator in `verify.etag` or `verify.lastModified`. Resumed requests send `If-Range` (a strong ETag takes precedence; weak ETags fall back to Last-Modified). If the validator no longer matches, the server can return the full representation and the downloader restarts from byte zero. An explicit `If-Range` request header takes precedence.
+
 ## Verification
 
 `VerifyOptions` supports:
