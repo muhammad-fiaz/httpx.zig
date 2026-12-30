@@ -113,6 +113,8 @@ pub const ServerEventKind = enum {
     methodNotAllowed,
     /// TLS handshake failed.
     tlsHandshakeFailed,
+    /// A server-level setup or runtime operation failed.
+    serverError,
 };
 
 /// Structured server-side event delivered to the application callback.

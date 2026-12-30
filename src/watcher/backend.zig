@@ -872,7 +872,10 @@ pub const Watcher = struct {
         if (comptime builtin.cpu.arch == .wasm32) return error.Unsupported;
         if (self.running.load(.acquire)) return;
         self.running.store(true, .release);
-        self.thread = try std.Thread.spawn(.{}, workerLoop, .{self});
+        self.thread = std.Thread.spawn(.{}, workerLoop, .{self}) catch |err| {
+            self.running.store(false, .release);
+            return err;
+        };
     }
 
     /// Stops background watching.

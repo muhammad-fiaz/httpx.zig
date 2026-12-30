@@ -1716,9 +1716,12 @@ pub const Server = struct {
         // ties over generated routes. Like the docs mount above.
         if (self.siteHost) |*host| {
             if (!self.siteMounted) {
-                self.siteMounted = true;
                 self.sitePtr = host;
-                host.mount(self) catch {};
+                if (host.mount(self)) |_| {
+                    self.siteMounted = true;
+                } else |err| {
+                    self.emitServerError("site mount failed", err);
+                }
             }
         }
 
@@ -1755,10 +1758,18 @@ pub const Server = struct {
                 .dirPath = self.cfg.liveReload.watchDir,
                 .onChange = WatcherCallback.onChange,
                 .userData = self,
-            }) catch null;
+            }) catch |err| blk: {
+                self.emitServerError("live reload watcher initialization failed", err);
+                break :blk null;
+            };
             if (w) |initializedW| {
-                self.watcher = initializedW;
-                initializedW.start() catch {};
+                if (initializedW.start()) {
+                    self.watcher = initializedW;
+                } else |err| {
+                    initializedW.deinit();
+                    self.allocator.destroy(initializedW);
+                    self.emitServerError("live reload watcher start failed", err);
+                }
             }
 
             if (self.cfg.liveReload.enabled) {
@@ -1782,7 +1793,9 @@ pub const Server = struct {
                         };
                     }
                 };
-                self.router.get(self.cfg.liveReload.path, SseHandler.handle, .{ .userData = self }) catch {};
+                self.router.get(self.cfg.liveReload.path, SseHandler.handle, .{ .userData = self }) catch |err| {
+                    self.emitServerError("live reload route registration failed", err);
+                };
             }
         }
 
@@ -2104,6 +2117,18 @@ pub const Server = struct {
         } else if (self.cfg.logging.enabled) {
             logging.defaultServerLog(self.io, self.cfg.logging.color, event);
         }
+    }
+
+    /// Emits a structured diagnostic for a server operation that cannot
+    /// return an error through its current lifecycle API.
+    fn emitServerError(self: *const Server, operation: []const u8, err: anyerror) void {
+        var messageBuf: [128]u8 = undefined;
+        const message = std.fmt.bufPrint(&messageBuf, "{s}: {s}", .{ operation, @errorName(err) }) catch operation;
+        self.emit(.{
+            .kind = .serverError,
+            .level = .err,
+            .message = message,
+        });
     }
 
     fn serveConnectionTask(self: *Server, task: *ConnectionTask, parkedOut: *bool) !void {
@@ -3779,6 +3804,43 @@ test "live reload is off by default and skips non-HTML responses" {
     // HEAD never carries a body, so nothing is injected.
     const outHead = try srv.withLiveReload(a, res, true);
     try std.testing.expectEqualStrings("<html><body>x</body></html>", outHead.body);
+}
+
+test "server setup failures emit a structured server error" {
+    const Capture = struct {
+        kind: ?logging.ServerEventKind = null,
+        level: ?logging.Level = null,
+        message: [128]u8 = undefined,
+        messageLen: usize = 0,
+
+        fn onEvent(ctx: ?*anyopaque, event: logging.ServerEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.kind = event.kind;
+            self.level = event.level;
+            self.messageLen = @min(event.message.len, self.message.len);
+            @memcpy(self.message[0..self.messageLen], event.message[0..self.messageLen]);
+        }
+    };
+
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    var capture: Capture = .{};
+    var server = try Server.init(a, ctx.io, .{
+        .port = 0,
+        .logging = .{
+            .handler = .{ .ctx = &capture, .onEvent = Capture.onEvent },
+        },
+    });
+    defer server.deinit();
+    server.emitServerError("live reload route registration failed", error.DuplicateRoute);
+    try std.testing.expectEqual(logging.ServerEventKind.serverError, capture.kind.?);
+    try std.testing.expectEqual(logging.Level.err, capture.level.?);
+    try std.testing.expectEqualStrings(
+        "live reload route registration failed: DuplicateRoute",
+        capture.message[0..capture.messageLen],
+    );
 }
 
 test "server handles POST with content-length body" {
