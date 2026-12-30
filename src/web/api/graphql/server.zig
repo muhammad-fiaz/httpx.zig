@@ -315,7 +315,7 @@ fn formValue(allocator: Allocator, encoded: []const u8, name: []const u8) !?[]co
         if (pair.len == 0) continue;
         const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
         if (!std.mem.eql(u8, pair[0..eq], name)) continue;
-        return try parseMod.percentDecodeStrict(allocator, pair[eq + 1 ..], .{ .plus_as_space = true });
+        return try parseMod.percentDecodeStrict(allocator, pair[eq + 1 ..], .{ .plusAsSpace = true });
     }
     return null;
 }

@@ -48,7 +48,7 @@ Gzip, Deflate, Brotli, and Zstd are supported for response compression/decompres
 - **HTTP/3 requires TLS**: configure `.tls` on the server and enable `.protocols.http3 = true` (or `.http3` on client).
 - **HTTP/3 proxies**: HTTP/3 requests with `.proxy` set return `error.Http3ProxyUnsupported` (CONNECT-UDP RFC 9298 over QUIC datagrams is not implemented).
 - **Windows Unicode paths**: filesystem helpers in `src/common/fs.zig` use Windows wide-character APIs (`CreateFileW`, `GetFileAttributesW`, `DeleteFileW`, `CreateDirectoryW`, `RemoveDirectoryW`, `MoveFileExW`) so UTF-8 paths with non-ASCII characters work natively.
-- **Cleartext HTTP/2**: h2c is supported through upgrade/prior-knowledge paths; behind proxies, TLS ALPN is typical.
+- **Cleartext HTTP/2**: h2c uses prior knowledge with the HTTP/2 connection preface; the HTTP/1.1 `Upgrade: h2c` exchange is not implemented. Behind proxies, TLS with ALPN is typical.
 - **WebSocket over TLS**: `wss://` requires certificate setup and verification options.
 - **Server TLS**: provides certificate chain and key PEM; certificate issuance and renewal are external.
 - **Compression limits**: responses above `maxCompressionInput` (default 128 KiB) are not compressed.

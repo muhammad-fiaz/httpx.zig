@@ -46,10 +46,10 @@ defer server.deinit();
 
 ## HTTP/3 features
 
-- HTTP/3 framing over QUIC streams: HEADERS, DATA, SETTINGS, GOAWAY, MAX_PUSH_ID, CANCEL_PUSH, and frame types.
+- HTTP/3 framing over QUIC streams: HEADERS, DATA, SETTINGS, GOAWAY, MAX_PUSH_ID, CANCEL_PUSH, and other frame types. Server push is disabled; push streams and `PUSH_PROMISE` are rejected.
 - QPACK header compression with encoder and decoder streams, dynamic table capacity, blocked stream handling, and required insert counts.
 - Control stream and unidirectional stream handling, GREASE frame and setting tolerance.
-- Request/response mapping to QUIC streams with streaming request and response bodies.
+- Request/response mapping to QUIC streams with streaming request bodies. The low-level `http3.transport.Client.requestStreamed` API delivers response chunks through a `ResponseSink`; the unified high-level `Client.requestStream` adapter currently buffers HTTP/3 responses before returning.
 - Server mounting on the existing router, so routes, middleware, REST, docs, and GraphQL work identically to HTTP/1.1 and HTTP/2.
 - A `HEAD` response reports the corresponding selected `GET` representation's content coding and length while omitting DATA frames ([server response handling](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/server/http/core.zig)).
 - A handler-supplied `Content-Encoding` marks its body as pre-encoded and bypasses automatic response compression.
@@ -107,6 +107,10 @@ sequenceDiagram
 ## Multiplexing
 
 `client.batch(requests, .{ .httpVersion = .http3 })` multiplexes same-origin batch requests over one pooled HTTP/3 connection when retries are disabled. HTTP/3 stream scheduling and flow control are handled by the transport.
+
+## Streaming response API boundary
+
+For incremental HTTP/3 response delivery, use `httpx.http3.transport.Client.requestStreamed` and provide a `ResponseSink` with callbacks for response headers, body chunks, trailers, and completion. The sink borrows callback data for the duration of each callback. The high-level `httpx.Client.requestStream` API buffers HTTP/2 and HTTP/3 response bodies before exposing its stream interface; see [client responses](/httpx.zig/docs/client/responses/).
 
 ## Limits and validation
 

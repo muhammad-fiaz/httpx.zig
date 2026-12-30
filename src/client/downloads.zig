@@ -150,6 +150,7 @@ pub const ProgressInfo = struct {
     speedBps: f64,
     etaSeconds: ?u64,
     elapsedMs: u64,
+    /// HTTP status of the response being transferred, or zero before a response.
     statusCode: u16,
     state: ProgressState,
 };
@@ -461,6 +462,16 @@ fn parseContentRange(headerValue: []const u8) ?ContentRange {
 fn resumeRangeMatches(header: ?[]const u8, resumeOffset: u64) bool {
     const cr = if (header) |v| parseContentRange(v) else null;
     return cr != null and cr.?.start == resumeOffset;
+}
+
+/// Returns an HTTP validator suitable for the `If-Range` field. Weak entity
+/// tags cannot be used with byte ranges, so a last-modified date is preferred
+/// when the configured ETag is weak.
+fn resumeValidator(options: VerifyOptions) ?[]const u8 {
+    if (options.etag) |etag| {
+        if (!std.mem.startsWith(u8, etag, "W/")) return etag;
+    }
+    return options.lastModified;
 }
 
 /// Incremental multi-algorithm checksum state used by streaming downloads.
@@ -1037,7 +1048,20 @@ pub const Downloader = struct {
         }
 
         // Conditional headers
-        if (options.existing == .replaceIfChanged) {
+        if (resuming) {
+            var hasIfRange = false;
+            for (customHeaders.items) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, "if-range")) {
+                    hasIfRange = true;
+                    break;
+                }
+            }
+            if (!hasIfRange) {
+                if (resumeValidator(options.verify)) |validator| {
+                    customHeaders.append(self.allocator, .{ .name = "If-Range", .value = validator }) catch return DownloadError.OutOfMemory;
+                }
+            }
+        } else if (options.existing == .replaceIfChanged) {
             if (options.verify.etag) |etag| {
                 customHeaders.append(self.allocator, .{ .name = "If-None-Match", .value = etag }) catch return DownloadError.OutOfMemory;
             }
@@ -1141,8 +1165,11 @@ pub const Downloader = struct {
                 if (tot != exp) return DownloadError.ChecksumMismatch;
             }
         }
+        if (options.verify.maxSize) |max| {
+            if (actualOffset > max) return DownloadError.ResponseTooLarge;
+        }
 
-        tracker.start(totalSize);
+        tracker.startWithStatus(totalSize, resp.status);
 
         // Open destination / temp file
         const fileHandle = blk: {
@@ -1171,6 +1198,7 @@ pub const Downloader = struct {
                 hasher.update(rBuf[0..n]);
                 readSoFar += n;
             }
+            if (readSoFar != actualOffset) return DownloadError.FileReadFailed;
         }
 
         // Stream body incrementally straight to disk.
@@ -1266,6 +1294,7 @@ pub const ProgressTracker = struct {
     lastBytes: u64,
     /// Optional total size in bytes.
     totalBytes: ?u64,
+    statusCode: u16 = 0,
     bar: ?loaders.ProgressBar,
     isTty: bool,
 
@@ -1294,7 +1323,13 @@ pub const ProgressTracker = struct {
 
     /// Starts progress tracking for a download with optional total size.
     pub fn start(self: *ProgressTracker, totalSize: ?u64) void {
+        self.startWithStatus(totalSize, 200);
+    }
+
+    /// Starts progress tracking with the response status that produced the body.
+    pub fn startWithStatus(self: *ProgressTracker, totalSize: ?u64, statusCode: u16) void {
         self.totalBytes = totalSize;
+        self.statusCode = statusCode;
         self.startTime = clock.monotonicMillis(self.io);
         self.lastUpdateTime = self.startTime;
 
@@ -1341,7 +1376,7 @@ pub const ProgressTracker = struct {
                 .speedBps = 0.0,
                 .etaSeconds = null,
                 .elapsedMs = 0,
-                .statusCode = 200,
+                .statusCode = self.statusCode,
                 .state = .starting,
             }, self.options.userData);
         }
@@ -1381,7 +1416,7 @@ pub const ProgressTracker = struct {
                 .speedBps = speedBps,
                 .etaSeconds = etaS,
                 .elapsedMs = @intCast(@max(0, now - self.startTime)),
-                .statusCode = 200,
+                .statusCode = self.statusCode,
                 .state = .downloading,
             }, self.options.userData);
         }
@@ -1404,7 +1439,7 @@ pub const ProgressTracker = struct {
                 .speedBps = 0.0,
                 .etaSeconds = 0,
                 .elapsedMs = @intCast(@max(0, clock.monotonicMillis(self.io) - self.startTime)),
-                .statusCode = 200,
+                .statusCode = self.statusCode,
                 .state = .completed,
             }, self.options.userData);
         }
@@ -1423,7 +1458,7 @@ pub const ProgressTracker = struct {
                 .speedBps = 0.0,
                 .etaSeconds = null,
                 .elapsedMs = @intCast(@max(0, clock.monotonicMillis(self.io) - self.startTime)),
-                .statusCode = 500,
+                .statusCode = self.statusCode,
                 .state = .failed,
             }, self.options.userData);
         }
@@ -1442,7 +1477,7 @@ pub const ProgressTracker = struct {
                 .speedBps = 0.0,
                 .etaSeconds = null,
                 .elapsedMs = @intCast(@max(0, clock.monotonicMillis(self.io) - self.startTime)),
-                .statusCode = 499,
+                .statusCode = if (self.statusCode == 0) 499 else self.statusCode,
                 .state = .cancelled,
             }, self.options.userData);
         }
@@ -1758,6 +1793,7 @@ test "custom progress callback receives events" {
         called: std.atomic.Value(bool) = .init(false),
         total: std.atomic.Value(usize) = .init(0),
         downloaded: std.atomic.Value(usize) = .init(0),
+        status: std.atomic.Value(u16) = .init(0),
         completed: std.atomic.Value(bool) = .init(false),
 
         fn onProgress(info: ProgressInfo, userData: ?*const anyopaque) void {
@@ -1765,6 +1801,7 @@ test "custom progress callback receives events" {
             self.called.store(true, .release);
             self.total.store(@intCast(info.totalBytes orelse 0), .release);
             self.downloaded.store(@intCast(info.downloadedBytes), .release);
+            self.status.store(info.statusCode, .release);
             if (info.state == .completed) {
                 self.completed.store(true, .release);
             }
@@ -1780,15 +1817,17 @@ test "custom progress callback receives events" {
     });
     defer tracker.deinit();
 
-    tracker.start(1024);
+    tracker.startWithStatus(1024, 206);
     try std.testing.expect(state.called.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1024), state.total.load(.acquire));
+    try std.testing.expectEqual(@as(u16, 206), state.status.load(.acquire));
 
     tracker.update(512);
     try std.testing.expectEqual(@as(usize, 512), state.downloaded.load(.acquire));
 
     tracker.finish();
     try std.testing.expect(state.completed.load(.acquire));
+    try std.testing.expectEqual(@as(u16, 206), state.status.load(.acquire));
 }
 
 test "existing file policy resume check" {
@@ -1824,6 +1863,90 @@ test "resume validates the 206 Content-Range against the partial file" {
     try std.testing.expectEqual(@as(u64, 199), parsed.end);
     try std.testing.expectEqual(@as(?u64, 500), parsed.total);
     try std.testing.expectEqual(@as(?u64, null), parseContentRange("bytes 100-199/*").?.total);
+}
+
+test "resume validator prefers strong ETag and falls back from weak ETag" {
+    try std.testing.expectEqualStrings("\"version-1\"", resumeValidator(.{ .etag = "\"version-1\"" }).?);
+    try std.testing.expectEqualStrings("Wed, 21 Oct 2015 07:28:00 GMT", resumeValidator(.{
+        .etag = "W/\"version-1\"",
+        .lastModified = "Wed, 21 Oct 2015 07:28:00 GMT",
+    }).?);
+    try std.testing.expect(resumeValidator(.{ .etag = "W/\"version-1\"" }) == null);
+}
+
+test "resumed download sends If-Range and appends the matching partial response" {
+    if (builtin.single_threaded) return;
+    const serverMod = @import("../server/http/core.zig");
+    const routerMod = @import("../web/http/router/root.zig").router;
+    const tcp = @import("../sockets/root.zig").tcp;
+    const a = std.testing.allocator;
+    var ioContext = try tcp.IoContext.init(a);
+    defer ioContext.deinit();
+
+    const Capture = struct {
+        sawRange: std.atomic.Value(bool) = .init(false),
+        sawValidator: std.atomic.Value(bool) = .init(false),
+
+        fn handle(ctx: *routerMod.Context) anyerror!routerMod.Response {
+            const capture: *@This() = @ptrCast(@alignCast(ctx.userData.?));
+            if (ctx.header("range")) |value| {
+                capture.sawRange.store(std.mem.eql(u8, value, "bytes=4-"), .release);
+            }
+            if (ctx.header("if-range")) |value| {
+                capture.sawValidator.store(std.mem.eql(u8, value, "\"v1\""), .release);
+            }
+            return .{
+                .status = 206,
+                .body = "efgh",
+                .headers = &.{.{ .name = "Content-Range", .value = "bytes 4-7/8" }},
+            };
+        }
+    };
+
+    var capture: Capture = .{};
+    var server = try serverMod.Server.init(a, ioContext.io, .{ .host = "127.0.0.1", .port = 0 });
+    defer server.deinit();
+    try server.router.get("/file", Capture.handle, .{ .userData = &capture });
+    const serverThread = try server.start();
+    defer {
+        server.requestShutdown();
+        serverThread.join();
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(ioContext.io, ".", a);
+    defer a.free(root);
+    const destination = try std.fs.path.join(a, &.{ root, "download.bin" });
+    defer a.free(destination);
+    const partial = try std.fmt.allocPrint(a, "{s}.part", .{destination});
+    defer a.free(partial);
+    const partialFile = FileOps.createTruncate(ioContext.io, partial) orelse return error.TestUnexpectedResult;
+    defer FileOps.close(ioContext.io, partialFile);
+    try std.testing.expect(FileOps.writeAllAt(ioContext.io, partialFile, "abcd", 0));
+
+    var client = Client.init(a, ioContext.io, .{});
+    defer client.deinit();
+    var downloader = Downloader.init(a, &client);
+    var urlBuf: [80]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/file", .{server.localPort()});
+    const result = try downloader.download(url, .{
+        .path = destination,
+        .existing = .resumePartial,
+        .atomic = true,
+        .tempSuffix = ".part",
+        .maxRetries = 0,
+        .progress = .disabled,
+        .verify = .{ .etag = "\"v1\"" },
+    });
+
+    try std.testing.expect(result.resumed);
+    try std.testing.expectEqual(@as(u16, 206), result.statusCode);
+    try std.testing.expect(capture.sawRange.load(.acquire));
+    try std.testing.expect(capture.sawValidator.load(.acquire));
+    const contents = try fsMod.readFileAlloc(a, destination);
+    defer a.free(contents);
+    try std.testing.expectEqualStrings("abcdefgh", contents);
 }
 
 test "remote file info size formatting" {

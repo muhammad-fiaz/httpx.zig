@@ -876,7 +876,7 @@ pub const Server = struct {
     sitePtr: ?*siteMod.Host = null,
     siteMounted: bool = false,
     /// Optional callback for site live reload.
-    siteReloadFn: ?*const fn (sitePtr: ?*anyopaque, server: *Server) void = null,
+    siteReloadFn: ?*const fn (sitePtr: ?*anyopaque, server: *Server) anyerror!void = null,
     /// Counter for live-reload event identifiers.
     liveReloadEventId: std.atomic.Value(usize) = .init(1),
     /// Last reload strategy reported by the watcher (as a
@@ -1716,9 +1716,12 @@ pub const Server = struct {
         // ties over generated routes. Like the docs mount above.
         if (self.siteHost) |*host| {
             if (!self.siteMounted) {
-                self.siteMounted = true;
                 self.sitePtr = host;
-                host.mount(self) catch {};
+                if (host.mount(self)) |_| {
+                    self.siteMounted = true;
+                } else |err| {
+                    self.emitServerError("site mount failed", err);
+                }
             }
         }
 
@@ -1734,7 +1737,7 @@ pub const Server = struct {
                     }
                     if (s.siteReloadFn) |reloadFn| {
                         if (event.kind == .created or event.kind == .deleted or event.kind == .renamed or event.isDirectory) {
-                            reloadFn(s.sitePtr, s);
+                            reloadFn(s.sitePtr, s) catch |err| s.emitServerError("site live reload refresh failed", err);
                         }
                     }
                     s.emit(.{
@@ -1755,10 +1758,18 @@ pub const Server = struct {
                 .dirPath = self.cfg.liveReload.watchDir,
                 .onChange = WatcherCallback.onChange,
                 .userData = self,
-            }) catch null;
+            }) catch |err| blk: {
+                self.emitServerError("live reload watcher initialization failed", err);
+                break :blk null;
+            };
             if (w) |initializedW| {
-                self.watcher = initializedW;
-                initializedW.start() catch {};
+                if (initializedW.start()) {
+                    self.watcher = initializedW;
+                } else |err| {
+                    initializedW.deinit();
+                    self.allocator.destroy(initializedW);
+                    self.emitServerError("live reload watcher start failed", err);
+                }
             }
 
             if (self.cfg.liveReload.enabled) {
@@ -1782,7 +1793,9 @@ pub const Server = struct {
                         };
                     }
                 };
-                self.router.get(self.cfg.liveReload.path, SseHandler.handle, .{ .userData = self }) catch {};
+                self.router.get(self.cfg.liveReload.path, SseHandler.handle, .{ .userData = self }) catch |err| {
+                    self.emitServerError("live reload route registration failed", err);
+                };
             }
         }
 
@@ -1800,29 +1813,17 @@ pub const Server = struct {
                     if (std.Thread.spawn(.{}, Server.runHttp3Loop, .{self})) |th| {
                         self.h3Pump = p;
                         self.h3Thread = th;
-                    } else |_| {
+                    } else |err| {
                         p.stop();
                         self.allocator.destroy(p);
-                        self.emit(.{
-                            .kind = .serverStopped,
-                            .level = .err,
-                            .message = "failed to spawn HTTP/3 worker thread",
-                        });
+                        self.emitServerError("HTTP/3 worker thread startup failed", err);
                     }
-                } else |_| {
+                } else |err| {
                     self.allocator.destroy(p);
-                    self.emit(.{
-                        .kind = .serverStopped,
-                        .level = .err,
-                        .message = "failed to start HTTP/3 pump",
-                    });
+                    self.emitServerError("HTTP/3 pump startup failed", err);
                 }
-            } else |_| {
-                self.emit(.{
-                    .kind = .serverStopped,
-                    .level = .err,
-                    .message = "failed to allocate HTTP/3 pump",
-                });
+            } else |err| {
+                self.emitServerError("HTTP/3 pump allocation failed", err);
             }
         }
         var workerTotal: usize = self.cfg.limits.workers;
@@ -1835,14 +1836,20 @@ pub const Server = struct {
             .workers = @intCast(workerTotal),
             .queueCapacity = @intCast(@min(self.cfg.limits.maxQueued, std.math.maxInt(u32))),
             .autoStart = false,
-        }) catch return;
+        }) catch |err| {
+            self.emitServerError("worker pool initialization failed", err);
+            return;
+        };
         // When `workers == 0` (auto), allow the pool to grow on demand up to
         // `maxActive` so idle keep-alive connections do not starve new ones.
         if (self.cfg.limits.workers == 0) {
             workers.maxWorkers = self.cfg.limits.maxActive;
         }
         defer workers.deinit();
-        workers.start() catch return;
+        workers.start() catch |err| {
+            self.emitServerError("worker pool startup failed", err);
+            return;
+        };
 
         var pollerStorage: pollerMod.Poller = undefined;
         var pollerActive = false;
@@ -1854,8 +1861,9 @@ pub const Server = struct {
                 self.idlePoller = &pollerStorage;
                 self.connsMu.unlock();
                 pollerActive = true;
-            } else |_| {
+            } else |err| {
                 self.activeWorkers = null;
+                self.emitServerError("connection poller startup failed", err);
             }
         }
         defer if (pollerActive) {
@@ -1867,12 +1875,13 @@ pub const Server = struct {
         };
 
         self.deadlineMonitorStop.store(false, .release);
-        self.deadlineMonitorThread = std.Thread.spawn(.{}, monitorConnectionDeadlines, .{self}) catch {
+        self.deadlineMonitorThread = std.Thread.spawn(.{}, monitorConnectionDeadlines, .{self}) catch |err| {
             // Stop poller threads before draining workers, and let the defer
             // above close wakeup handles only after `workers.join()` returns.
             if (pollerActive) pollerStorage.stop();
             workers.shutdownDrain();
             workers.join();
+            self.emitServerError("connection deadline monitor startup failed", err);
             return;
         };
 
@@ -1884,14 +1893,16 @@ pub const Server = struct {
                 clock.sleepMillis(self.io, 10);
             }
             self.inAccept.store(true, .release);
-            var conn = self.listener.accept(self.io) catch {
+            var conn = self.listener.accept(self.io) catch |err| {
                 self.inAccept.store(false, .release);
+                if (!self.stopFlag.load(.acquire)) self.emitServerError("listener accept failed", err);
                 break;
             };
             self.inAccept.store(false, .release);
             conn.setReadTimeoutMs(self.cfg.timeouts.initialRequest);
-            const task = self.allocator.create(ConnectionTask) catch {
+            const task = self.allocator.create(ConnectionTask) catch |err| {
                 conn.close();
+                self.emitServerError("connection task allocation failed", err);
                 continue;
             };
             task.* = .{ .server = self, .socket = conn };
@@ -1900,6 +1911,7 @@ pub const Server = struct {
             self.connsMu.lock();
             var admitted = false;
             var admittedCount: usize = 0;
+            var admissionError: ?anyerror = null;
             if (!self.stopFlag.load(.acquire)) {
                 if (self.activeConns.items.len >= self.cfg.limits.maxActive) {
                     // Under pressure, evict one idle keep-alive connection so
@@ -1913,12 +1925,22 @@ pub const Server = struct {
                     }
                 }
                 if (self.activeConns.items.len < self.cfg.limits.maxActive) {
-                    self.activeConns.append(self.allocator, sock) catch {};
-                    admitted = self.activeConns.items.len > 0 and self.activeConns.items[self.activeConns.items.len - 1] == sock;
-                    if (admitted) admittedCount = self.activeConns.items.len;
+                    self.activeConns.append(self.allocator, sock) catch |err| {
+                        admissionError = err;
+                    };
+                    if (admissionError == null) {
+                        admitted = self.activeConns.items.len > 0 and self.activeConns.items[self.activeConns.items.len - 1] == sock;
+                        if (admitted) admittedCount = self.activeConns.items.len;
+                    }
                 }
             }
             self.connsMu.unlock();
+            if (admissionError) |err| {
+                sock.close();
+                self.allocator.destroy(task);
+                self.emitServerError("active connection tracking failed", err);
+                continue;
+            }
             if (!admitted) {
                 sock.close();
                 self.allocator.destroy(task);
@@ -1927,13 +1949,17 @@ pub const Server = struct {
 
             workers.tryGrowFor(admittedCount);
             var submitted = false;
+            var submitError: ?anyerror = null;
             while (!self.stopFlag.load(.acquire)) {
                 workers.trySubmit(runConnectionTask, task, null) catch |err| switch (err) {
                     error.QueueBusy => {
                         std.Thread.yield() catch {};
                         continue;
                     },
-                    else => break,
+                    else => {
+                        submitError = err;
+                        break;
+                    },
                 };
                 submitted = true;
                 break;
@@ -1942,6 +1968,7 @@ pub const Server = struct {
                 self.removeActiveConnection(sock);
                 sock.close();
                 self.allocator.destroy(task);
+                if (submitError) |err| self.emitServerError("connection task submission failed", err);
                 continue;
             }
             accepted += 1;
@@ -2104,6 +2131,18 @@ pub const Server = struct {
         } else if (self.cfg.logging.enabled) {
             logging.defaultServerLog(self.io, self.cfg.logging.color, event);
         }
+    }
+
+    /// Emits a structured diagnostic for a server operation that cannot
+    /// return an error through its current lifecycle API.
+    fn emitServerError(self: *const Server, operation: []const u8, err: anyerror) void {
+        var messageBuf: [128]u8 = undefined;
+        const message = std.fmt.bufPrint(&messageBuf, "{s}: {s}", .{ operation, @errorName(err) }) catch operation;
+        self.emit(.{
+            .kind = .serverError,
+            .level = .err,
+            .message = message,
+        });
     }
 
     fn serveConnectionTask(self: *Server, task: *ConnectionTask, parkedOut: *bool) !void {
@@ -3779,6 +3818,43 @@ test "live reload is off by default and skips non-HTML responses" {
     // HEAD never carries a body, so nothing is injected.
     const outHead = try srv.withLiveReload(a, res, true);
     try std.testing.expectEqualStrings("<html><body>x</body></html>", outHead.body);
+}
+
+test "server setup failures emit a structured server error" {
+    const Capture = struct {
+        kind: ?logging.ServerEventKind = null,
+        level: ?logging.Level = null,
+        message: [128]u8 = undefined,
+        messageLen: usize = 0,
+
+        fn onEvent(ctx: ?*anyopaque, event: logging.ServerEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.kind = event.kind;
+            self.level = event.level;
+            self.messageLen = @min(event.message.len, self.message.len);
+            @memcpy(self.message[0..self.messageLen], event.message[0..self.messageLen]);
+        }
+    };
+
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    var capture: Capture = .{};
+    var server = try Server.init(a, ctx.io, .{
+        .port = 0,
+        .logging = .{
+            .handler = .{ .ctx = &capture, .onEvent = Capture.onEvent },
+        },
+    });
+    defer server.deinit();
+    server.emitServerError("live reload route registration failed", error.DuplicateRoute);
+    try std.testing.expectEqual(logging.ServerEventKind.serverError, capture.kind.?);
+    try std.testing.expectEqual(logging.Level.err, capture.level.?);
+    try std.testing.expectEqualStrings(
+        "live reload route registration failed: DuplicateRoute",
+        capture.message[0..capture.messageLen],
+    );
 }
 
 test "server handles POST with content-length body" {

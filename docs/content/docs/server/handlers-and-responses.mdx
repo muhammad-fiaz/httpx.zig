@@ -96,7 +96,7 @@ fn upload(ctx: *httpx.router.Context) anyerror!httpx.router.Response {
 }
 ```
 
-For URL-encoded forms, use `ctx.formValue("name")` or `ctx.form(...)`. Multipart bodies are bounded by `server` config `.maxBody`.
+For URL-encoded forms, use `ctx.formValue("name")` or `ctx.form(...)`. Multipart bodies are bounded by `server` config `.maxBody`. Set `maxFields` and `maxFiles` in `ctx.multipart(...)` to limit parsed fields and files; set either value to `0` to disable that count limit. `saveFile` accepts `directory`, `prefix`, `maxSize`, and `createDir` to control where uploaded files are written and their size limit. For example, `ctx.multipart(.{ .maxFields = 128, .maxFiles = 8 })` allows up to 128 fields and 8 files.
 
 ## Streaming responses and upgrades
 

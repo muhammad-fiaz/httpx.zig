@@ -12,10 +12,10 @@ const z = @import("zigantic");
 
 const OptionsSchema = z.objectOf(.{
     .limits = z.withDefault(parser.LimitsSchema, .{}),
-    .max_fields = z.withDefault(z.positiveInt(usize, .{}), 1024),
-    .max_files = z.withDefault(z.nonNegativeInt(usize, .{}), 64),
+    .maxFields = z.withDefault(z.nonNegativeInt(usize, .{}), 1024),
+    .maxFiles = z.withDefault(z.nonNegativeInt(usize, .{}), 64),
 }, .{});
-/// Multipart upload parsing and storage options.
+/// Multipart upload parsing and storage options. A zero `maxFields` or `maxFiles` disables that count limit.
 pub const Options = OptionsSchema.Value;
 
 /// Multipart server parsing and storage errors.
@@ -124,8 +124,8 @@ pub fn parse(allocator: Allocator, io: std.Io, body: []const u8, contentType: []
             field_count += 1;
         }
     }
-    if (options.max_fields > 0 and field_count > options.max_fields) return Error.TooManyFields;
-    if (options.max_files > 0 and file_count > options.max_files) return Error.TooManyFiles;
+    if (options.maxFields > 0 and field_count > options.maxFields) return Error.TooManyFields;
+    if (options.maxFiles > 0 and file_count > options.maxFiles) return Error.TooManyFiles;
 
     return .{ .decoder = decoder, .fields = fields };
 }
@@ -133,12 +133,12 @@ pub fn parse(allocator: Allocator, io: std.Io, body: []const u8, contentType: []
 /// Validation schema for `SaveOptions`.
 pub const SaveOptionsSchema = z.objectOf(.{
     .limits = z.withDefault(parser.LimitsSchema, .{}),
-    .max_fields = z.withDefault(z.nonNegativeInt(usize, .{}), 1024),
-    .max_files = z.withDefault(z.nonNegativeInt(usize, .{}), 64),
+    .maxFields = z.withDefault(z.nonNegativeInt(usize, .{}), 1024),
+    .maxFiles = z.withDefault(z.nonNegativeInt(usize, .{}), 64),
     .directory = z.withDefault(z.string(.{ .min = 1 }), "uploads"),
     .prefix = z.withDefault(z.string(.{ .min = 0 }), "upload-"),
-    .max_size = z.withDefault(z.nonNegativeInt(usize, .{}), 0),
-    .create_dir = z.withDefault(z.boolean(.{}), true),
+    .maxSize = z.withDefault(z.nonNegativeInt(usize, .{}), 0),
+    .createDir = z.withDefault(z.boolean(.{}), true),
 }, .{});
 /// Options for saving an uploaded multipart file.
 pub const SaveOptions = SaveOptionsSchema.Value;
@@ -175,7 +175,7 @@ pub fn saveFile(
         if (issue != null) return Error.InvalidOptions;
     }
     const suggested = parser.effectiveFilename(field) orelse return Error.MissingFilename;
-    if (options.max_size > 0 and field.data.len > options.max_size) return Error.FileTooLarge;
+    if (options.maxSize > 0 and field.data.len > options.maxSize) return Error.FileTooLarge;
 
     const safe = try common.safeFilename(allocator, suggested);
     defer allocator.free(safe);
@@ -184,7 +184,7 @@ pub fn saveFile(
     const base = try std.fmt.allocPrint(allocator, "{s}{d}-{s}", .{ options.prefix, count, safe });
     defer allocator.free(base);
 
-    if (options.create_dir and !std.fs.path.isAbsolute(options.directory)) {
+    if (options.createDir and !std.fs.path.isAbsolute(options.directory)) {
         std.Io.Dir.cwd().createDirPath(io, options.directory) catch |err| switch (err) {
             error.PathAlreadyExists => {},
             else => return err,
@@ -235,7 +235,7 @@ pub fn streamSaveFiles(
     var sp = try decoder.stream(contentType);
     defer sp.deinit();
 
-    if (options.create_dir and !std.fs.path.isAbsolute(options.directory)) {
+    if (options.createDir and !std.fs.path.isAbsolute(options.directory)) {
         std.Io.Dir.cwd().createDirPath(io, options.directory) catch |err| switch (err) {
             error.PathAlreadyExists => {},
             else => return err,
@@ -300,7 +300,7 @@ pub fn streamSaveFiles(
                     };
                     if (suggested) |origName| {
                         fileCount += 1;
-                        if (options.max_files > 0 and fileCount > options.max_files)
+                        if (options.maxFiles > 0 and fileCount > options.maxFiles)
                             return Error.TooManyFiles;
                         const safe = try common.safeFilename(allocator, origName);
                         defer allocator.free(safe);
@@ -315,14 +315,14 @@ pub fn streamSaveFiles(
                         currentSize = 0;
                     } else {
                         fieldCount += 1;
-                        if (options.max_fields > 0 and fieldCount > options.max_fields)
+                        if (options.maxFields > 0 and fieldCount > options.maxFields)
                             return Error.TooManyFields;
                     }
                 },
                 .partData => |chunk| {
                     defer allocator.free(chunk);
                     if (currentFile) |cf| {
-                        if (options.max_size > 0 and chunk.len > options.max_size -| currentSize) {
+                        if (options.maxSize > 0 and chunk.len > options.maxSize -| currentSize) {
                             return Error.FileTooLarge;
                         }
                         currentSize +|= chunk.len;
@@ -393,8 +393,27 @@ test "server form enforces field limits" {
         std.testing.io,
         body,
         "multipart/form-data; boundary=B",
-        .{ .max_fields = 1 },
+        .{ .maxFields = 1 },
     ));
+}
+
+test "server form zero count limits are unlimited" {
+    const body =
+        "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n" ++
+        "--B\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n2\r\n" ++
+        "--B\r\nContent-Disposition: form-data; name=\"f1\"; filename=\"a.txt\"\r\n\r\na\r\n" ++
+        "--B\r\nContent-Disposition: form-data; name=\"f2\"; filename=\"b.txt\"\r\n\r\nb\r\n" ++
+        "--B--\r\n";
+    var form = try parse(
+        std.testing.allocator,
+        std.testing.io,
+        body,
+        "multipart/form-data; boundary=B",
+        .{ .maxFields = 0, .maxFiles = 0 },
+    );
+    defer form.deinit();
+    try std.testing.expectEqual(@as(usize, 4), form.fields.len);
+    try std.testing.expectEqual(@as(usize, 2), form.fileCount());
 }
 
 test "server form enforces file limits" {
@@ -407,7 +426,7 @@ test "server form enforces file limits" {
         std.testing.io,
         body,
         "multipart/form-data; boundary=B",
-        .{ .max_files = 1 },
+        .{ .maxFiles = 1 },
     ));
 }
 
@@ -432,7 +451,7 @@ test "saveFile uses a generated safe basename" {
 
     var saved = try saveFile(a, io, &fields[0], .{
         .directory = dir_path,
-        .create_dir = false,
+        .createDir = false,
         .prefix = "test-",
     });
     defer saved.deinit(a);
@@ -480,7 +499,7 @@ test "streamSaveFiles streams directly to disk sink without buffering complete b
     var r = TestReader{ .data = body };
     const savedList = try streamSaveFiles(a, io, ct, &r, .{
         .directory = dir_path,
-        .create_dir = false,
+        .createDir = false,
         .prefix = "stream-",
     });
     defer {

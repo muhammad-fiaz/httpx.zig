@@ -20,30 +20,65 @@ keywords:
 `httpx.concurrency.Pool` is a fixed-size worker pool:
 
 ```zig
-var pool = try httpx.concurrency.Pool.init(allocator, io, .{
-    .workers = 4,
-});
-defer pool.deinit();
+const std = @import("std");
+const httpx = @import("httpx");
 
-try pool.start();
+const Work = struct {
+    completed: *std.atomic.Value(u32),
 
-// Submit work via the pool API, then drain on shutdown
-pool.shutdownDrain();
+    fn run(ctx: ?*anyopaque, _: *std.atomic.Value(bool)) anyerror!void {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        _ = self.completed.fetchAdd(1, .monotonic);
+    }
+};
+
+pub fn main() !void {
+    var gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const Queue = httpx.concurrency.Queue(u32);
+    var queue = try Queue.init(allocator, io, 16);
+    defer queue.deinit();
+    try queue.push(42);
+    const item = try queue.pop();
+    queue.close();
+
+    var completed = std.atomic.Value(u32).init(0);
+    var work = Work{ .completed = &completed };
+    var pool = try httpx.concurrency.Pool.init(allocator, io, .{
+        .workers = 4,
+        .autoStart = false,
+    });
+    defer pool.deinit();
+
+    try pool.start();
+    try pool.submit(Work.run, &work, null);
+    pool.shutdownDrain();
+    pool.join();
+
+    std.debug.print("Queue item: {d}; completed tasks: {d}\n", .{ item, completed.load(.monotonic) });
+}
 ```
 
-- Workers are created at `start()` and joined at `deinit()`.
+The example prints `Queue item: 42; completed tasks: 1`. The same program is available as [`examples/networking/concurrency.zig`](https://github.com/muhammad-fiaz/httpx.zig/blob/main/examples/networking/concurrency.zig).
+
+- Workers are created at `start()` and joined by `join()` or `deinit()`.
 - `shutdownDrain()` stops accepting new work and waits for queued tasks to complete.
-- Config fields control worker count, queue bounds, and task behavior via the schema defaults.
+- Configuration fields are `.workers` (zero selects an automatic count), `.queueCapacity`, and `.autoStart`.
 - All state is allocated with the supplied allocator and uses the supplied `std.Io`.
 
 ## Bounded queue
 
-`httpx.concurrency.Queue` is a bounded multi-producer/multi-consumer queue:
+`httpx.concurrency.Queue(T)` is the exported generic factory for a bounded multi-producer/multi-consumer queue. Its capacity is fixed at initialization:
 
-- `push` blocks or returns a full/closed error according to configuration.
-- `pop` blocks until an item is available or the queue is closed.
+- `push` blocks while full and returns `error.Closed` after closure.
+- `tryPush` never blocks and returns `error.Full`, `error.Busy`, or `error.Closed`.
+- `pop` blocks while empty; after closure it drains queued items, then returns `error.Closed`.
+- `tryPop` returns `null` if the queue is empty or its lock is busy.
 - `close()` wakes blocked waiters and rejects new items.
-- `deinit()` releases storage after all users are done.
+- `deinit()` releases storage after all producers and consumers have returned.
 
 The queue is used internally by the server for connection/task scheduling and can be used for application pipelines.
 
@@ -71,5 +106,7 @@ The server uses its own worker and connection scheduling controls exposed in `.l
 
 ## Source
 
-- [Networking & DNS (`src/net/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/net/)
+- [Concurrency exports (`src/concurrency/root.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/concurrency/root.zig)
+- [Bounded queue (`src/concurrency/queue.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/concurrency/queue.zig)
+- [Worker pool (`src/concurrency/worker.zig`)](https://github.com/muhammad-fiaz/httpx.zig/blob/main/src/concurrency/worker.zig)
 - [TCP/UDP sockets (`src/sockets/`)](https://github.com/muhammad-fiaz/httpx.zig/tree/main/src/sockets/)

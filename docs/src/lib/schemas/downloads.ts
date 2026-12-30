@@ -340,7 +340,7 @@ export interface ProgressInfoFields {
    */
   elapsedMs: number;
   /**
-   * HTTP response status code.
+   * HTTP response status code. Zero means no response is available yet; pre-response cancellation uses 499.
    * @remarks `u16`
    */
   statusCode: number;
