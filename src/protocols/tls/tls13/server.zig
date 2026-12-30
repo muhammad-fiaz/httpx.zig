@@ -409,7 +409,12 @@ pub const Server = struct {
         /// `error.TlsCloseNotify`; fatal alerts yield `error.TlsFatalAlert`.
         pub fn read(self: *Connection, buf: []u8) Error!usize {
             if (self.tls12Conn) |*c| {
-                return c.read(buf) catch |e| return mapTls12Err(e);
+                return c.read(buf) catch |e| {
+                    // Nothing may be sent after a fatal error (RFC 5246 Section
+                    // 7.2.2). A socket error such as a timeout is not one.
+                    if (e != error.IoError) c.writeClosed = true;
+                    return mapTls12Err(e);
+                };
             }
             if (self.leftoverLen > 0) {
                 const n = @min(self.leftoverLen, buf.len);

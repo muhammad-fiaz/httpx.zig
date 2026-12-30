@@ -577,7 +577,12 @@ pub const Client = struct {
                     if (err == error.TlsRecordError) t.writeClosed = true;
                     return err;
                 },
-                .tls12 => |*t| try t.read(buf),
+                .tls12 => |*t| t.read(buf) catch |err| {
+                    // Nothing may be sent after a fatal error (RFC 5246 Section
+                    // 7.2.2). A socket error such as a timeout is not one.
+                    if (err != error.IoError) t.writeClosed = true;
+                    return err;
+                },
             };
         }
 
@@ -600,7 +605,7 @@ pub const Client = struct {
                     self.socket.close();
                 },
                 .tls12 => |*t| {
-                    if (!t.allowTruncation) t.closeNotify();
+                    t.closeNotify();
                     t.deinit();
                     self.socket.close();
                 },
@@ -1737,6 +1742,132 @@ test "TLS 1.3 client sends close_notify once unless the connection failed" {
             }
         }
         try result;
+    }
+}
+
+test "TLS 1.2 client sends close_notify on deinit even with allowTruncation" {
+    if (builtin.single_threaded) return;
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+    var listener = try tcp.Listener.bind(ctx.io, 0);
+    defer listener.close(ctx.io);
+
+    var server = try serverMod.Server.init(a, ctx.io, .{
+        .certificatePem = testCertPem,
+        .privateKeyPem = testKeyPem,
+        .minVersion = .tls12,
+        .maxVersion = .tls12,
+    });
+    defer server.deinit();
+
+    const Acceptor = struct {
+        fn run(lst: *tcp.Listener, io: std.Io, srv: *serverMod.Server, out: *anyerror!void) void {
+            out.* = serve(lst, io, srv);
+        }
+        fn serve(lst: *tcp.Listener, io: std.Io, srv: *serverMod.Server) !void {
+            var sock = try lst.accept(io);
+            defer sock.close();
+            var conn = try srv.accept(&sock);
+            defer conn.deinit();
+            var buf: [16]u8 = undefined;
+            // Server has allowTruncation=false, so 0 proves close_notify arrived.
+            try std.testing.expectEqual(@as(usize, 0), try conn.read(&buf));
+        }
+    };
+
+    var cli = try Client.init(a, ctx.io, .{
+        .caPem = testCertPem,
+        .minVersion = .tls12,
+        .maxVersion = .tls12,
+    });
+    defer cli.deinit();
+
+    var result: anyerror!void = error.NotRun;
+    const th = try std.Thread.spawn(.{}, Acceptor.run, .{ &listener, ctx.io, &server, &result });
+    {
+        defer th.join();
+        var sock = try tcp.connect(ctx.io, "127.0.0.1", listener.localPort());
+        errdefer sock.close();
+        var conn = try cli.connect(&sock, "127.0.0.1", .{ .allowTruncation = true });
+        defer conn.deinit();
+    }
+    try result;
+}
+
+test "TLS 1.2 sends nothing after a fatal read error" {
+    if (builtin.single_threaded) return;
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+    var listener = try tcp.Listener.bind(ctx.io, 0);
+    defer listener.close(ctx.io);
+
+    var server = try serverMod.Server.init(a, ctx.io, .{
+        .certificatePem = testCertPem,
+        .privateKeyPem = testKeyPem,
+        .minVersion = .tls12,
+        .maxVersion = .tls12,
+    });
+    defer server.deinit();
+    var cli = try Client.init(a, ctx.io, .{
+        .caPem = testCertPem,
+        .minVersion = .tls12,
+        .maxVersion = .tls12,
+    });
+    defer cli.deinit();
+
+    const Case = struct {
+        wire: []const u8,
+        sendsCloseNotify: bool = false,
+
+        fn failRead(case: @This(), sock: *tcp.Socket, conn: anytype) !void {
+            if (case.wire.len == 0) sock.setReadTimeoutMs(50);
+            var buf: [16]u8 = undefined;
+            if (conn.read(&buf)) |_| return error.TestUnexpectedResult else |_| {}
+        }
+
+        fn observe(case: @This(), sock: *tcp.Socket) !void {
+            try sock.writeAll(case.wire);
+            var buf: [64]u8 = undefined;
+            const n = try sock.read(&buf);
+            try std.testing.expectEqual(case.sendsCloseNotify, n != 0);
+        }
+    };
+    const Acceptor = struct {
+        fn run(lst: *tcp.Listener, io: std.Io, srv: *serverMod.Server, case: Case, fails: bool, out: *anyerror!void) void {
+            out.* = serve(lst, io, srv, case, fails);
+        }
+        fn serve(lst: *tcp.Listener, io: std.Io, srv: *serverMod.Server, case: Case, fails: bool) !void {
+            var sock = try lst.accept(io);
+            defer sock.close();
+            var conn = try srv.accept(&sock);
+            defer conn.deinit();
+            if (!fails) return case.observe(&sock);
+            try case.failRead(&sock, &conn);
+            conn.sendCloseNotify();
+        }
+    };
+
+    for ([_]Case{
+        .{ .wire = "\x17\x03\x03\x00\x20" ++ "failsauthentication_failsauthent" },
+        .{ .wire = "\x17\x03\x03\xff\xff" }, // too large
+        .{ .wire = "\x17\x03\x01\x00\x20" }, // wrong version
+        .{ .wire = "", .sendsCloseNotify = true }, // timeout, not fatal
+    }) |case| {
+        for ([_]bool{ false, true }) |serverFails| {
+            var result: anyerror!void = error.NotRun;
+            const th = try std.Thread.spawn(.{}, Acceptor.run, .{ &listener, ctx.io, &server, case, serverFails, &result });
+            {
+                defer th.join();
+                var sock = try tcp.connect(ctx.io, "127.0.0.1", listener.localPort());
+                errdefer sock.close();
+                var conn = try cli.connect(&sock, "127.0.0.1", .{});
+                defer conn.deinit();
+                if (serverFails) try case.observe(&sock) else try case.failRead(&sock, &conn);
+            }
+            try result;
+        }
     }
 }
 

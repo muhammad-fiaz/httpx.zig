@@ -464,3 +464,81 @@ test "native TLS 1.2 RFC 5077 ticket issuance, resumption, renewal, and invalid-
         try std.testing.expect(r6.conn.exportSession() != null);
     }
 }
+
+test "native TLS 1.2 close_notify exchange and failed writes" {
+    const tcp = @import("../../../sockets/root.zig").tcp;
+    const certPem = @embedFile("../testdata/localhostCert.pem");
+    const keyPem = @embedFile("../testdata/localhostKey.pem");
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    const Role = enum {
+        closes,
+        replies,
+        failsWrite,
+        seesEof,
+
+        fn run(role: @This(), conn: anytype) !void {
+            var buf: [16]u8 = undefined;
+            switch (role) {
+                .closes => {
+                    conn.closeNotify();
+                    // Without a close_notify in reply this is error.TlsRecordError.
+                    try std.testing.expectEqual(@as(usize, 0), try conn.read(&buf));
+                },
+                .replies => try std.testing.expectEqual(@as(usize, 0), try conn.read(&buf)),
+                .failsWrite => {
+                    const seq = conn.txSeq;
+                    conn.socket.shutdownWrite();
+                    try std.testing.expectError(error.IoError, conn.writeAll("x"));
+                    // Would seal an alert with the failed record's nonce.
+                    conn.closeNotify();
+                    try std.testing.expectEqual(seq, conn.txSeq);
+                },
+                .seesEof => {
+                    try std.testing.expectEqual(@as(usize, 0), try conn.socket.read(&buf));
+                    return;
+                },
+            }
+            try std.testing.expectError(error.IoError, conn.writeAll("late"));
+        }
+    };
+    const Srv = struct {
+        fn run(l: *tcp.Listener, sio: std.Io, role: Role, out: *anyerror!void) void {
+            out.* = serve(l, sio, role);
+        }
+        fn serve(l: *tcp.Listener, sio: std.Io, role: Role) !void {
+            var sock = try l.accept(sio);
+            defer sock.close();
+            sock.setReadTimeoutMs(2_000);
+            var conn = try server.accept(std.testing.allocator, sio, &sock, .{
+                .certificatePem = certPem,
+                .privateKeyPem = keyPem,
+            });
+            defer conn.deinit();
+            try role.run(&conn);
+        }
+    };
+
+    for ([_][2]Role{
+        .{ .closes, .replies },
+        .{ .replies, .closes },
+        .{ .failsWrite, .seesEof },
+        .{ .seesEof, .failsWrite },
+    }) |roles| {
+        var listener = try tcp.Listener.bind(io, 0);
+        defer listener.close(io);
+        var result: anyerror!void = error.NotRun;
+        const th = try std.Thread.spawn(.{}, Srv.run, .{ &listener, io, roles[1], &result });
+        {
+            defer th.join();
+            var sock = try tcp.connect(io, "127.0.0.1", listener.localPort());
+            defer sock.close();
+            sock.setReadTimeoutMs(2_000);
+            var conn = try client.connect(a, io, &sock, "127.0.0.1", .{ .verify = .none });
+            defer conn.deinit();
+            try roles[0].run(&conn);
+        }
+        try result;
+    }
+}
