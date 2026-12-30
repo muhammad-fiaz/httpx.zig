@@ -876,7 +876,7 @@ pub const Server = struct {
     sitePtr: ?*siteMod.Host = null,
     siteMounted: bool = false,
     /// Optional callback for site live reload.
-    siteReloadFn: ?*const fn (sitePtr: ?*anyopaque, server: *Server) void = null,
+    siteReloadFn: ?*const fn (sitePtr: ?*anyopaque, server: *Server) anyerror!void = null,
     /// Counter for live-reload event identifiers.
     liveReloadEventId: std.atomic.Value(usize) = .init(1),
     /// Last reload strategy reported by the watcher (as a
@@ -1737,7 +1737,7 @@ pub const Server = struct {
                     }
                     if (s.siteReloadFn) |reloadFn| {
                         if (event.kind == .created or event.kind == .deleted or event.kind == .renamed or event.isDirectory) {
-                            reloadFn(s.sitePtr, s);
+                            reloadFn(s.sitePtr, s) catch |err| s.emitServerError("site live reload refresh failed", err);
                         }
                     }
                     s.emit(.{

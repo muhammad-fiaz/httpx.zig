@@ -493,10 +493,10 @@ pub const Host = struct {
 
 fn SiteReloader(comptime Server: type) type {
     return struct {
-        fn reload(sitePtr: ?*anyopaque, s: *Server) void {
+        fn reload(sitePtr: ?*anyopaque, s: *Server) anyerror!void {
             if (sitePtr) |sp| {
                 const siteInstance: *Host = @ptrCast(@alignCast(sp));
-                siteInstance.refresh(s) catch {};
+                try siteInstance.refresh(s);
             }
         }
     };
