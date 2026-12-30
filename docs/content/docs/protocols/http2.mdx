@@ -42,7 +42,7 @@ var server = try httpx.Server.init(allocator, io, .{
 defer server.deinit();
 ```
 
-Over TLS, HTTP/2 uses ALPN negotiation (`h2`). Cleartext HTTP/2 (h2c) is supported through the HTTP/1.1 upgrade mechanism and prior-knowledge paths where configured.
+Over TLS, HTTP/2 uses ALPN negotiation (`h2`). Cleartext HTTP/2 (h2c) uses the prior-knowledge connection preface on the client and server paths. The HTTP/1.1 `Upgrade: h2c` exchange is not implemented.
 
 ```mermaid
 sequenceDiagram
