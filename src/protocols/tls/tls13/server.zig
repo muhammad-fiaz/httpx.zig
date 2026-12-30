@@ -491,7 +491,8 @@ pub const Server = struct {
                 self.rxSeq += 1;
 
                 switch (result.contentType) {
-                    .application_data => {},
+                    // May be empty (RFC 8446 Section 5.1); returning 0 would mean EOF.
+                    .application_data => if (result.plaintext.len == 0) continue,
                     .handshake => {
                         try self.processPostHandshakeRecord(result.plaintext, result.plaintext.len);
                         continue;
