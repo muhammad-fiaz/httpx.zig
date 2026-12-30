@@ -1874,6 +1874,81 @@ test "resume validator prefers strong ETag and falls back from weak ETag" {
     try std.testing.expect(resumeValidator(.{ .etag = "W/\"version-1\"" }) == null);
 }
 
+test "resumed download sends If-Range and appends the matching partial response" {
+    if (builtin.single_threaded) return;
+    const serverMod = @import("../server/http/core.zig");
+    const routerMod = @import("../web/http/router/root.zig").router;
+    const tcp = @import("../sockets/root.zig").tcp;
+    const a = std.testing.allocator;
+    var ioContext = try tcp.IoContext.init(a);
+    defer ioContext.deinit();
+
+    const Capture = struct {
+        sawRange: std.atomic.Value(bool) = .init(false),
+        sawValidator: std.atomic.Value(bool) = .init(false),
+
+        fn handle(ctx: *routerMod.Context) anyerror!routerMod.Response {
+            const capture: *@This() = @ptrCast(@alignCast(ctx.userData.?));
+            if (ctx.header("range")) |value| {
+                capture.sawRange.store(std.mem.eql(u8, value, "bytes=4-"), .release);
+            }
+            if (ctx.header("if-range")) |value| {
+                capture.sawValidator.store(std.mem.eql(u8, value, "\"v1\""), .release);
+            }
+            return .{
+                .status = 206,
+                .body = "efgh",
+                .headers = &.{.{ .name = "Content-Range", .value = "bytes 4-7/8" }},
+            };
+        }
+    };
+
+    var capture: Capture = .{};
+    var server = try serverMod.Server.init(a, ioContext.io, .{ .host = "127.0.0.1", .port = 0 });
+    defer server.deinit();
+    try server.router.get("/file", Capture.handle, .{ .userData = &capture });
+    const serverThread = try server.start();
+    defer {
+        server.requestShutdown();
+        serverThread.join();
+    }
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(ioContext.io, ".", a);
+    defer a.free(root);
+    const destination = try std.fs.path.join(a, &.{ root, "download.bin" });
+    defer a.free(destination);
+    const partial = try std.fmt.allocPrint(a, "{s}.part", .{destination});
+    defer a.free(partial);
+    const partialFile = FileOps.createTruncate(ioContext.io, partial) orelse return error.TestUnexpectedResult;
+    defer FileOps.close(ioContext.io, partialFile);
+    try std.testing.expect(FileOps.writeAllAt(ioContext.io, partialFile, "abcd", 0));
+
+    var client = Client.init(a, ioContext.io, .{});
+    defer client.deinit();
+    var downloader = Downloader.init(a, &client);
+    var urlBuf: [80]u8 = undefined;
+    const url = try std.fmt.bufPrint(&urlBuf, "http://127.0.0.1:{d}/file", .{server.localPort()});
+    const result = try downloader.download(url, .{
+        .path = destination,
+        .existing = .resumePartial,
+        .atomic = true,
+        .tempSuffix = ".part",
+        .maxRetries = 0,
+        .progress = .disabled,
+        .verify = .{ .etag = "\"v1\"" },
+    });
+
+    try std.testing.expect(result.resumed);
+    try std.testing.expectEqual(@as(u16, 206), result.statusCode);
+    try std.testing.expect(capture.sawRange.load(.acquire));
+    try std.testing.expect(capture.sawValidator.load(.acquire));
+    const contents = try fsMod.readFileAlloc(a, destination);
+    defer a.free(contents);
+    try std.testing.expectEqualStrings("abcdefgh", contents);
+}
+
 test "remote file info size formatting" {
     var info = RemoteFileInfo{
         .status = 200,
