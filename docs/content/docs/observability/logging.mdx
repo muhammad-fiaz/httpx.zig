@@ -14,7 +14,7 @@ keywords:
 
 `httpx.logging` defines log levels (`.trace`, `.debug`, `.info`, `.warn`, `.err`, `.fatal`), structured `Record`, `ServerEvent`, and `ClientEvent` types, built-in default stderr logging (`.enabled = true`, using `tint.zig` ANSI colors only on a TTY and honoring `NO_COLOR`), and replacement custom handlers (`.handler` or `.callback`). Supplying a custom handler or callback replaces the built-in default so events are never emitted twice. When logging is disabled, no formatting or allocation occurs; in `fast` builds (`builtin.mode == .fast`), `Logger.log` strips levels below `.info` at compile time via `comptimeMinLevel`.
 
-Server setup failures that cannot be returned from the blocking `Server.run()` lifecycle are emitted as `ServerEventKind.serverError` at `.err` level. The event message includes the failed operation and Zig error name. This covers site mounting and live reload watcher or route setup; a later `run()` call can retry a failed site mount.
+Server setup failures that cannot be returned from the blocking `Server.run()` lifecycle are emitted as `ServerEventKind.serverError` at `.err` level. The event message includes the failed operation and Zig error name. This covers site mounting, live-reload watcher or route setup, HTTP/3 pump startup, and worker, poller, or deadline-monitor startup. A later `run()` call can retry a failed site mount.
 
 ## Built-in default logging
 

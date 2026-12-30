@@ -1813,29 +1813,17 @@ pub const Server = struct {
                     if (std.Thread.spawn(.{}, Server.runHttp3Loop, .{self})) |th| {
                         self.h3Pump = p;
                         self.h3Thread = th;
-                    } else |_| {
+                    } else |err| {
                         p.stop();
                         self.allocator.destroy(p);
-                        self.emit(.{
-                            .kind = .serverStopped,
-                            .level = .err,
-                            .message = "failed to spawn HTTP/3 worker thread",
-                        });
+                        self.emitServerError("HTTP/3 worker thread startup failed", err);
                     }
-                } else |_| {
+                } else |err| {
                     self.allocator.destroy(p);
-                    self.emit(.{
-                        .kind = .serverStopped,
-                        .level = .err,
-                        .message = "failed to start HTTP/3 pump",
-                    });
+                    self.emitServerError("HTTP/3 pump startup failed", err);
                 }
-            } else |_| {
-                self.emit(.{
-                    .kind = .serverStopped,
-                    .level = .err,
-                    .message = "failed to allocate HTTP/3 pump",
-                });
+            } else |err| {
+                self.emitServerError("HTTP/3 pump allocation failed", err);
             }
         }
         var workerTotal: usize = self.cfg.limits.workers;
@@ -1848,14 +1836,20 @@ pub const Server = struct {
             .workers = @intCast(workerTotal),
             .queueCapacity = @intCast(@min(self.cfg.limits.maxQueued, std.math.maxInt(u32))),
             .autoStart = false,
-        }) catch return;
+        }) catch |err| {
+            self.emitServerError("worker pool initialization failed", err);
+            return;
+        };
         // When `workers == 0` (auto), allow the pool to grow on demand up to
         // `maxActive` so idle keep-alive connections do not starve new ones.
         if (self.cfg.limits.workers == 0) {
             workers.maxWorkers = self.cfg.limits.maxActive;
         }
         defer workers.deinit();
-        workers.start() catch return;
+        workers.start() catch |err| {
+            self.emitServerError("worker pool startup failed", err);
+            return;
+        };
 
         var pollerStorage: pollerMod.Poller = undefined;
         var pollerActive = false;
@@ -1867,8 +1861,9 @@ pub const Server = struct {
                 self.idlePoller = &pollerStorage;
                 self.connsMu.unlock();
                 pollerActive = true;
-            } else |_| {
+            } else |err| {
                 self.activeWorkers = null;
+                self.emitServerError("connection poller startup failed", err);
             }
         }
         defer if (pollerActive) {
@@ -1880,12 +1875,13 @@ pub const Server = struct {
         };
 
         self.deadlineMonitorStop.store(false, .release);
-        self.deadlineMonitorThread = std.Thread.spawn(.{}, monitorConnectionDeadlines, .{self}) catch {
+        self.deadlineMonitorThread = std.Thread.spawn(.{}, monitorConnectionDeadlines, .{self}) catch |err| {
             // Stop poller threads before draining workers, and let the defer
             // above close wakeup handles only after `workers.join()` returns.
             if (pollerActive) pollerStorage.stop();
             workers.shutdownDrain();
             workers.join();
+            self.emitServerError("connection deadline monitor startup failed", err);
             return;
         };
 

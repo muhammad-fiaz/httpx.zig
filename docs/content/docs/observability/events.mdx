@@ -12,7 +12,7 @@ keywords:
 
 Use client event callbacks and server request observers to trace connections, retries, redirects, protocol upgrades, and request timings without modifying route or request call sites.
 
-Server setup failures such as site mounting or live-reload setup are delivered to the configured event sink as `ServerEventKind.serverError` with `.err` severity and an operation-specific message.
+Server setup failures such as site mounting, live-reload setup, and worker or transport startup are delivered to the configured event sink as `ServerEventKind.serverError` with `.err` severity and an operation-specific message.
 
 ## Client event handler
 
