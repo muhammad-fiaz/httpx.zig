@@ -40,6 +40,7 @@ fn typedSchema(comptime T: type) type {
 }
 
 const clock = @import("../common/root.zig").clock;
+const sync = @import("../common/root.zig").sync;
 const posix = std.posix;
 const builtin = @import("builtin");
 
@@ -981,6 +982,8 @@ pub const Listener = struct {
     boundPort: u16,
     family: addressMod.Family = .ip4,
     closed: std.atomic.Value(bool) = .init(false),
+    /// Keeps `wake` from using a handle that `close` has released.
+    closeMu: sync.Spinlock = .{},
 
     /// Creates a listener from an explicit allocator, `std.Io`, and one
     /// inline `.{}`. `.{}` binds an ephemeral port on all interfaces;
@@ -1123,8 +1126,36 @@ pub const Listener = struct {
         };
     }
 
-    /// Closes the listening socket. Idempotent; wakes a concurrent accept().
+    /// Unblocks a concurrent accept(), which may return an error or a dummy
+    /// connection. The handle stays open, so the accepting thread can close it.
+    pub fn wake(self: *Listener, io: std.Io) void {
+        {
+            self.closeMu.lock();
+            defer self.closeMu.unlock();
+            if (self.closed.load(.acquire)) return;
+            switch (self.inner) {
+                .winsock => {},
+                .stream => |*server| {
+                    const stream = net.Stream{ .socket = server.socket };
+                    if (stream.shutdown(io, .both)) |_| return else |_| {}
+                },
+            }
+        }
+        // Not every platform supports shutdown() on a listener, so connect to it.
+        var addr = addressMod.Address.fromStd(self.address);
+        if (std.mem.allEqual(u8, &addr.bytes, 0)) addr = switch (addr.family) {
+            .ip4 => .loopback4(addr.port),
+            .ip6 => .loopback6(addr.port),
+        };
+        const socket = connectAddress(io, &addr) catch return;
+        socket.close();
+    }
+
+    /// Closes the listening socket. Idempotent. Must not run while another
+    /// thread is in accept(); use `wake` and let that thread close.
     pub fn close(self: *Listener, io: std.Io) void {
+        self.closeMu.lock();
+        defer self.closeMu.unlock();
         if (self.closed.swap(true, .acq_rel)) return;
         switch (self.inner) {
             .winsock => |s| if (isWindows) {
