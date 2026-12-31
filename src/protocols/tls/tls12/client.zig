@@ -177,7 +177,7 @@ pub const Connection = struct {
     leftoverBuf: [rec.maxPlaintext]u8 = undefined,
     leftoverStart: usize = 0,
     leftoverLen: usize = 0,
-    closed: bool = false,
+    readState: transportMod.ReadState = .open,
     /// No more records may be sent: an alert was sent or a write failed.
     writeClosed: bool = false,
 
@@ -256,10 +256,25 @@ pub const Connection = struct {
             if (self.leftoverLen == 0) self.leftoverStart = 0;
             return n;
         }
-        if (self.closed) return 0;
+        switch (self.readState) {
+            .open => {},
+            .closed => return 0,
+            .failed => return error.TlsRecordError,
+        }
+
+        // Nothing may be sent after a fatal error (RFC 5246 Section 7.2.2).
+        // A socket error such as a timeout is not one.
+        var fatal = true;
+        errdefer if (fatal) {
+            self.readState = .failed;
+            self.writeClosed = true;
+        };
 
         while (true) {
-            const r = (try readRecord(self.allocator, self.socket)) orelse {
+            const r = (readRecord(self.allocator, self.socket) catch |err| {
+                fatal = err != error.IoError;
+                return err;
+            }) orelse {
                 if (self.allowTruncation) return 0;
                 return error.TlsRecordError;
             };
@@ -294,7 +309,7 @@ pub const Connection = struct {
                 },
                 .alert => {
                     if (plain.len >= 2 and plain[0] == 1 and plain[1] == 0) {
-                        self.closed = true;
+                        self.readState = .closed;
                         // RFC 5246 Section 7.2.1 requires a close_notify in reply.
                         self.closeNotify();
                         return 0;
@@ -305,7 +320,6 @@ pub const Connection = struct {
                     // Reject server-initiated mid-connection renegotiation (HelloRequest)
                     // with fatal `no_renegotiation` (100) per RFC 5246 §7.4.1.1 / RFC 5746.
                     self.sendEncryptedAlert(2, 100);
-                    self.closed = true;
                     return error.RenegotiationRejected;
                 },
                 else => return error.TlsHandshakeFailed,

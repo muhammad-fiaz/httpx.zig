@@ -25,6 +25,15 @@ const ConnectionOptionsSchema = z.objectOf(.{
 /// TLS transport truncation option.
 pub const ConnectionOptions = ConnectionOptionsSchema.Value;
 
+/// Whether more data can be read from a TLS connection.
+pub const ReadState = enum {
+    open,
+    /// The peer sent `close_notify`; anything after it is ignored.
+    closed,
+    /// A fatal error ended the connection.
+    failed,
+};
+
 /// True for IPv4/IPv6 literals (no SNI per RFC 6066 Section 3).
 pub fn isIpLiteral(host: []const u8) bool {
     // Strip brackets for "[::1]" style literals.
