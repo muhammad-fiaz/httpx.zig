@@ -471,26 +471,25 @@ pub const Handshake = struct {
                     conn.handshakeComplete = true;
                 },
                 @backingInt(ths.HandshakeType.new_session_ticket) => {
-                    if (d.engine.deriveResumptionMaster()) |rm| {
-                        var session = d.engine.processNewSessionTicket(rec.msg, rm[0..], d.host, @intCast(@max(clockMod.millisNow(d.engine.io), 0))) catch null;
-                        if (session) |*sess| {
-                            if (conn.peerParams) |p| {
-                                sess.quicTransportLimits = .{
-                                    p.initialMaxData,
-                                    p.initialMaxStreamDataBidiLocal,
-                                    p.initialMaxStreamDataBidiRemote,
-                                    p.initialMaxStreamDataUni,
-                                    p.initialMaxStreamsBidi,
-                                    p.initialMaxStreamsUni,
-                                };
-                            }
-                            if (d.sessionOut) |so| {
+                    if (d.sessionOut) |so| {
+                        if (d.engine.deriveResumptionMaster()) |rm| {
+                            var session = d.engine.processNewSessionTicket(rec.msg, rm[0..], d.host, @intCast(@max(clockMod.millisNow(d.engine.io), 0))) catch null;
+                            if (session) |*sess| {
+                                if (conn.peerParams) |p| {
+                                    sess.quicTransportLimits = .{
+                                        p.initialMaxData,
+                                        p.initialMaxStreamDataBidiLocal,
+                                        p.initialMaxStreamDataBidiRemote,
+                                        p.initialMaxStreamDataUni,
+                                        p.initialMaxStreamsBidi,
+                                        p.initialMaxStreamsUni,
+                                    };
+                                }
+                                if (so.ticket.len > 0) so.deinit(a);
                                 so.* = sess.*;
-                            } else {
-                                sess.deinit(a);
                             }
-                        }
-                    } else |_| {}
+                        } else |_| {}
+                    }
                 },
                 else => return connMod.Error.ProtocolViolation,
             }
@@ -1187,10 +1186,18 @@ test "live QUIC 0-RTT resumption over real udp loopback sends early data and est
         if (savedSession.ticket.len > 0) {
             sessionCaptured = true;
         }
+
+        // A second NewSessionTicket on the same connection must replace the
+        // first without leaking its buffers (#94), and still resume below.
+        const rm = try srvDrv.engine.deriveResumptionMaster();
+        const nst2 = try srvDrv.engine.produceNewSessionTicket(rm[0..], srvDrv.engine.selectedSuite, 3600, @intCast(@max(clockMod.millisNow(srvDrv.engine.io), 0)));
+        defer a.free(nst2);
+        try Handshake.onData(&cliDrv, cliConn, nst2, 1_000);
     }
     defer if (savedSession.ticket.len > 0) savedSession.deinit(a);
     try std.testing.expect(sessionCaptured);
     try std.testing.expectEqual(@as(u32, 0xFFFFFFFF), savedSession.maxEarlyData);
+    try std.testing.expectEqual(@as(u32, 3600), savedSession.lifetimeSecs);
 
     // 2. Resumed Connection: Client uses savedSession and sends 0-RTT early data
     {
