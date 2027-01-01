@@ -886,6 +886,22 @@ fn h3DoPooledRequest(
 /// RFC 9000/9001). Resolves the origin, performs the QUIC + TLS 1.3
 /// handshake (ALPN `h3`, chain + hostname verification), runs a single
 /// exchange, and parks the connection in the pool when available.
+fn cacheH3Session(
+    a: Allocator,
+    cache: ?*tlsSession.SessionCache,
+    pc: *h3Transport.PooledConn,
+    host: []const u8,
+    port: u16,
+    policy: [32]u8,
+) void {
+    const sc = cache orelse return;
+    if (pc.takeSession()) |taken| {
+        var owned = taken;
+        defer owned.deinit(a);
+        sc.putWithPolicy(host, port, &owned, policy);
+    }
+}
+
 fn h3DoRequest(
     a: Allocator,
     io: std.Io,
@@ -974,6 +990,7 @@ fn h3DoRequest(
                     pooled.deinit();
                     return e;
                 };
+                cacheH3Session(a, req.sessionCache, pooled, host, port, sessionPolicy);
                 p.releaseH3(host, port, sessionPolicy, pooled);
                 return resp;
             }
@@ -983,26 +1000,11 @@ fn h3DoRequest(
         sessionToResume = sc.getWithAlpnPolicy(host, port, nowMs, "h3", sessionPolicy);
     }
 
-    var capturedSession: tlsSession.ClientSession = .{
-        .ticket = "",
-        .psk = undefined,
-        .ageAdd = 0,
-        .createdMs = 0,
-        .lifetimeSecs = 0,
-        .suite = undefined,
-        .host = "",
-        .maxEarlyData = 0,
-        .alpn = (@as([16]u8, @splat(0))),
-        .alpnLen = 0,
-    };
-    defer if (capturedSession.ticket.len > 0) capturedSession.deinit(a);
-
     var pc = h3Transport.PooledConn.connect(a, io, host, port, dest, .{
         .verify = t.verify,
         .caPem = t.caPem,
         .session = if (sessionToResume) |*s| s else null,
         .earlyData = canSendEarlyData,
-        .sessionOut = &capturedSession,
         .timeoutMs = deadlineMs,
         .quic = req.quic,
     }) catch |e| switch (e) {
@@ -1013,16 +1015,11 @@ fn h3DoRequest(
         else => return Error.TlsHandshakeFailed,
     };
 
-    if (capturedSession.ticket.len > 0) {
-        if (req.sessionCache) |sc| {
-            sc.putWithPolicy(host, port, &capturedSession, sessionPolicy);
-        }
-    }
-
     const resp = h3DoPooledRequest(a, pc, req, authority, target, reqHeaders, reqBody, decodeBody) catch |e| {
         pc.deinit();
         return e;
     };
+    cacheH3Session(a, req.sessionCache, pc, host, port, sessionPolicy);
 
     if (req.pool) |p| {
         p.releaseH3(host, port, sessionPolicy, pc);
@@ -1896,6 +1893,7 @@ fn requestImpl(a: Allocator, io: std.Io, req: Request, comptime streaming: bool)
                             pc.deinit();
                             return e;
                         };
+                        cacheH3Session(a, effectiveReq.sessionCache, pc, hostCopy[0..hl], port, policy);
                         p.releaseH3(hostCopy[0..hl], port, policy, pc);
                         ingestSetCookies(req.cookieJar, u.host, resp.headers);
                         if (try applyRedirect(a, req, &u, &resp, &redirectState)) continue;

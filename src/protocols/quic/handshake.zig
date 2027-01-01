@@ -303,9 +303,10 @@ pub const Handshake = struct {
     /// Starts the client side of the QUIC handshake.
     pub fn clientStart(ctx: ?*anyopaque, conn: *Connection, nowMs: u64) connMod.Error!void {
         const d: *Handshake = @ptrCast(@alignCast(ctx.?));
-        const tp = buildLocalTransportParams(conn.allocator, conn) catch
+        const a = d.allocator;
+        const tp = buildLocalTransportParams(a, conn) catch
             return connMod.Error.OutOfMemory;
-        defer conn.allocator.free(tp);
+        defer a.free(tp);
 
         const ch = if (d.session) |sess| blk: {
             if (d.earlyData and sess.maxEarlyData > 0) {
@@ -331,9 +332,9 @@ pub const Handshake = struct {
             }
         } else (d.engine.produceClientHello(&.{"h3"}, &.{}, sniFor(d.host), tp) catch
             return connMod.Error.TlsDriverFailed);
-        defer conn.allocator.free(ch);
+        defer a.free(ch);
 
-        d.flight.appendSlice(conn.allocator, ch) catch return connMod.Error.OutOfMemory;
+        d.flight.appendSlice(a, ch) catch return connMod.Error.OutOfMemory;
 
         // If early data was offered, install 0-RTT packet keys immediately!
         // QUIC only negotiates AES-128-GCM/SHA-256, so use the SHA-256 prefix.
@@ -364,7 +365,7 @@ pub const Handshake = struct {
     }
 
     fn clientOnData(d: *Handshake, conn: *Connection, data: []const u8, nowMs: u64) connMod.Error!void {
-        const a = conn.allocator;
+        const a = d.allocator;
         if (data.len > maxHandshakeBufBytes -| d.incoming.items.len) return connMod.Error.ProtocolViolation;
         d.incoming.appendSlice(a, data) catch return connMod.Error.OutOfMemory;
         while (try takeRecord(&d.incoming)) |rec| {
@@ -471,26 +472,25 @@ pub const Handshake = struct {
                     conn.handshakeComplete = true;
                 },
                 @backingInt(ths.HandshakeType.new_session_ticket) => {
-                    if (d.engine.deriveResumptionMaster()) |rm| {
-                        var session = d.engine.processNewSessionTicket(rec.msg, rm[0..], d.host, @intCast(@max(clockMod.millisNow(d.engine.io), 0))) catch null;
-                        if (session) |*sess| {
-                            if (conn.peerParams) |p| {
-                                sess.quicTransportLimits = .{
-                                    p.initialMaxData,
-                                    p.initialMaxStreamDataBidiLocal,
-                                    p.initialMaxStreamDataBidiRemote,
-                                    p.initialMaxStreamDataUni,
-                                    p.initialMaxStreamsBidi,
-                                    p.initialMaxStreamsUni,
-                                };
-                            }
-                            if (d.sessionOut) |so| {
+                    if (d.sessionOut) |so| {
+                        if (d.engine.deriveResumptionMaster()) |rm| {
+                            var session = d.engine.processNewSessionTicket(rec.msg, rm[0..], d.host, @intCast(@max(clockMod.millisNow(d.engine.io), 0))) catch null;
+                            if (session) |*sess| {
+                                if (conn.peerParams) |p| {
+                                    sess.quicTransportLimits = .{
+                                        p.initialMaxData,
+                                        p.initialMaxStreamDataBidiLocal,
+                                        p.initialMaxStreamDataBidiRemote,
+                                        p.initialMaxStreamDataUni,
+                                        p.initialMaxStreamsBidi,
+                                        p.initialMaxStreamsUni,
+                                    };
+                                }
+                                if (so.ticket.len > 0) so.deinit(a);
                                 so.* = sess.*;
-                            } else {
-                                sess.deinit(a);
                             }
-                        }
-                    } else |_| {}
+                        } else |_| {}
+                    }
                 },
                 else => return connMod.Error.ProtocolViolation,
             }
@@ -499,7 +499,7 @@ pub const Handshake = struct {
     }
 
     fn serverOnData(d: *Handshake, conn: *Connection, data: []const u8, nowMs: u64) connMod.Error!void {
-        const a = conn.allocator;
+        const a = d.allocator;
         if (d.flightDone) {
             // Post-flight: only the client's Finished is expected.
             if (data.len > maxHandshakeBufBytes -| d.incoming.items.len) return connMod.Error.ProtocolViolation;
@@ -1187,10 +1187,18 @@ test "live QUIC 0-RTT resumption over real udp loopback sends early data and est
         if (savedSession.ticket.len > 0) {
             sessionCaptured = true;
         }
+
+        // A second NewSessionTicket on the same connection must replace the
+        // first without leaking its buffers (#94), and still resume below.
+        const rm = try srvDrv.engine.deriveResumptionMaster();
+        const nst2 = try srvDrv.engine.produceNewSessionTicket(rm[0..], srvDrv.engine.selectedSuite, 3600, @intCast(@max(clockMod.millisNow(srvDrv.engine.io), 0)));
+        defer a.free(nst2);
+        try Handshake.onData(&cliDrv, cliConn, nst2, 1_000);
     }
     defer if (savedSession.ticket.len > 0) savedSession.deinit(a);
     try std.testing.expect(sessionCaptured);
     try std.testing.expectEqual(@as(u32, 0xFFFFFFFF), savedSession.maxEarlyData);
+    try std.testing.expectEqual(@as(u32, 3600), savedSession.lifetimeSecs);
 
     // 2. Resumed Connection: Client uses savedSession and sends 0-RTT early data
     {
@@ -1330,9 +1338,12 @@ test "the initial keys are discarded once the handshake moves on" {
     defer srvEp.deinit();
     const sport = srvEp.localPort();
 
-    var cliDrv = Handshake.init(a, std.Io.Threaded.global_single_threaded.io(), .{ .role = .client, .host = "127.0.0.1", .caPem = hsTestCertPem });
+    var drvGpa: std.heap.DebugAllocator(.{}) = .init;
+    defer std.testing.expect(drvGpa.deinit() == .ok) catch @panic("Handshake allocator leaked");
+    const da = drvGpa.allocator();
+    var cliDrv = Handshake.init(da, std.Io.Threaded.global_single_threaded.io(), .{ .role = .client, .host = "127.0.0.1", .caPem = hsTestCertPem });
     defer cliDrv.deinit();
-    var srvDrv = Handshake.init(a, std.Io.Threaded.global_single_threaded.io(), .{ .role = .server, .certChainPem = hsTestCertPem, .privateKeyPem = hsTestKeyPem });
+    var srvDrv = Handshake.init(da, std.Io.Threaded.global_single_threaded.io(), .{ .role = .server, .certChainPem = hsTestCertPem, .privateKeyPem = hsTestKeyPem });
     defer srvDrv.deinit();
     cliConn.tls = .{ .ctx = &cliDrv, .start = Handshake.clientStart, .onData = Handshake.onData };
     srvConn.tls = .{ .ctx = &srvDrv, .start = Handshake.clientStart, .onData = Handshake.onData };

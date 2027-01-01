@@ -4411,11 +4411,20 @@ test "client get over http3 serves loopback over real udp" {
                 var sId: u64 = 0;
                 var sFin: bool = false;
                 var sData: []const u8 = "";
+                var cTarget: ?*quicConn.Connection = null;
                 pub fn build(gpa: std.mem.Allocator, payload: *std.ArrayList(u8)) quicConn.Error!void {
+                    if (cTarget) |c| {
+                        while (c.takeCrypto(.application, 1200)) |chunk| {
+                            quicFrames.encode(payload, gpa, .{ .crypto = .{ .offset = chunk.offset, .data = chunk.data } }) catch
+                                return quicConn.Error.OutOfMemory;
+                            _ = c.consumeCrypto(.application, chunk.data.len);
+                        }
+                    }
                     quicFrames.encode(payload, gpa, .{ .stream = .{ .id = sId, .offset = 0, .data = sData, .fin = sFin } }) catch
                         return quicConn.Error.OutOfMemory;
                 }
             };
+            B.cTarget = conn;
             B.sId = sid;
             B.sFin = fin;
             B.sData = bytes;
@@ -4429,7 +4438,12 @@ test "client get over http3 serves loopback over real udp" {
             });
             defer qconn.deinit();
             srv.ep.conn = qconn;
-            var drv = quicHs.Handshake.init(alloc, std.Io.Threaded.global_single_threaded.io(), .{ .role = .server, .certChainPem = certPem, .privateKeyPem = keyPem });
+            var drv = quicHs.Handshake.init(alloc, std.Io.Threaded.global_single_threaded.io(), .{
+                .role = .server,
+                .certChainPem = certPem,
+                .privateKeyPem = keyPem,
+                .ticketKeys = .{ .current = @as([32]u8, @splat(0x42)) },
+            });
             defer drv.deinit();
             qconn.tls = .{ .ctx = &drv, .start = quicHs.Handshake.clientStart, .onData = quicHs.Handshake.onData };
             try quicHs.serve(.{ .ep = &srv.ep, .pump = &srv.pump, .hs = &drv, .deadlineMs = deadlineMs });
@@ -4477,6 +4491,12 @@ test "client get over http3 serves loopback over real udp" {
                 defer alloc.free(rdata);
                 var wire = std.ArrayList(u8).empty;
                 defer wire.deinit(alloc);
+                if (served == 1) {
+                    const rm = try drv.engine.deriveResumptionMaster();
+                    const nst = try drv.engine.produceNewSessionTicket(rm[0..], drv.engine.selectedSuite, 3600, 1_000);
+                    defer alloc.free(nst);
+                    _ = try qconn.queueCrypto(.application, nst);
+                }
                 try wire.appendSlice(alloc, rhead);
                 try wire.appendSlice(alloc, rdata);
                 try sendStream(qconn, acc.sid, wire.items, true);
@@ -5538,18 +5558,27 @@ test "client get over http3 with 0-rtt early data resumes session" {
                 var sId: u64 = 0;
                 var sFin: bool = false;
                 var sData: []const u8 = "";
+                var cTarget: ?*quicConn.Connection = null;
                 pub fn build(gpa: std.mem.Allocator, payload: *std.ArrayList(u8)) quicConn.Error!void {
+                    if (cTarget) |c| {
+                        while (c.takeCrypto(.application, 1200)) |chunk| {
+                            quicFrames.encode(payload, gpa, .{ .crypto = .{ .offset = chunk.offset, .data = chunk.data } }) catch
+                                return quicConn.Error.OutOfMemory;
+                            _ = c.consumeCrypto(.application, chunk.data.len);
+                        }
+                    }
                     quicFrames.encode(payload, gpa, .{ .stream = .{ .id = sId, .offset = 0, .data = sData, .fin = sFin } }) catch
                         return quicConn.Error.OutOfMemory;
                 }
             };
+            B.cTarget = conn;
             B.sId = sid;
             B.sFin = fin;
             B.sData = bytes;
             try conn.sendFrames(.application, B.build, 0);
         }
 
-        fn serveOne(srv: *@This(), deadlineMs: u64, tkeys: sessionMod.TicketKeys, rcache: *sessionMod.ReplayCache) !void {
+        fn serveOne(srv: *@This(), deadlineMs: u64, tkeys: sessionMod.TicketKeys, rcache: *sessionMod.ReplayCache, deferTicket: bool) !void {
             const alloc = std.testing.allocator;
             var qconn = try quicConn.Connection.init(alloc, std.Io.Threaded.global_single_threaded.io(), .{
                 .role = .server,
@@ -5560,7 +5589,7 @@ test "client get over http3 with 0-rtt early data resumes session" {
                 .role = .server,
                 .certChainPem = certPem,
                 .privateKeyPem = keyPem,
-                .ticketKeys = tkeys,
+                .ticketKeys = if (deferTicket) null else tkeys,
                 .maxEarlyData = 0xFFFFFFFF,
                 .replayCache = rcache,
             });
@@ -5597,6 +5626,13 @@ test "client get over http3 with 0-rtt early data resumes session" {
                 defer alloc.free(rdata);
                 var wire = std.ArrayList(u8).empty;
                 defer wire.deinit(alloc);
+                if (deferTicket) {
+                    drv.engine.ticketKeys = tkeys;
+                    const rm = try drv.engine.deriveResumptionMaster();
+                    const nst = try drv.engine.produceNewSessionTicket(rm[0..], drv.engine.selectedSuite, 86400, @intCast(@max(clock.millisNow(srv.ep.io), 0)));
+                    defer alloc.free(nst);
+                    _ = try qconn.queueCrypto(.application, nst);
+                }
                 try wire.appendSlice(alloc, rhead);
                 try wire.appendSlice(alloc, rdata);
                 try sendStream(qconn, acc.sid, wire.items, true);
@@ -5606,11 +5642,11 @@ test "client get over http3 with 0-rtt early data resumes session" {
         }
 
         fn run(srv: *@This(), out: *?anyerror, tkeys: sessionMod.TicketKeys, rcache: *sessionMod.ReplayCache) void {
-            serveOne(srv, 15_000, tkeys, rcache) catch |e| {
+            serveOne(srv, 15_000, tkeys, rcache, true) catch |e| {
                 out.* = e;
                 return;
             };
-            serveOne(srv, 15_000, tkeys, rcache) catch |e| {
+            serveOne(srv, 15_000, tkeys, rcache, false) catch |e| {
                 out.* = e;
                 return;
             };

@@ -910,6 +910,16 @@ pub const PooledConn = struct {
     createdAtMs: i64,
     id: usize,
     handshakeCount: u32 = 1,
+    ownedHost: []u8,
+    capturedSession: tlsSession.ClientSession = .{
+        .ticket = "",
+        .psk = undefined,
+        .ageAdd = 0,
+        .createdMs = 0,
+        .lifetimeSecs = 0,
+        .suite = undefined,
+        .host = "",
+    },
 
     const ConnectOptionsSchema = z.objectOf(.{
         .verify = z.withDefault(z.enumType(transportTls.VerifyMode, .{}), .caBundle),
@@ -950,16 +960,18 @@ pub const PooledConn = struct {
         var epMoved = false;
         errdefer if (!epMoved) ep.deinit();
 
+        const ownedHost = try allocator.dupe(u8, host);
+        errdefer allocator.free(ownedHost);
+
         const driver = try allocator.create(quicHs.Handshake);
         errdefer allocator.destroy(driver);
         driver.* = quicHs.Handshake.init(allocator, io, .{
             .role = .client,
-            .host = host,
+            .host = ownedHost,
             .verify = opts.verify,
             .caPem = opts.caPem,
             .session = opts.session,
             .earlyData = opts.earlyData,
-            .sessionOut = opts.sessionOut,
         });
         errdefer driver.deinit();
 
@@ -981,9 +993,12 @@ pub const PooledConn = struct {
             .createdAtMs = now,
             .id = nextPooledConnId.fetchAdd(1, .monotonic),
             .handshakeCount = 1,
+            .ownedHost = ownedHost,
         };
         epMoved = true;
         errdefer self.ep.deinit();
+        self.driver.sessionOut = &self.capturedSession;
+        errdefer if (self.capturedSession.ticket.len > 0) self.capturedSession.deinit(allocator);
 
         self.client.* = Client.init(allocator, &self.ep);
         errdefer self.client.deinit();
@@ -996,6 +1011,15 @@ pub const PooledConn = struct {
         quicHs.performHandshake(&self.ep, &self.pump, self.driver, null, null, null, dest, opts.timeoutMs) catch |e| {
             return mapHandshakeError(e, self.driver.detail);
         };
+        // Borrowed handshake inputs must not outlive `connect()`.
+        self.driver.session = null;
+        self.driver.caPem = null;
+        if (opts.sessionOut) |out| {
+            if (self.takeSession()) |s| {
+                if (out.ticket.len > 0) out.deinit(allocator);
+                out.* = s;
+            }
+        }
 
         const now0: u64 = @intCast(clockMod.monotonicMillis(io));
         try self.client.setupStreams(now0);
@@ -1016,10 +1040,22 @@ pub const PooledConn = struct {
         self.client.deinit();
         self.allocator.destroy(self.client);
         self.ep.deinit();
+        if (self.capturedSession.ticket.len > 0) self.capturedSession.deinit(self.allocator);
         self.driver.deinit();
         self.allocator.destroy(self.driver);
+        self.allocator.free(self.ownedHost);
         self.conn.deinit();
         self.allocator.destroy(self);
+    }
+
+    /// Takes ownership of the latest captured resumption session, if any.
+    /// Matches `http2.transport.PooledConn.takeSession`.
+    pub fn takeSession(self: *PooledConn) ?tlsSession.ClientSession {
+        if (self.capturedSession.ticket.len == 0) return null;
+        const s = self.capturedSession;
+        self.capturedSession.ticket = "";
+        self.capturedSession.host = "";
+        return s;
     }
 
     /// Reports whether reusable.
