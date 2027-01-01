@@ -67,7 +67,6 @@ pub const Service = struct {
     ioThreaded: if (builtin.cpu.arch == .wasm32) ?*anyopaque else ?*std.Io.Threaded = null,
     /// Set when the service should stop.
     stop: std.atomic.Value(bool) = .init(false),
-    listenerClosed: bool = false,
     /// TLS owner for AUTH TLS upgrades (control + data). Built when the
     /// configured identity is present; identity problems fail fast here.
     tlsServer: ?tlsServerMod.Server = null,
@@ -108,10 +107,7 @@ pub const Service = struct {
             s.deinit();
             self.tlsServer = null;
         }
-        if (!self.listenerClosed) {
-            self.listener.close(self.io);
-            self.listenerClosed = true;
-        }
+        self.listener.close(self.io);
         if (self.ownsIo) {
             if (comptime builtin.cpu.arch != .wasm32) {
                 if (self.ioThreaded) |t| {
@@ -124,10 +120,9 @@ pub const Service = struct {
     /// Shuts down the resource gracefully.
     pub fn shutdown(self: *Service) void {
         self.stop.store(true, .release);
-        if (!self.listenerClosed) {
-            self.listener.close(self.io);
-            self.listenerClosed = true;
-        }
+        // Only wake accept() here: run() closes the listener so the handle is
+        // not closed from another thread while accept() is using it.
+        self.listener.wake(self.io);
     }
     /// Returns the port to which the server is bound.
     pub fn localPort(self: *const Service) u16 {
@@ -136,10 +131,16 @@ pub const Service = struct {
 
     /// Serves accepted control connections until shutdown or maxConnections.
     pub fn run(self: *Service, maxConnections: usize) Error!void {
+        // Keep the listener open for bounded `maxConnections` calls unless stopped.
+        defer if (self.stop.load(.acquire)) self.listener.close(self.io);
         var served: usize = 0;
         while (!self.stop.load(.acquire) and (maxConnections == 0 or served < maxConnections)) {
-            var control = self.listener.accept(self.io) catch return error.AcceptFailed;
+            var control = self.listener.accept(self.io) catch {
+                if (self.stop.load(.acquire)) break;
+                return error.AcceptFailed;
+            };
             defer control.close();
+            if (self.stop.load(.acquire)) break;
             control.setReadInactivityTimeoutMs(self.cfg.timeoutMs);
             control.setWriteInactivityTimeoutMs(self.cfg.timeoutMs);
             var session = Session.init(self.allocator, self.io, &control, self.cfg, if (self.tlsServer) |*s| s else null);
@@ -870,4 +871,54 @@ test "FTP server ctEql and control char checks" {
     try std.testing.expect(!Session.ctEql("secret", "secret2"));
     try std.testing.expect(Session.hasDisallowedControlChars("MKD a\nb"));
     try std.testing.expect(Session.hasDisallowedControlChars("MKD a\x00b"));
+}
+
+test "FTP Service.shutdown stops an accepting or unstarted server cleanly" {
+    if (builtin.single_threaded) return;
+    const clock = @import("../common/root.zig").clock;
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    // Shutdown before run() starts exits immediately and closes the listener.
+    {
+        var srv = try Service.init(a, ctx.io, .{ .host = "127.0.0.1", .port = 0 });
+        defer srv.deinit();
+        srv.shutdown();
+        try srv.run(0);
+        try std.testing.expect(srv.listener.closed.load(.acquire));
+    }
+
+    const Runner = struct {
+        fn run(s: *Service, done: *std.atomic.Value(bool), out: *Error!void) void {
+            defer done.store(true, .release);
+            out.* = s.run(0);
+        }
+    };
+
+    for ([_][]const u8{ "127.0.0.1", "127.0.0.2", "0.0.0.0", "::1" }) |host| {
+        // Not every host has IPv6 or the whole 127.0.0.0/8 block.
+        var srv = Service.init(a, ctx.io, .{ .host = host, .port = 0 }) catch continue;
+        defer srv.deinit();
+        var done = std.atomic.Value(bool).init(false);
+        var res: Error!void = {};
+        const port = srv.localPort();
+        const th = try std.Thread.spawn(.{}, Runner.run, .{ &srv, &done, &res });
+        clock.sleepMillis(ctx.io, 30);
+        srv.shutdown();
+
+        var waited: usize = 0;
+        while (!done.load(.acquire) and waited < 2_000) : (waited += 5) {
+            clock.sleepMillis(ctx.io, 5);
+        }
+        const stopped = done.load(.acquire);
+        if (!stopped) {
+            const dialHost = if (std.mem.eql(u8, host, "0.0.0.0")) "127.0.0.1" else host;
+            if (tcp.connect(ctx.io, dialHost, port)) |c| c.close() else |_| {}
+        }
+        th.join();
+        try std.testing.expect(stopped);
+        try res;
+        try std.testing.expect(srv.listener.closed.load(.acquire));
+    }
 }
