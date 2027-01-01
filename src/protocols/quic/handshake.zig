@@ -303,9 +303,10 @@ pub const Handshake = struct {
     /// Starts the client side of the QUIC handshake.
     pub fn clientStart(ctx: ?*anyopaque, conn: *Connection, nowMs: u64) connMod.Error!void {
         const d: *Handshake = @ptrCast(@alignCast(ctx.?));
-        const tp = buildLocalTransportParams(conn.allocator, conn) catch
+        const a = d.allocator;
+        const tp = buildLocalTransportParams(a, conn) catch
             return connMod.Error.OutOfMemory;
-        defer conn.allocator.free(tp);
+        defer a.free(tp);
 
         const ch = if (d.session) |sess| blk: {
             if (d.earlyData and sess.maxEarlyData > 0) {
@@ -331,9 +332,9 @@ pub const Handshake = struct {
             }
         } else (d.engine.produceClientHello(&.{"h3"}, &.{}, sniFor(d.host), tp) catch
             return connMod.Error.TlsDriverFailed);
-        defer conn.allocator.free(ch);
+        defer a.free(ch);
 
-        d.flight.appendSlice(conn.allocator, ch) catch return connMod.Error.OutOfMemory;
+        d.flight.appendSlice(a, ch) catch return connMod.Error.OutOfMemory;
 
         // If early data was offered, install 0-RTT packet keys immediately!
         // QUIC only negotiates AES-128-GCM/SHA-256, so use the SHA-256 prefix.
@@ -364,7 +365,7 @@ pub const Handshake = struct {
     }
 
     fn clientOnData(d: *Handshake, conn: *Connection, data: []const u8, nowMs: u64) connMod.Error!void {
-        const a = conn.allocator;
+        const a = d.allocator;
         if (data.len > maxHandshakeBufBytes -| d.incoming.items.len) return connMod.Error.ProtocolViolation;
         d.incoming.appendSlice(a, data) catch return connMod.Error.OutOfMemory;
         while (try takeRecord(&d.incoming)) |rec| {
@@ -498,7 +499,7 @@ pub const Handshake = struct {
     }
 
     fn serverOnData(d: *Handshake, conn: *Connection, data: []const u8, nowMs: u64) connMod.Error!void {
-        const a = conn.allocator;
+        const a = d.allocator;
         if (d.flightDone) {
             // Post-flight: only the client's Finished is expected.
             if (data.len > maxHandshakeBufBytes -| d.incoming.items.len) return connMod.Error.ProtocolViolation;
@@ -1337,9 +1338,12 @@ test "the initial keys are discarded once the handshake moves on" {
     defer srvEp.deinit();
     const sport = srvEp.localPort();
 
-    var cliDrv = Handshake.init(a, std.Io.Threaded.global_single_threaded.io(), .{ .role = .client, .host = "127.0.0.1", .caPem = hsTestCertPem });
+    var drvGpa: std.heap.DebugAllocator(.{}) = .init;
+    defer std.testing.expect(drvGpa.deinit() == .ok) catch @panic("Handshake allocator leaked");
+    const da = drvGpa.allocator();
+    var cliDrv = Handshake.init(da, std.Io.Threaded.global_single_threaded.io(), .{ .role = .client, .host = "127.0.0.1", .caPem = hsTestCertPem });
     defer cliDrv.deinit();
-    var srvDrv = Handshake.init(a, std.Io.Threaded.global_single_threaded.io(), .{ .role = .server, .certChainPem = hsTestCertPem, .privateKeyPem = hsTestKeyPem });
+    var srvDrv = Handshake.init(da, std.Io.Threaded.global_single_threaded.io(), .{ .role = .server, .certChainPem = hsTestCertPem, .privateKeyPem = hsTestKeyPem });
     defer srvDrv.deinit();
     cliConn.tls = .{ .ctx = &cliDrv, .start = Handshake.clientStart, .onData = Handshake.onData };
     srvConn.tls = .{ .ctx = &srvDrv, .start = Handshake.clientStart, .onData = Handshake.onData };
