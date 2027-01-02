@@ -471,7 +471,7 @@ pub const Server = struct {
                 const recordLen: usize = (@as(usize, hdrBuf[3]) << 8) | hdrBuf[4];
                 const tagLen = self.appKeys.cipher.tagLen();
                 if (recordLen == 0 or
-                    recordLen > recordMod.maxRecordPlaintext + recordMod.maxRecordExpansion + tagLen)
+                    recordLen > recordMod.maxInnerPlaintext + tagLen)
                 {
                     return error.TlsRecordError;
                 }
@@ -502,7 +502,8 @@ pub const Server = struct {
                 }
 
                 // Decrypt with the current client-application traffic key.
-                var decryptBuf: [recordMod.maxRecordPlaintext + recordMod.maxRecordExpansion]u8 = undefined;
+                var decryptBuf: [recordMod.maxInnerPlaintext]u8 = undefined;
+                defer std.crypto.secureZero(u8, &decryptBuf);
                 const result = recordMod.decodeRecord(
                     wireBuf[0..][0 .. 5 + recordLen],
                     &decryptBuf,
@@ -878,7 +879,7 @@ pub const Server = struct {
                     }
                     const recLen: usize = (@as(usize, hdr[3]) << 8) | hdr[4];
                     if (recLen < finKeys.cipher.tagLen() or
-                        recLen > recordMod.maxRecordPlaintext + recordMod.maxRecordExpansion + finKeys.cipher.tagLen())
+                        recLen > recordMod.maxInnerPlaintext + finKeys.cipher.tagLen())
                     {
                         return error.TlsHandshakeFailed;
                     }
@@ -890,7 +891,7 @@ pub const Server = struct {
                         if (n == 0) return error.TlsHandshakeFailed;
                         got += n;
                     }
-                    var plainBuf: [recordMod.maxRecordPlaintext + recordMod.maxRecordExpansion]u8 = undefined;
+                    var plainBuf: [recordMod.maxInnerPlaintext]u8 = undefined;
                     defer std.crypto.secureZero(u8, &plainBuf);
                     const dec = recordMod.decodeRecord(
                         wire[0..][0 .. 5 + recLen],
@@ -1090,7 +1091,7 @@ pub const Server = struct {
             }
             const recLen: usize = (@as(usize, hdr[3]) << 8) | hdr[4];
             if (recLen < hsKeys.cipher.tagLen() or
-                recLen > recordMod.maxRecordPlaintext + recordMod.maxRecordExpansion + hsKeys.cipher.tagLen())
+                recLen > recordMod.maxInnerPlaintext + hsKeys.cipher.tagLen())
             {
                 return error.TlsHandshakeFailed;
             }
@@ -1102,7 +1103,8 @@ pub const Server = struct {
                 if (n == 0) return error.TlsHandshakeFailed;
                 got += n;
             }
-            var plainBuf: [recordMod.maxRecordPlaintext + recordMod.maxRecordExpansion]u8 = undefined;
+            var plainBuf: [recordMod.maxInnerPlaintext]u8 = undefined;
+            defer std.crypto.secureZero(u8, &plainBuf);
             const dec = recordMod.decodeRecord(
                 wire[0..][0 .. 5 + recLen],
                 &plainBuf,

@@ -6285,3 +6285,97 @@ test "Stage B readiness poller serves 8 idle TLS 1.3 keep-alive connections with
     try std.testing.expect(n3 > 0);
     try std.testing.expect(std.mem.startsWith(u8, buf[0..n3], "HTTP/1.1 200"));
 }
+
+test "HTTPS server rejects oversized TLS 1.3 inner plaintext" {
+    if (builtin.single_threaded) return;
+    const a = std.testing.allocator;
+    var ctx = try tcp.IoContext.init(a);
+    defer ctx.deinit();
+
+    const tlsMod = @import("../../protocols/tls/root.zig");
+    const certPem = @embedFile("../../protocols/tls/testdata/localhostCert.pem");
+    const keyPem = @embedFile("../../protocols/tls/testdata/localhostKey.pem");
+
+    var srv = try Server.init(a, ctx.io, .{
+        .host = "127.0.0.1",
+        .port = 0,
+        .tls = .{ .certificatePem = certPem, .privateKeyPem = keyPem },
+    });
+    defer srv.deinit();
+    const Runner = struct {
+        fn run(s: *Server) void {
+            s.run();
+        }
+    };
+    const t = try std.Thread.spawn(.{}, Runner.run, .{&srv});
+    defer {
+        srv.stop();
+        t.join();
+    }
+
+    var cl = try tlsMod.client.Client.init(a, ctx.io, .{});
+    defer cl.deinit();
+
+    // Check both 1 byte over RFC 8446 Section 5.4's 2^14 + 1 limit (16,386)
+    // and the 2^14 + 256 payload (16,640) that previously overflowed leftoverBuf.
+    inline for (.{ (1 << 14) + 2, (1 << 14) + 256 }) |innerLen| {
+        var sock = try tcp.connect(ctx.io, "127.0.0.1", srv.localPort());
+        sock.setReadTimeoutMs(2000);
+        var conn = cl.connect(&sock, "127.0.0.1", .{
+            .caPem = certPem,
+            .alpn = &.{.@"http/1.1"},
+        }) catch |e| {
+            sock.close();
+            return e;
+        };
+        defer conn.deinit();
+
+        // Leave < 254 bytes free in the server's 32 KiB headBuf.
+        const pad: [32_550]u8 = @splat('a');
+        try conn.writeAll("GET / HTTP/1.1\r\nX: ");
+        try conn.writeAll(&pad);
+
+        const keys = &conn.backend.native.appKeys;
+        var inner: [innerLen]u8 = @splat('x');
+        inner[innerLen - 1] = 23;
+        var wire: [5 + innerLen + 16]u8 = undefined;
+        wire[0..3].* = .{ 0x17, 0x03, 0x03 };
+        std.mem.writeInt(u16, wire[3..5], innerLen + 16, .big);
+        var nonce = keys.clientIv;
+        nonce[11] ^= @intCast(conn.backend.native.txSeq);
+        std.crypto.aead.aes_gcm.Aes128Gcm.encrypt(
+            wire[5..][0..innerLen],
+            wire[5 + innerLen ..][0..16],
+            &inner,
+            wire[0..5],
+            nonce,
+            keys.clientKey[0..16].*,
+        );
+        try sock.writeAll(&wire);
+
+        // Rejecting at the 5-byte record header leaves the body unread, so the
+        // server's close sends FIN or RST immediately (never a timeout or reply).
+        var buf: [64]u8 = undefined;
+        const closed = sock.read(&buf) catch |err| switch (err) {
+            error.ConnectionReset => @as(usize, 0),
+            else => return err,
+        };
+        try std.testing.expectEqual(@as(usize, 0), closed);
+    }
+
+    // Server remains healthy for subsequent valid requests.
+    var sock = try tcp.connect(ctx.io, "127.0.0.1", srv.localPort());
+    sock.setReadTimeoutMs(2000);
+    var conn = cl.connect(&sock, "127.0.0.1", .{
+        .caPem = certPem,
+        .alpn = &.{.@"http/1.1"},
+    }) catch |e| {
+        sock.close();
+        return e;
+    };
+    defer conn.deinit();
+    try conn.writeAll("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    var resp: [128]u8 = undefined;
+    const n = try conn.read(&resp);
+    try std.testing.expect(std.mem.startsWith(u8, resp[0..n], "HTTP/1.1 404"));
+}

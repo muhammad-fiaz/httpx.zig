@@ -44,12 +44,14 @@ pub const RecordCipher = enum {
 
 /// Maximum plaintext per record (RFC 8446 Section 5.1).
 pub const maxRecordPlaintext = 1 << 14;
-/// Maximum expansion of TLSInnerPlaintext (content type + zero padding, RFC 8446 §5.2).
+/// Maximum encoded TLSInnerPlaintext: content + content type + padding (RFC 8446 Section 5.4).
+pub const maxInnerPlaintext = maxRecordPlaintext + 1;
+/// Generic outer TLSCiphertext expansion bound across TLS 1.3 AEADs (1-byte type + up to 255-byte AEAD expansion, RFC 8446 Section 5.2).
 pub const maxRecordExpansion = 256;
 /// Overhead: AEAD tag (16) + content type (1).
 pub const maxRecordOverhead = 17;
-/// Maximum record on wire: 5-byte header + plaintext + RFC 8446 §5.2 expansion + tag.
-pub const maxRecordWire = 5 + maxRecordPlaintext + maxRecordExpansion + 16;
+/// Maximum record on wire for 16-byte-tag AEADs: 5-byte header + maxInnerPlaintext + tag.
+pub const maxRecordWire = 5 + maxInnerPlaintext + 16;
 
 /// Result of encoding a record.
 pub const EncodedRecord = struct {
@@ -155,7 +157,7 @@ pub fn decodeRecord(
     const legacyMinor = header[2];
     if (legacyMajor != 3 or legacyMinor != 3) return error.InvalidRecordVersion;
     if (recordLen < cipher.tagLen()) return error.RecordTooShort;
-    if (recordLen > maxRecordPlaintext + maxRecordExpansion + cipher.tagLen()) return error.RecordTooLarge;
+    if (recordLen > maxInnerPlaintext + cipher.tagLen()) return error.RecordTooLarge;
     if (wire.len < 5 + recordLen) return error.RecordTooShort;
 
     const encLen = recordLen - cipher.tagLen();
@@ -323,7 +325,7 @@ test "regression: tls record layer decode boundaries and mutations" {
 
     const helper = struct {
         fn decode(data: []const u8) void {
-            var outBuf: [maxRecordPlaintext + 256]u8 = undefined;
+            var outBuf: [maxInnerPlaintext]u8 = undefined;
             const dummyKey = @as([16]u8, @splat(0x42));
             const dummyIv = @as([12]u8, @splat(0x24));
             _ = decodeRecord(data, &outBuf, 0, &dummyKey, &dummyIv, .aes128Gcm) catch {};
@@ -420,27 +422,44 @@ test "regression: tls x509 der certificate parsing" {
     }
 }
 
-test "decodeRecord accepts RFC 8446 padded record up to maxRecordPlaintext + 256" {
+test "decodeRecord accepts padded record up to maxInnerPlaintext and rejects larger" {
     const key: [16]u8 = @splat(0x33);
     const iv: [12]u8 = @splat(0x44);
-    const innerLen: usize = maxRecordPlaintext + 2; // plaintext + type + 1 padding zero
-    var inner: [innerLen]u8 = @splat(0);
-    inner[0] = 'x';
-    inner[maxRecordPlaintext] = @backingInt(ContentType.application_data);
-    inner[maxRecordPlaintext + 1] = 0; // trailing padding zero
 
-    var wire: [5 + innerLen + 16]u8 = undefined;
-    wire[0] = @backingInt(ContentType.application_data);
-    wire[1] = 3;
-    wire[2] = 3;
-    std.mem.writeInt(u16, wire[3..5], @intCast(innerLen + 16), .big);
-    Aes128Gcm.encrypt(wire[5..][0..innerLen], wire[5 + innerLen ..][0..16], &inner, wire[0..5], iv, key);
+    // Valid RFC 8446 Section 5.4 record at the 2^14 + 1 TLSInnerPlaintext limit
+    // (content + content type + 16 trailing padding zeros).
+    {
+        const contentLen = maxRecordPlaintext - 16;
+        var inner: [maxInnerPlaintext]u8 = @splat(0);
+        inner[0] = 'x';
+        inner[contentLen] = @backingInt(ContentType.application_data);
 
-    var out: [innerLen]u8 = undefined;
-    const dec = try decodeRecord(&wire, &out, 0, &key, &iv, .aes128Gcm);
-    try std.testing.expectEqual(ContentType.application_data, dec.contentType);
-    try std.testing.expectEqual(@as(usize, maxRecordPlaintext), dec.plaintext.len);
-    try std.testing.expectEqual(@as(u8, 'x'), dec.plaintext[0]);
+        var wire: [maxRecordWire]u8 = undefined;
+        wire[0..3].* = .{ @backingInt(ContentType.application_data), 3, 3 };
+        std.mem.writeInt(u16, wire[3..5], @intCast(maxInnerPlaintext + 16), .big);
+        Aes128Gcm.encrypt(wire[5..][0..maxInnerPlaintext], wire[5 + maxInnerPlaintext ..][0..16], &inner, wire[0..5], iv, key);
+
+        var out: [maxInnerPlaintext]u8 = undefined;
+        const dec = try decodeRecord(&wire, &out, 0, &key, &iv, .aes128Gcm);
+        try std.testing.expectEqual(ContentType.application_data, dec.contentType);
+        try std.testing.expectEqual(contentLen, dec.plaintext.len);
+        try std.testing.expectEqual(@as(u8, 'x'), dec.plaintext[0]);
+    }
+
+    // One byte beyond 2^14 + 1 must fail with RecordTooLarge.
+    {
+        const overLen = maxInnerPlaintext + 1;
+        var inner: [overLen]u8 = @splat(0);
+        inner[maxRecordPlaintext] = @backingInt(ContentType.application_data);
+
+        var wire: [5 + overLen + 16]u8 = undefined;
+        wire[0..3].* = .{ @backingInt(ContentType.application_data), 3, 3 };
+        std.mem.writeInt(u16, wire[3..5], @intCast(overLen + 16), .big);
+        Aes128Gcm.encrypt(wire[5..][0..overLen], wire[5 + overLen ..][0..16], &inner, wire[0..5], iv, key);
+
+        var out: [overLen]u8 = undefined;
+        try std.testing.expectError(error.RecordTooLarge, decodeRecord(&wire, &out, 0, &key, &iv, .aes128Gcm));
+    }
 }
 
 test "encodeRecordInto encrypts in place across all TLS 1.3 ciphers" {
